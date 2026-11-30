@@ -208,7 +208,7 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
             .insert(at as usize, size);
     }
     let size = asked_size;
-    // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
+    // (the tested title asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
@@ -962,7 +962,7 @@ pub(crate) fn lift_thread() {
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
+/// base and bytes (one, of 185 MB, in the tested title).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null

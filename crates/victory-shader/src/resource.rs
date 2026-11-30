@@ -64,7 +64,7 @@ const RAW: [&str; 5] = [
 /// [`Address::offset`] of a [`MEMORY`] address that was loaded from memory
 /// (a table address the title keeps in its data), as opposed to one in an
 /// SGPR no root parameter fills (0 in game: a descriptor "loaded" there
-/// read near address 0 and its culling program dropped half of Jason's
+/// read near address 0 and its culling program dropped half of a character's
 /// house, 27 Nov).
 pub const MEMORY_LOADED: u32 = 3;
 

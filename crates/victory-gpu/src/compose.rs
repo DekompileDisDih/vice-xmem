@@ -1,6 +1,6 @@
 //! Two presented planes as one image: the console's display puts the second
 //! (the interface) over the first (the scene), each scaled to the screen.
-//! Grand Theft Auto VI presents so on Series S.
+//! The tested title presents so on Series S.
 //!
 //! From the codec-d/cool_fox fork (641835a4, 581b0cb9).
 

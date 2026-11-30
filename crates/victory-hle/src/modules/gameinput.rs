@@ -461,7 +461,7 @@ fn parse_keybinds(spec: &str) -> Vec<(u8, Bind)> {
 static EXTRA_BINDS: LazyLock<Vec<(u8, Bind)>> =
     LazyLock::new(|| parse_keybinds(&std::env::var("VICTORY_KEYBINDS").unwrap_or_default()));
 
-/// GTA V / VI PC-style desktop keyboard mapping (`VICTORY_PC_CONTROLS=1`).
+/// PC-style desktop keyboard mapping (`VICTORY_PC_CONTROLS=1`).
 /// `F` (auto) / `F5` (manual) toggles On-Foot <-> Driving (when driving,
 /// `W`/`S` are pedals and `Space` is handbrake `RB`).
 #[cfg(any(windows, test))]
@@ -2073,7 +2073,7 @@ mod host {
             down.into_iter()
                 .map(|vk| KeyState {
                     // Ensure extended navigation keys (Arrow/Insert/Delete/Home/End/PgUp/PgDn)
-                    // carry the 0xE000 prefix RAGE's keyboard mapper expects.
+                    // carry the 0xE000 prefix the title's keyboard mapper expects.
                     scan_code: {
                         // SAFETY: plain query.
                         let sc = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };

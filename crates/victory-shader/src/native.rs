@@ -855,7 +855,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     // 187 of the 2,680 programs and s[n-2] in 59: the fixed rule below got
     // the first kind wrong, and a root-constants record sized by its
     // descriptor dwords (`e[20]`) could cover it (family 0x33cb3490: half of
-    // Jason's house culled, `docs/royale/p4-house-bug.md`).
+    // a house culled).
     // User SGPRs a listed table or root descriptor already holds: not the
     // heap (the scan goes on past them: s5 found first hid s6 in
     // `218_0000000f0e77c000`).

@@ -1,6 +1,6 @@
 //! Research (native keyboard): give the title's keyboard events a listener.
 //!
-//! Each RAGE input device broadcasts its events (`{source = code << 8 |
+//! Each input device of the title's engine broadcasts its events (`{source = code << 8 |
 //! device, type 7 pressed / 11 released / 3 axis, 0, value}`) to the
 //! subscribers on a list at device+8: nodes `{object, handler, next}`,
 //! null-terminated. The title subscribes one handler (an event buffer at
@@ -580,7 +580,7 @@ fn parse_key_actions(spec: &str) -> Vec<KeyEntry> {
         .collect()
 }
 
-/// RAGE's name hash (Jenkins one-at-a-time, lower case): the actions' ids.
+/// The engine's name hash (Jenkins one-at-a-time, lower case): the actions' ids.
 const fn joaat(name: &str) -> u32 {
     let bytes = name.as_bytes();
     let mut h: u32 = 0;

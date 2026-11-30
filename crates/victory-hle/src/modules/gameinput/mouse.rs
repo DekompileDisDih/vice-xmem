@@ -1,6 +1,6 @@
 //! Foreground PC controls for a title window (`VICTORY_PC_CONTROLS=1`).
 //!
-//! Frame-synchronized RAGE/GTA mouse-to-stick integration:
+//! Frame-synchronized mouse-to-stick integration:
 //! - Raw `WM_INPUT` mouse deltas accumulate continuously across all OS/USB packets
 //!   without being drained or decayed by the 8 ms background GameInput poll thread.
 //! - On each game frame (`IGameInput::GetCurrentReading`), `sample_for_frame()`
@@ -35,7 +35,7 @@ use super::{
 };
 
 /// Native KB/M mode (`VICTORY_NATIVE_INPUT=1`): keys + mouse buttons + scroll
-/// wheel feed RAGE's native keyboard action bindings (`keyboard_events.rs`),
+/// wheel feed the title's native keyboard action bindings (`keyboard_events.rs`),
 /// while raw mouse motion drives frame-locked camera / map / menu / wheel.
 pub(super) fn native_input() -> bool {
     static NATIVE: OnceLock<bool> = OnceLock::new();
@@ -71,7 +71,7 @@ fn invert_y() -> bool {
 /// Frame-synchronized mouse-to-right-stick integrator.
 /// Accumulates every mouse packet between actual game `GetCurrentReading` frames,
 /// coalesces repeated queries within the same frame (< 4 ms), and maps angular
-/// velocity through RAGE's inner stick deadzone (~0.16) with a smooth power curve.
+/// velocity through the title's inner stick deadzone (~0.16) with a smooth power curve.
 #[derive(Default)]
 struct Motion {
     pending: [f32; 2],
@@ -101,7 +101,7 @@ impl Motion {
     }
 
     /// Consumes accumulated mouse deltas once per game frame. Multiple queries
-    /// within 4 ms (same game frame across RAGE camera/HUD subsystems) receive
+    /// within 4 ms (same game frame across the title's camera/HUD subsystems) receive
     /// the exact same stick vector instead of draining to zero.
     fn sample_frame(&mut self, now: Instant, sens: f32, invert: bool) -> [f32; 2] {
         if let Some(prev) = self.sampled
@@ -150,7 +150,7 @@ impl Motion {
             self.last_stick = [0.0; 2];
             return [0.0; 2];
         }
-        // RAGE camera stick deadzone (~0.16) + slightly sub-linear response curve so
+        // The title's camera stick deadzone (~0.16) + slightly sub-linear response curve so
         // fine micro-aim crosses deadzone smoothly while fast flicks hit full speed.
         let shaped = len.min(1.0).powf(0.85);
         let gain = (0.16 + 0.84 * shaped) / len;
