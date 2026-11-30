@@ -226,6 +226,16 @@ struct CpuClock {
     sys_pct: f64,
 }
 
+/// Frames on the screen so far, frame generation's included (`None` when it
+/// is off): for the panel's displayed rate beside the real one.
+fn shown_total() -> Option<u64> {
+    #[cfg(feature = "diagnostics")]
+    if crate::framegen::enabled() {
+        return Some(crate::framegen::shown_total());
+    }
+    None
+}
+
 fn ft_u64(ft: FILETIME) -> u64 {
     u64::from(ft.dwLowDateTime) | (u64::from(ft.dwHighDateTime) << 32)
 }
@@ -411,6 +421,10 @@ struct Snapshot {
     commit_left: u64,
     mem_load_pct: u32,
     bars_ms: Vec<f32>,
+    /// Frame generation on, and the rate on the screen with its frames
+    /// (equal to `fps` without it).
+    fg: bool,
+    shown_fps: f64,
 }
 
 struct GdiSurface {
@@ -590,11 +604,20 @@ impl GdiSurface {
         let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
         self.fill_rect(0, 0, self.wide, self.tall, COL_BG);
 
-        let head = format!("{:5.1} FPS  {:4.1} ms", s.fps, s.ms);
-        self.text(self.font_head, 9, 6, 136, &head, fps_col(s.fps));
+        // With frame generation: the rate on the screen first, the real one beside it.
+        let head = if s.fg {
+            // "shown/real": 17 characters as without it (the head is 136 px wide).
+            format!("{:.0}/{:.0} FPS  {:4.1} ms", s.shown_fps, s.fps, s.ms)
+        } else {
+            format!("{:5.1} FPS  {:4.1} ms", s.fps, s.ms)
+        };
+        self.text(self.font_head, 9, 6, 136, &head, fps_col(if s.fg { s.shown_fps } else { s.fps }));
         let badge = format!(
-            "VIctory | {}  {}x{}  FG:OFF",
-            s.mode_tag, s.output_size[0], s.output_size[1]
+            "VIctory | {}  {}x{}  FG:{}",
+            s.mode_tag,
+            s.output_size[0],
+            s.output_size[1],
+            if s.fg { "ON" } else { "OFF" }
         );
         self.text(self.font_bold, 146, 7, self.wide - 154, &badge, COL_CYAN);
 
@@ -620,6 +643,16 @@ impl GdiSurface {
                 COL_RED
             };
             self.fill_rect(bx, gy + gh - bh, bx + 2, gy + gh, col);
+            // With frame generation: the time each frame stays on the screen
+            // (the real frame's time over the frames shown per real frame), a
+            // cyan mark in the bar - native bars, displayed marks.
+            if s.fg && s.fps > 0.0 {
+                let per_real = (s.shown_fps / s.fps).max(1.0);
+                let shown_ms = f64::from(ft) / per_real;
+                let sfrac = (shown_ms / 66.67).clamp(0.06, 1.0);
+                let sh = ((sfrac * gh as f64).round() as i32).clamp(1, gh);
+                self.fill_rect(bx, gy + gh - sh, bx + 2, gy + gh - sh + 1, COL_CYAN);
+            }
         }
 
         if mode == MODE_COMPACT {
@@ -1167,6 +1200,8 @@ pub(super) struct Panel {
     changed: bool,
     gpu: Option<GpuHud>,
     failed: bool,
+    /// Frames on the screen at the last snapshot (frame generation).
+    shown_before: Option<u64>,
 }
 
 impl Panel {
@@ -1189,6 +1224,7 @@ impl Panel {
             changed: false,
             gpu: None,
             failed: false,
+            shown_before: None,
         }
     }
 
@@ -1295,6 +1331,15 @@ impl Panel {
             .copied()
             .collect();
         let overlay_us = self.cost.as_secs_f64() * 1e6 / frames;
+        // Displayed rate with frame generation: frames on the screen over the
+        // same seconds as the real rate.
+        let shown_now = shown_total();
+        let shown_fps = match (shown_now, self.shown_before) {
+            (Some(now_n), Some(before)) if now_n > before => (now_n - before) as f64 / secs,
+            _ => fps,
+        };
+        self.shown_before = shown_now;
+        let fg = shown_now.is_some();
 
         self.snapshot = Some(Snapshot {
             fps,
@@ -1337,6 +1382,8 @@ impl Panel {
             commit_left,
             mem_load_pct,
             bars_ms,
+            fg,
+            shown_fps,
         });
         self.changed = true;
         self.since = now;

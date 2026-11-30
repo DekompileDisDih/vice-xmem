@@ -516,6 +516,11 @@ impl Stage {
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
+    /// Lays premultiplied colour over an RGBA8 target (blend ONE,
+    /// INV_SRC_ALPHA, add): a title's UI layer put over its finished frame
+    /// (frame generation keeps it out of the generated frames; from Valhalla).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(crate) over: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
@@ -793,6 +798,7 @@ impl HostPipeline {
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, true, &format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
+                over: false,
                 mesh: false,
                 pso,
                 root,
@@ -856,6 +862,7 @@ impl HostPipeline {
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
+                over: false,
                 mesh: true,
                 pso,
                 root,
@@ -985,6 +992,15 @@ impl HostPipeline {
         );
         Some(HostPipeline {
             compute: false,
+            over: {
+                let b = &g.blend.RenderTarget[0];
+                g.targets.NumRenderTargets == 1
+                    && g.targets.RTFormats[0] == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM
+                    && b.BlendEnable.as_bool()
+                    && b.SrcBlend == D3D12_BLEND_ONE
+                    && b.DestBlend == D3D12_BLEND_INV_SRC_ALPHA
+                    && b.BlendOp == D3D12_BLEND_OP_ADD
+            },
             mesh: false,
             pso,
             root,
