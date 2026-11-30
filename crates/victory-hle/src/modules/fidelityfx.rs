@@ -236,6 +236,17 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    // Frame generation on the upscaled frames (ported from Valhalla; diagnostics builds):
+    // VICTORY_FIDELITYFX_FRAMEGEN=1 (analytical), =4 (experimental, with the title's camera).
+    #[cfg(feature = "diagnostics")]
+    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        && matches!(mode.as_str(), "1" | "4")
+    {
+        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+        }
+    }
     Ok(())
 }
 
@@ -618,7 +629,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         return PARAMETER;
     };
     let list = dispatch.list.cast::<Object>().cast_const();
-    victory_gpu::external::record(list, |list| {
+    let code = victory_gpu::external::record(list, |list| {
         record_dispatch(list, host, context, &ctx, &mut dispatch, output_size)
     })
     .unwrap_or_else(|| {
@@ -627,7 +638,28 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             "FidelityFX could not record to the title command list"
         );
         PARAMETER
-    })
+    });
+    code
+}
+
+/// What frame generation needs of an upscaling (`settings` in the order of
+/// `ffxDispatchDescUpscale` after the sizes: sharpening, sharpness, frame
+/// time, pre-exposure, reset, camera near/far/fov/metres, flags) and its
+/// context's creation `flags`. (From Valhalla's `frame_inputs`.)
+#[cfg(feature = "diagnostics")]
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 fn record_dispatch(
@@ -639,6 +671,9 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    // Depth and motion as the title names them, for frame generation.
+    #[cfg(feature = "diagnostics")]
+    let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -699,6 +734,17 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        #[cfg(feature = "diagnostics")]
+        {
+            let (depth, motion) = (title.resources[1], title.resources[2]);
+            if !depth.resource.is_null() && !motion.resource.is_null() {
+                list.frame_generation_inputs(
+                    depth.resource.cast::<Object>().cast_const(),
+                    motion.resource.cast::<Object>().cast_const(),
+                    frame_inputs(&title, ctx.creation.description.flags),
+                );
+            }
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
