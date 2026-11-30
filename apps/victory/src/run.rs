@@ -58,6 +58,18 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let fsr = fsr_4k::FsrPreset::requested()?;
+    // As in Valhalla: with VICTORY_FIDELITYFX_DIR the PC's FidelityFX serves the title's at any
+    // output size (without it the title's own Xbox FSR 4 runs: a black world, and at 2560x1440 a
+    // division by zero after ~35 s). Done first, as Valhalla does: the
+    // FidelityFX DLL must be loaded before the host D3D12 device is made, or the device comes
+    // without AMD's FSR 4 driver part (amdxc64.dll is loaded while the device is made) and the
+    // DLL offers only FSR 3.1.6 / 2.3.4.
+    if fsr.is_none()
+        && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        && let Err(why) = victory_hle::modules::fidelityfx::use_host_dir(dir)
+    {
+        tracing::warn!(folder = %dir.display(), "FidelityFX: {why}; the title's own DLLs run");
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -90,15 +102,6 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
-        // As in Valhalla: with VICTORY_FIDELITYFX_DIR the PC's FidelityFX serves the title's at any
-        // output size. Without it the title's own Xbox FSR 4 runs, whose shipping tables only take a
-        // 1920x1080 output (at 2560x1440 the title stops on a division by zero, runs 187 and 197).
-        if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
-            match victory_hle::modules::fidelityfx::use_host_dir(dir) {
-                Ok(()) => {}
-                Err(why) => tracing::warn!(folder = %dir.display(), "FidelityFX: {why}; the title's own DLLs run"),
-            }
-        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
