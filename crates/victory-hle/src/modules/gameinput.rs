@@ -2288,8 +2288,14 @@ mod host {
             )
         });
         let (start, boot, world) = &*SCRIPT;
+        // The world clock (VICTORY_KEYS_WORLD) is a diagnostics feature of victory-gpu; a release
+        // build with only "keys" counts from the start.
+        #[cfg(feature = "diagnostics")]
+        let world_time = victory_gpu::frame::scripted_world;
+        #[cfg(not(feature = "diagnostics"))]
+        let world_time = || None::<Duration>;
         let (now, keys) = if !world.is_empty()
-            && let Some(t) = victory_gpu::frame::scripted_world()
+            && let Some(t) = world_time()
         {
             (t, world)
         } else {
