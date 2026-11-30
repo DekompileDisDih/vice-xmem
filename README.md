@@ -98,6 +98,13 @@ into `VALHALLA_HOME/dlls/`:
 
 ## Known issues
 
+- **Flickering:** some textures and surfaces still flicker. It is much less without frame generation, and in
+  one measurement the brightness the title meters still jumped about every 20 seconds. The cause is not found yet.
+- **Black buildings in the distance:** some buildings stay black until you get closer. Upstream VIctory and the
+  other forks have the same issue.
+- **Missing parts of signs and billboards:** the title creates some graphics and compute pipelines through two
+  console methods (0x1c8, 0x218) that VIctory does not implement yet, and goes without them. xmem's experimental
+  translation of them (`VICTORY_NATIVE_GRAPHICS`, `VICTORY_NATIVE_COMPUTE`) is not ready: with it, faces break.
 - The title can crash in the first minutes after a start (in its own code); start it again.
 - Ray tracing is about three times slower.
 - Frame generation costs about 11 ms of each real frame at 1440p.
