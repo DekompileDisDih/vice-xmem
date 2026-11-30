@@ -1,65 +1,119 @@
-# VIctory xmem
+# Valhalla-xmem
 
-[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
-A patched RADV maps the title's memory straight into the GPU, the way the
-console shares it, so nothing is copied back and forth every frame.
+A fork of [VIctory](https://github.com/Marvisak/VIctory), an Xbox Series runtime for PCs, that runs titles under
+Wine on Linux with an AMD graphics card. It is built on
+[lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem), whose patched RADV driver maps the title's
+memory straight into the GPU, as the console shares one memory between CPU and GPU, so nothing is copied back
+and forth every frame. On top of that it adds the launcher, the mouse handling and the frame generation of the
+Valhalla fork, and FSR 4 under plain Wine.
 
-No game files in here. Bring your own dump.
+**No game files are in this repository, and none will be.** Bring your own dump of a title you own. See
+[docs/asset-policy.md](docs/asset-policy.md).
 
-## Status (2026-11-27)
+## What it adds to xmem
 
-About 44 fps at 1080p (Series X profile, ray tracing off) on the one machine
-tested: Ryzen 9 5950X, 32 GB, RX 9070 XT, Arch, Wine 11.22.
+- **Launcher** (`valhalla/launcher/valhalla.py`, PySide6), from the Valhalla fork: presets, resolution, AMD FSR,
+  frame generation, ray tracing, mouse settings, a system check, shader preparation, Play/Stop.
+- **AMD FSR 4** with AMD's PC FidelityFX at any output size. The PC FidelityFX is loaded before the D3D12 device
+  is made, so vkd3d-proton loads AMD's FSR 4 driver part (`amdxc64.dll`) with it. The title's own console FSR
+  only takes a 1920x1080 output and leaves the world black.
+- **AMD frame generation** (`VICTORY_FIDELITYFX_FRAMEGEN=1`, diagnostics builds), from the Valhalla fork. The
+  title's UI layer is kept out of the generated frames, so text and the minimap do not smear. The stats panel
+  shows the displayed and the real frame rate.
+- **Mouse look** from the Valhalla fork. A click into the window captures the mouse and Esc/P frees it. The
+  camera turns per frame through the inverse of the title's stick curve, so slow movements are not lost in the
+  dead zone. Controller, keyboard and mouse feed one pad.
+- Scripts that keep everything outside the source tree: `valhalla/play.sh` and `valhalla/build.sh`.
 
-## Run
+## Measured
+
+On one PC (Ryzen 5 7500F, 32 GB, Radeon RX 9070 XT with resizable BAR, Arch-based Linux, Wine 11.23), Series X
+profile, ray tracing off, free roam, the median of 5-second windows:
+
+| | frame time | frames per second |
+|---|---|---|
+| Valhalla (copying, 2560x1440, FSR 4 Quality) | 67.3 ms | ~15 |
+| Valhalla-xmem, 2560x1440, no upscaler | 25.9 ms | ~39 |
+| Valhalla-xmem, 2560x1440, FSR 4 Quality | 26.1 ms | ~38 |
+| Valhalla-xmem, 2560x1440, FSR 4 Quality + frame generation | 37.5 ms real | ~27 real, ~53 shown |
+| Valhalla-xmem, 2560x1440, ray tracing on | 97.1 ms | ~10 |
+
+The first two lines are 3 runs each. The other lines are single runs, and the scenes differed.
+
+## Requirements
+
+- **An AMD graphics card** (tested: RDNA 4) **with resizable BAR on**. Without it the runtime stops at start.
+  NVIDIA and Intel cards do not work: the memory mapping is a RADV patch.
+- **Linux with Wine 11.23 or newer** (`/usr/bin/wine`). Proton also works (`WINE_BIN`/`WINESERVER_BIN`/`PREFIX`).
+- **32 GB of RAM** or more.
+- To build: Rust (the toolchain in `rust-toolchain.toml`), [cargo-xwin](https://github.com/rust-cross/cargo-xwin),
+  clang/lld, and for the drivers git, meson, ninja, python-mako, glslang and mingw-w64.
+
+## Setup
+
+Everything that is built, downloaded or derived goes to `VALHALLA_HOME`. The default is a folder
+`valhalla-xmem-home` beside this repository, never inside it.
 
 ```sh
-./setup.sh
-echo 'GAME=/path/to/your/dump' > run.conf
-./run.sh shaders
-./run.sh play
+valhalla/build.sh drivers   # patched RADV + vkd3d-proton (a few minutes)
+valhalla/build.sh           # victory.exe (diagnostics profile)
+echo /path/to/your/dump > ../valhalla-xmem-home/game-dir.txt
+# put the third-party DLLs into ../valhalla-xmem-home/dlls/ (see below)
+valhalla/play.sh shaders    # translate the shaders ahead (once)
+python3 valhalla/launcher/valhalla.py
 ```
 
-`setup.sh` fetches and builds Mesa, vkd3d-proton, a wineserver for your Wine,
-the Windows SDK and VIctory itself. It names any tool it misses.
-Saves, caches and logs stay in `local/`.
+Or without the launcher: `valhalla/play.sh` (1080p), `XOUT=2560x1440 FSR=1 valhalla/play.sh`, or
+`FSR=1 FG=1 valhalla/play.sh`. The first start builds the pipelines and takes about 5–7 minutes.
 
-The first `play` prepares every pipeline from your dump before the game opens:
-several minutes and about 6 GiB of cache. If you interrupt it, run `play` again
-and it resumes.
+## Third-party DLLs
 
-Settings go after the mode, or in `run.conf`:
+These are not part of this repository and are under their makers' licences. Get them yourself and put them
+into `VALHALLA_HOME/dlls/`:
 
-| Setting | Effect |
-|---------|--------|
+| File | Where from | Needed for |
+|---|---|---|
+| `dxgi.dll` | [DXVK](https://github.com/doitsujin/dxvk/releases) 3.1.1, `x64/` | always |
+| `d3dcompiler_47.dll` | Microsoft (Windows SDK; xmem's `setup.sh` fetches it) | always |
+| `dxil.dll` | Microsoft [DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler/releases), `bin/x64/` | always |
+| `fidelityfx/amd_fidelityfx_upscaler_dx12.dll`, `fidelityfx/amd_fidelityfx_framegeneration_dx12.dll` | AMD [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) | FSR, frame generation |
+| `fsr4/amdxc64.dll` | a Proton install, `files/lib/wine/x86_64-windows/` | FSR 4 |
+| `fsr4/amdxcffx64.dll` | a Proton install, `contrib/` | FSR 4 |
+
+## Settings
+
+`valhalla/play.sh` reads these settings. The launcher sets them for you.
+
+| Variable | Effect |
+|---|---|
+| `XOUT=2560x1440` | output size (default 1920x1080) |
+| `FSR=1` | AMD FSR 4 Quality (`VICTORY_FFX_SCALE=0.5` for Performance) |
+| `FG=1` | AMD frame generation (needs `FSR=1`) |
+| `VICTORY_BVH_BUILDER=1` | ray tracing |
+| `VICTORY_PANEL=1` | stats panel (F3 shows and hides it) |
+| `VICTORY_MOUSE_SENS=1.0` | mouse sensitivity (1.0: 0.065° a pixel) |
 | `CONSOLE=series-s` | Series S profile |
-| `VICTORY_OUTPUT=2560x1440` | Render size |
-| `VICTORY_FULLSCREEN=1` | Borderless full screen |
-| `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
-| `VICTORY_BVH_BUILDER=0` | No ray tracing |
-| `VICTORY_FSR_4K=performance` | FSR 4 to 4K, after `./setup.sh fsr4` |
-| `MUTE=1` | No sound |
 
-## Patches
+## Known issues
 
-`patches/` holds what changes in Mesa, vkd3d-proton and Wine. Edit under
-`deps/<name>`, rebuild with `./setup.sh <name>`, save with
-`tools/patch.sh <name>`.
+- The title can crash in the first minutes after a start (in its own code); start it again.
+- Ray tracing is about three times slower.
+- Frame generation costs about 11 ms of each real frame at 1440p.
 
-## Credits
+## Licence and credits
 
-[VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors,
-through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
-[fxceless](https://github.com/fxceless/victory-fork),
-[DexNom](https://github.com/DexNom/VIctory),
-[Belobug](https://github.com/Belobug/VIctory-Belobug-AMD),
-[FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY),
-[myokex](https://github.com/myokex/victory-amd),
-[triippywhale](https://github.com/triippywhale/VIctory-7900XTX),
-[trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA),
-[PastiiJay](https://github.com/PastiiJay/klbf-lab), Geckomacabre,
-cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
+GPL-3.0-or-later, see [LICENSE](LICENSE). The source of every change is in this repository.
 
-## License
+- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors.
+- [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) by lobomfz: the unified memory (RADV patch, runtime
+  side) and much more; its own credits are in [docs/README-xmem.md](docs/README-xmem.md).
+- The Valhalla fork by Slaktarn: launcher, mouse look and frame generation, ported here.
+- The forks xmem credits: avatarmanz, fxceless, DexNom, Belobug, FQY55kai, myokex, triippywhale, trustno1-coder,
+  PastiiJay, Geckomacabre, cxy0072019-sketch, and others.
+- Ported changes name their origin in the commit messages.
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+**Third-party data:** `crates/victory-formats/src/bcpack-tables.bin` holds the constant tables of the BCPack
+texture format. They come from upstream VIctory and are needed to decode BCPack textures. They are not covered
+by this repository's licence (see [docs/asset-policy.md](docs/asset-policy.md), "The one exception").
+
+This project is not affiliated with Microsoft, AMD, Valve or any game publisher. Use it only with titles you own.
