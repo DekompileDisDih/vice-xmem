@@ -50,10 +50,12 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = [
-    "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",
+    "keys", "victory-gpu/diagnostics", "victory-loader/diagnostics", "dep:windows-core",
     "windows/Win32_Media_Audio", "windows/Win32_System_Com",
     "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Threading", "windows/Win32_System_Variant",
 ]
+# Only the scripted keys (`VICTORY_KEYS`): for unattended runs of a release build without a pad.
+keys = []
 
 [lints]
 workspace = true

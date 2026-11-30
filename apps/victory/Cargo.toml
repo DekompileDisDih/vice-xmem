@@ -33,6 +33,8 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# Only the scripted keys (`VICTORY_KEYS`) in a release build: unattended runs without a pad.
+keys = ["victory-hle/keys"]
 
 [lints]
 workspace = true

@@ -109,6 +109,16 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+static BEGUN_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// `hook` runs each time a frame begins, on the title's thread, before the
+/// title goes on: it must be short (input wakes its poll with it, so the
+/// mouse's movement of the frame before is there when the title reads).
+/// The first one set stays.
+pub fn on_begun(hook: fn()) {
+    let _ = BEGUN_HOOK.set(hook);
+}
+
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -239,6 +249,9 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        if let Some(hook) = BEGUN_HOOK.get() {
+            hook();
+        }
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

@@ -161,6 +161,46 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
+/// A left click into the game window turns mouse look on, as PC games
+/// capture the mouse on the first click (`VICTORY_KBM_PC=1`; on by default,
+/// `VICTORY_MOUSE_AUTOLOCK=0`: only F2 or `` ` `` turns it on). That click
+/// itself does not fire (no RT): it only captures.
+#[cfg(windows)]
+fn mouse_autolock() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_MOUSE_AUTOLOCK").map_or(true, |v| parse_env_flag(&v)));
+    *ON
+}
+
+/// The dead zone of a pad's sticks, a share of their travel
+/// (`VICTORY_PAD_DEADZONE`, 0 up to 1; 0 unless set: titles apply their own).
+#[cfg(windows)]
+fn pad_deadzone() -> f32 {
+    static DEADZONE: LazyLock<f32> =
+        LazyLock::new(|| deadzone_of(std::env::var("VICTORY_PAD_DEADZONE").ok().as_deref()));
+    *DEADZONE
+}
+
+/// The dead zone `text` asks for (none if it is no number from 0 up to 1).
+#[cfg(any(windows, test))]
+fn deadzone_of(text: Option<&str>) -> f32 {
+    text.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| (0.0..1.0).contains(v)).unwrap_or(0.0)
+}
+
+/// An axis at `v` with a dead zone: nothing inside it, and from its edge on
+/// up to full travel at full travel.
+#[cfg(any(windows, test))]
+fn apply_pad_deadzone(v: f32, deadzone: f32) -> f32 {
+    let travel = v.abs();
+    if deadzone <= 0.0 {
+        v
+    } else if travel <= deadzone {
+        0.0
+    } else {
+        v.signum() * (travel - deadzone) / (1.0 - deadzone)
+    }
+}
+
 /// Invert mouse Y axis for `VICTORY_KBM_PC=1` (`VICTORY_MOUSE_INVERT_Y=1`).
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
@@ -169,45 +209,129 @@ fn mouse_invert_y() -> bool {
     *INVERT
 }
 
-/// Exponentially smoothed mouse-delta to right-stick velocity converter.
+/// Mouse movement to the right stick, frame by frame.
 ///
-/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
-/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
-/// the next rendered frame to sample them while settling cleanly to zero.
+/// Measured with `VICTORY_STICK` against the camera's axes frame by frame: the title turns the camera a fixed angle *per
+/// frame* for a stick deflection, whatever the frame lasted; nothing below
+/// a dead zone of about 0.2; above it about `3.67° * ((s - 0.2) / 0.8)^3.15`
+/// a frame (0.4: 0.046°, 0.5: 0.17°, 0.7: 0.83°). A stick proportional to
+/// the mouse's speed (the smoothing used before) therefore did nothing for
+/// slow movement and jumped to full turning for a little more: jerky.
+///
+/// So the pixels moved are summed, and at each frame the title begins
+/// ([`victory_gpu::frame::on_begun`]) the sum of the frame before becomes
+/// the turn this frame should make: `DEG_PER_PX` degrees a pixel, put
+/// through the inverse of the title's curve (on the stick's length, so the
+/// direction stays). The stick then holds still for the whole frame, so
+/// the title sees the same value however late in the frame it reads.
+/// A turn beyond the title's fastest is carried into the next frames (up
+/// to `CARRY_FRAMES` of them), so a quick flick still turns as far.
+/// `VICTORY_MOUSE_DEADZONE`, `VICTORY_MOUSE_CURVE` and
+/// `VICTORY_MOUSE_MAX_DEG` override the measured values (another title,
+/// another version; `VICTORY_MOUSE_DEADZONE=0 VICTORY_MOUSE_CURVE=1` is a
+/// plain linear stick).
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseLook {
-    vx: f32,
-    vy: f32,
+    /// Degrees (x right, y up) still to turn.
+    pending: (f32, f32),
+    /// The stick held for the current frame.
+    out: (f32, f32),
+    /// The frame `out` was made at.
+    frame: u64,
+    /// Time since `out` was made (no frames: loading or paused).
+    since: Duration,
+}
+
+/// The title's stick response (see [`MouseLook`]).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct StickCurve {
+    deadzone: f32,
+    exponent: f32,
+    max_deg: f32,
+}
+
+#[cfg(any(windows, test))]
+impl StickCurve {
+    const MEASURED: Self = Self { deadzone: 0.2, exponent: 3.15, max_deg: 3.67 };
+
+    #[cfg(windows)]
+    fn get() -> Self {
+        static CURVE: LazyLock<StickCurve> = LazyLock::new(|| {
+            let var = |name: &str, ok: fn(f32) -> bool, default: f32| {
+                std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&v| v.is_finite() && ok(v)).unwrap_or(default)
+            };
+            let m = StickCurve::MEASURED;
+            let curve = StickCurve {
+                deadzone: var("VICTORY_MOUSE_DEADZONE", |v| (0.0..0.9).contains(&v), m.deadzone),
+                exponent: var("VICTORY_MOUSE_CURVE", |v| (0.2..=8.0).contains(&v), m.exponent),
+                max_deg: var("VICTORY_MOUSE_MAX_DEG", |v| v > 0.0, m.max_deg),
+            };
+            tracing::info!(deadzone = curve.deadzone, exponent = curve.exponent, max_deg = curve.max_deg, "mouse look: the title's stick curve");
+            curve
+        });
+        *CURVE
+    }
+
+    /// The stick that turns `(x, y)` degrees in one frame (at most the
+    /// fastest turn).
+    fn stick(self, x: f32, y: f32) -> (f32, f32) {
+        let length = x.hypot(y);
+        if length < 1e-4 {
+            return (0.0, 0.0);
+        }
+        let share = (length / self.max_deg).min(1.0);
+        let deflection = self.deadzone + (1.0 - self.deadzone) * share.powf(1.0 / self.exponent);
+        let k = deflection.min(1.0) / length;
+        (x * k, y * k)
+    }
 }
 
 #[cfg(any(windows, test))]
 impl MouseLook {
-    const BASE_SENS: f32 = 0.022;
-    const HALF_LIFE_SECS: f32 = 0.045;
-    const DEADZONE: f32 = 0.015;
+    /// Degrees a pixel at `VICTORY_MOUSE_SENS=1`: about 5,540 pixels a full
+    /// turn (8.8 cm at 1,600 dpi; 0.1 was too fast in play). The launcher's
+    /// "Mouse sensitivity" scales it.
+    const DEG_PER_PX: f32 = 0.065;
+    /// How many frames of the fastest turn a flick may still owe.
+    const CARRY_FRAMES: f32 = 3.0;
+    /// No frame for this long: the stick goes back to rest.
+    const STALE: Duration = Duration::from_millis(250);
 
     fn reset(&mut self) {
-        self.vx = 0.0;
-        self.vy = 0.0;
+        *self = Self { frame: self.frame, ..Self::default() };
     }
 
-    fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
-        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
-        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
-        let scale = Self::BASE_SENS * sens;
+    /// One poll: `(dx, dy)` pixels moved over `dt`; `frame` the frames the
+    /// title has begun so far.
+    #[allow(clippy::too_many_arguments)]
+    fn step(&mut self, dx: i32, dy: i32, dt: Duration, frame: u64, curve: StickCurve, sens: f32, invert_y: bool) -> (f32, f32) {
         let y_sign = if invert_y { 1.0 } else { -1.0 };
-        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
-        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
-        // Only snap tiny residual decay to zero at rest so low-sensitivity
-        // 1-pixel movements are never dropped.
-        if dx == 0 && self.vx.abs() < Self::DEADZONE {
-            self.vx = 0.0;
+        let deg = Self::DEG_PER_PX * sens;
+        let limit = curve.max_deg * (1.0 + Self::CARRY_FRAMES);
+        let (px, py) = self.pending;
+        let (px, py) = (px + dx as f32 * deg, py + dy as f32 * deg * y_sign);
+        let length = px.hypot(py);
+        let k = if length > limit { limit / length } else { 1.0 };
+        self.pending = (px * k, py * k);
+        self.since += dt;
+        if frame != self.frame {
+            self.frame = frame;
+            self.since = Duration::ZERO;
+            // This frame's turn: what is pending, at most the fastest; the
+            // rest waits for the next frames.
+            let (px, py) = self.pending;
+            let length = px.hypot(py);
+            let k = if length > curve.max_deg { curve.max_deg / length } else { 1.0 };
+            let (tx, ty) = (px * k, py * k);
+            self.pending = (px - tx, py - ty);
+            self.out = curve.stick(tx, ty);
+        } else if self.since >= Self::STALE {
+            self.out = (0.0, 0.0);
+            self.pending = (0.0, 0.0);
         }
-        if dy == 0 && self.vy.abs() < Self::DEADZONE {
-            self.vy = 0.0;
-        }
-        (self.vx, self.vy)
+        self.out
     }
 }
 
@@ -779,6 +903,15 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+/// The poll thread's wake-up: set at each frame the title begins.
+static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn wake_poll() {
+    let (woken, wake) = &WAKE;
+    *lock(woken) = true;
+    wake.notify_one();
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -820,9 +953,18 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
+        // Polled every POLL and right when the title begins a frame, so the
+        // mouse look's turn for it (`MouseLook`) is there when it reads.
+        victory_gpu::frame::on_begun(wake_poll);
         std::thread::spawn(move || {
             loop {
-                std::thread::sleep(POLL);
+                let (woken, wake) = &WAKE;
+                let mut now = lock(woken);
+                if !*now {
+                    now = wake.wait_timeout(now, POLL).unwrap_or_else(PoisonError::into_inner).0;
+                }
+                *now = false;
+                drop(now);
                 hub.poll();
             }
         });
@@ -1663,7 +1805,7 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1677,8 +1819,8 @@ mod host {
         XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId, HTCLIENT,
-        PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
+        ClipCursor, GetCursorPos, GetForegroundWindow, GetWindowInfo, GetWindowThreadProcessId,
+        HTCLIENT, PostMessageW, SetCursorPos, WINDOWINFO, WM_MOUSEMOVE, WM_SETCURSOR,
     };
 
     use super::*;
@@ -1703,9 +1845,9 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
+    /// Raw values but for a dead zone asked for ([`super::pad_deadzone`]).
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        let stick = |v: i16| super::apply_pad_deadzone((f32::from(v) / 32767.0).max(-1.0), super::pad_deadzone());
         PadState {
             buttons: BUTTONS
                 .iter()
@@ -1730,6 +1872,82 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The left button was down at the last poll (edge for autolock).
+        lmb_was_down: bool,
+        /// The click that captured the mouse: not a trigger until released.
+        capture_click: bool,
+        /// The pretend mouse of `VICTORY_MOUSE_MOVE` (scripted measurements).
+        #[cfg(feature = "keys")]
+        script_look: ScriptLook,
+    }
+
+    /// Debugging aid for measuring how the camera answers, unattended:
+    /// `VICTORY_STICK=<from>-<to>:<x>:<y>,...` holds the right stick at
+    /// `(x, y)` over those seconds; `VICTORY_MOUSE_MOVE=<from>-<to>:<x>:<y>,...`
+    /// moves a pretend mouse that many pixels a second, through the same
+    /// mouse look as the real one. Seconds count as in `VICTORY_KEYS`; they
+    /// override the first pad's right stick (the scripted runs' pad).
+    #[cfg(feature = "keys")]
+    #[derive(Default)]
+    struct ScriptLook {
+        look: MouseLook,
+        last: Option<Instant>,
+        carry: (f32, f32),
+    }
+
+    #[cfg(feature = "keys")]
+    type Axes = Vec<(Duration, Duration, f32, f32)>;
+
+    #[cfg(feature = "keys")]
+    fn script_axes(list: &str) -> Axes {
+        list.split(',')
+            .filter_map(|entry| {
+                let (at, rest) = entry.split_once(':')?;
+                let (x, y) = rest.split_once(':').unwrap_or((rest, "0"));
+                let (from, to) = at.split_once('-')?;
+                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+                Some((time(from)?, time(to)?, x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "keys")]
+    impl ScriptLook {
+        /// The right stick the scripts ask for now, if any.
+        fn stick(&mut self) -> Option<(f32, f32)> {
+            static START: LazyLock<Instant> = LazyLock::new(|| {
+                let epoch = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                tracing::info!(epoch_ms = epoch as u64, "scripted look: seconds count from here");
+                Instant::now()
+            });
+            static STICK: LazyLock<Axes> =
+                LazyLock::new(|| script_axes(&std::env::var("VICTORY_STICK").unwrap_or_default()));
+            static MOVE: LazyLock<Axes> =
+                LazyLock::new(|| script_axes(&std::env::var("VICTORY_MOUSE_MOVE").unwrap_or_default()));
+            if STICK.is_empty() && MOVE.is_empty() {
+                return None;
+            }
+            let now = Instant::now();
+            let t = now.saturating_duration_since(*START);
+            let during = |axes: &Axes| axes.iter().find(|&&(from, to, _, _)| (from..to).contains(&t)).map(|&(_, _, x, y)| (x, y));
+            if let Some(stick) = during(&STICK) {
+                return Some(stick);
+            }
+            let dt = self.last.replace(now).map_or(POLL, |prev| now.saturating_duration_since(prev));
+            let Some((vx, vy)) = during(&MOVE) else {
+                self.look.reset();
+                self.carry = (0.0, 0.0);
+                return None;
+            };
+            // Whole pixels, as a mouse reports them; the rest carries over.
+            let fx = vx * dt.as_secs_f32() + self.carry.0;
+            let fy = vy * dt.as_secs_f32() + self.carry.1;
+            let (dx, dy) = (fx.trunc(), fy.trunc());
+            self.carry = (fx - dx, fy - dy);
+            Some(self.look.step(dx as i32, dy as i32, dt, victory_gpu::frames_begun(), StickCurve::get(), mouse_sens(), mouse_invert_y()))
+        }
     }
 
     impl Host {
@@ -1739,6 +1957,23 @@ mod host {
             }
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
+            // Keep the cursor inside the client area while locked. Under
+            // Wine on Wayland (XWayland) a cursor warp is only honoured
+            // reliably while the pointer is confined; without it the cursor
+            // runs into the screen edge and the camera stops turning.
+            let clip = if locked { hwnd.and_then(client_rect_screen) } else { None };
+            // SAFETY: a valid RECT or null (null frees the cursor).
+            unsafe {
+                match clip {
+                    Some((left, top, right, bottom)) => {
+                        let rect = RECT { left, top, right, bottom };
+                        ClipCursor(&rect);
+                    }
+                    None => {
+                        ClipCursor(std::ptr::null());
+                    }
+                }
+            }
             if let Some(hwnd) = hwnd {
                 // Prompt the window's UI thread to run WM_SETCURSOR right away
                 // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
@@ -1761,6 +1996,8 @@ mod host {
             self.mouse_last_poll = None;
             self.toggle_was_down = false;
             self.mouse_buttons.reset();
+            self.lmb_was_down = false;
+            self.capture_click = false;
         }
     }
 
@@ -1774,7 +2011,7 @@ mod host {
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 // A scripted run with no pad gets a host pad in slot 0: the
                 // title's account screen does not take the stand-in's A.
-                #[cfg(feature = "diagnostics")]
+                #[cfg(feature = "keys")]
                 if slot == 0 && std::env::var_os("VICTORY_KEYS").is_some() {
                     let mut pad = convert(&state.Gamepad);
                     for vk in scripted() {
@@ -1783,6 +2020,9 @@ mod host {
                         {
                             pad.buttons |= button;
                         }
+                    }
+                    if let Some((x, y)) = self.script_look.stick() {
+                        (pad.right_x, pad.right_y) = (x, y);
                     }
                     return Some(pad);
                 }
@@ -1802,7 +2042,7 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "keys")]
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) =
@@ -1816,9 +2056,9 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
+            #[cfg(feature = "keys")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
+            #[cfg(not(feature = "keys"))]
             let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1906,6 +2146,22 @@ mod host {
                 return PadState::default();
             }
 
+            // Autolock: a fresh left click inside the client area captures.
+            let lmb_down = key_down(0x01);
+            let in_client_now =
+                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+            if mouse_autolock() && !self.mouse_locked && lmb_down && !self.lmb_was_down && in_client_now {
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.capture_click = true;
+                self.mouse_look.reset();
+                tracing::info!("mouse look on (left click into the window; F2 / Esc toggle)");
+            }
+            self.lmb_was_down = lmb_down;
+            if self.capture_click && !lmb_down {
+                self.capture_click = false;
+            }
+
             let now = Instant::now();
             let dt = self
                 .mouse_last_poll
@@ -1943,8 +2199,15 @@ mod host {
                     }
                 };
                 if self.mouse_locked {
-                    self.mouse_look
-                        .step(dx, dy, dt, mouse_sens(), mouse_invert_y())
+                    self.mouse_look.step(
+                        dx,
+                        dy,
+                        dt,
+                        victory_gpu::frames_begun(),
+                        StickCurve::get(),
+                        mouse_sens(),
+                        mouse_invert_y(),
+                    )
                 } else {
                     (0.0, 0.0)
                 }
@@ -1955,10 +2218,13 @@ mod host {
 
             let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
+            let [mut lmb, rmb, mmb] = self.mouse_buttons.update(
                 [key_down(0x01), key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
             );
+            if self.capture_click {
+                lmb = false;
+            }
             let mut pad = PadState {
                 right_x,
                 right_y,
@@ -1982,7 +2248,9 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
+    /// In diagnostics builds, and in release builds with `--features keys`
+    /// (unattended runs without a pad).
+    #[cfg(feature = "keys")]
     fn scripted() -> Vec<u8> {
         type Keys = Vec<(Duration, Duration, u8)>;
         fn parse(name: &str) -> Keys {
@@ -2124,6 +2392,20 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {
+        let at = |v| apply_pad_deadzone(v, 0.10);
+        assert_eq!((at(1500.0 / 32767.0), at(-1500.0 / 32767.0)), (0.0, 0.0));
+        assert!((at(1.0) - 1.0).abs() < 1e-6 && (at(-1.0) + 1.0).abs() < 1e-6);
+        assert!(at(0.11) > 0.0 && at(0.11) < 0.02 && at(-0.11) < 0.0);
+        // None asked for, or no number from 0 up to 1: raw values.
+        for text in [None, Some(""), Some("x"), Some("1"), Some("-0.1"), Some("nan"), Some("inf")] {
+            assert_eq!(deadzone_of(text), 0.0, "{text:?}");
+        }
+        assert_eq!(deadzone_of(Some(" 0.2 ")), 0.2);
+        assert_eq!(apply_pad_deadzone(0.01, 0.0), 0.01);
+    }
 
     #[derive(Default)]
     struct FakeHost {
@@ -2600,31 +2882,57 @@ mod tests {
         );
         release(r);
 
+        // Mouse look: the title's turn a frame for the stick it reads.
+        let curve = StickCurve::MEASURED;
+        let title_turn = |(x, y): (f32, f32)| {
+            let length = f32::hypot(x, y);
+            if length <= curve.deadzone {
+                return 0.0;
+            }
+            curve.max_deg * ((length.min(1.0) - curve.deadzone) / (1.0 - curve.deadzone)).powf(curve.exponent)
+        };
         let mut look = MouseLook::default();
-        let (rx, ry) = look.step(20, -10, POLL, 1.0, false);
-        assert!(
-            (0.3..=1.0).contains(&rx),
-            "mouse right should push +right_x, got {rx}"
-        );
-        assert!(
-            (0.15..=1.0).contains(&ry),
-            "mouse up (-dy) should push +right_y, got {ry}"
-        );
+        // Moved before the frame begins: nothing yet.
+        assert_eq!(look.step(20, -10, POLL, 0, curve, 1.0, false), (0.0, 0.0));
+        // The frame begins: right +x, up (-dy) +y, and the title turns
+        // as many degrees as the pixels ask (DEG_PER_PX a pixel).
+        let (rx, ry) = look.step(0, 0, POLL, 1, curve, 1.0, false);
+        assert!(rx > 0.0 && ry > 0.0, "got {rx} {ry}");
+        let turned = title_turn((rx, ry));
+        assert!((turned - MouseLook::DEG_PER_PX * f32::hypot(20.0, 10.0)).abs() < 0.01, "turned {turned}");
+        // The stick holds for the whole frame, then rests when nothing moved.
+        assert_eq!(look.step(0, 0, POLL, 1, curve, 1.0, false), (rx, ry));
+        assert_eq!(look.step(0, 0, POLL, 2, curve, 1.0, false), (0.0, 0.0));
+        // One pixel is past the dead zone and turns DEG_PER_PX degrees.
+        look.step(1, 0, POLL, 2, curve, 1.0, false);
+        let fine = look.step(0, 0, POLL, 3, curve, 1.0, false);
+        assert!(fine.0 > curve.deadzone, "1 px is in the dead zone: {fine:?}");
+        assert!((title_turn(fine) - MouseLook::DEG_PER_PX).abs() < 0.005);
+        // Linear: twice the pixels, twice the turn (below the fastest).
+        look.step(10, 0, POLL, 3, curve, 1.0, false);
+        let ten = title_turn(look.step(0, 0, POLL, 4, curve, 1.0, false));
+        look.step(20, 0, POLL, 4, curve, 1.0, false);
+        let twenty = title_turn(look.step(0, 0, POLL, 5, curve, 1.0, false));
+        assert!((twenty / ten - 2.0).abs() < 0.01, "{ten} {twenty}");
+        // A flick past the fastest turn is carried into the next frames.
+        look.step(100, 0, POLL, 5, curve, 1.0, false);
+        let mut total = 0.0;
+        for frame in 6..12 {
+            total += title_turn(look.step(0, 0, POLL, frame, curve, 1.0, false));
+        }
+        assert!((total - 100.0 * MouseLook::DEG_PER_PX).abs() < 0.05, "flick turned {total}");
         // Inverted Y flips the vertical axis.
         look.reset();
-        let (_, ry_inv) = look.step(0, -10, POLL, 1.0, true);
-        assert!(ry_inv < -0.15, "invert_y should flip right_y, got {ry_inv}");
-        // Decays back to zero when the mouse stops moving.
+        look.step(0, -10, POLL, 11, curve, 1.0, true);
+        let (_, ry_inv) = look.step(0, 0, POLL, 12, curve, 1.0, true);
+        assert!(ry_inv < -curve.deadzone, "invert_y should flip right_y, got {ry_inv}");
+        // No frames (loading): back to rest.
+        look.step(30, 0, POLL, 12, curve, 1.0, false);
+        let mut held = (1.0, 1.0);
         for _ in 0..40 {
-            look.step(0, 0, POLL, 1.0, false);
+            held = look.step(0, 0, POLL, 13, curve, 1.0, false);
         }
-        assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
-        // Low-sensitivity 1-pixel movement is not swallowed by the rest deadzone.
-        let (fine_x, _) = look.step(1, 0, POLL, 0.3, false);
-        assert!(
-            fine_x > 0.0,
-            "1px low-sens motion should stay non-zero, got {fine_x}"
-        );
+        assert_eq!(held, (0.0, 0.0));
 
         // Strict boolean env parsing rejects "false", "0", " 0 ", and "".
         assert!(parse_env_flag("1"));
