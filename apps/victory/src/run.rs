@@ -90,6 +90,15 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // As in Valhalla: with VICTORY_FIDELITYFX_DIR the PC's FidelityFX serves the title's at any
+        // output size. Without it the title's own Xbox FSR 4 runs, whose shipping tables only take a
+        // 1920x1080 output (at 2560x1440 the title stops on a division by zero, runs 187 and 197).
+        if let Some(dir) = cfg.fidelityfx_dir.as_deref() {
+            match victory_hle::modules::fidelityfx::use_host_dir(dir) {
+                Ok(()) => {}
+                Err(why) => tracing::warn!(folder = %dir.display(), "FidelityFX: {why}; the title's own DLLs run"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
