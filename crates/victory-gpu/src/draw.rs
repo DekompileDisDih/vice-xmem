@@ -1865,6 +1865,22 @@ impl State {
                     );
                     return false;
                 };
+                if ready.hw_bvh_ran {
+                    // `hw_bvh::sync_frame*` recorded compute work on `list`,
+                    // clobbering compute root signature, PSO, and `page_param`.
+                    // SAFETY: `l` is an open list and `p` is the live pipeline being bound.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(&p.root);
+                            if let Some(param) = stage.page_param {
+                                l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
+                            }
+                        } else {
+                            self.host_roots[1] = 0;
+                        }
+                        l.SetPipelineState(&p.pso);
+                    }
+                }
                 Some(ready)
             } else {
                 None
