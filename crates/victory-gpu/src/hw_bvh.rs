@@ -2208,11 +2208,13 @@ pub(crate) fn sync_frame_in_place(
         false,
     );
     let mut built_this_frame = 0usize;
+    let mut scanned_this_frame = 0usize;
     mgr.inst_scan_seen.clear();
     for i in 0..count_this_frame {
         if built_this_frame >= MAX_BLASES_PER_FRAME {
             break;
         }
+        scanned_this_frame = i + 1;
         let off = i * 128;
         let blas_addr_256 =
             u32::from_le_bytes(mgr.inst_scan_buf[off + 60..off + 64].try_into().unwrap());
@@ -2259,7 +2261,7 @@ pub(crate) fn sync_frame_in_place(
         }
     }
     mgr.inst_scan_pass_built += built_this_frame;
-    mgr.inst_scan_cursor = start_idx + count_this_frame;
+    mgr.inst_scan_cursor = start_idx + scanned_this_frame;
     if mgr.inst_scan_cursor >= total_insts {
         mgr.inst_scan_cursor = 0;
         if mgr.inst_scan_pass_built == 0 {
