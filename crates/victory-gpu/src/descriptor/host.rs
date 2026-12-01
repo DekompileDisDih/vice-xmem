@@ -903,6 +903,12 @@ struct Waiting {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Slots indexed by `(due_frame, slot_index)` so `all_due` and `census` only
+    /// visit due slots instead of scanning all ~30,000 queued slots every frame.
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// Counts per [`waiting_kind`] (`[never_looked, waiting_for_memory, partly_uploaded]`),
+    /// kept up to date on every insert/remove/edit so `census` is O(due).
+    kinds: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -978,20 +984,27 @@ impl TextureQueue {
 
     fn insert(&mut self, index: u32, waiting: Waiting) {
         self.forget_hold(index);
+        let (due, kind) = (waiting.due, waiting_kind(&waiting));
+        self.kinds[kind] += 1;
         let old = self.slots.insert(index, waiting);
-        if old.is_none() {
+        if let Some(old) = old {
+            self.by_due.remove(&(old.due, index));
+            self.kinds[waiting_kind(&old)] -= 1;
+        } else {
             self.queued.set(index, true);
         }
+        self.by_due.insert((due, index));
     }
 
     fn take_out(&mut self, index: u32) -> bool {
         self.forget_hold(index);
-        let old = self.slots.remove(&index);
-        let was = old.is_some();
-        if was {
-            self.queued.set(index, false);
-        }
-        was
+        let Some(old) = self.slots.remove(&index) else {
+            return false;
+        };
+        self.by_due.remove(&(old.due, index));
+        self.kinds[waiting_kind(&old)] -= 1;
+        self.queued.set(index, false);
+        true
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1049,7 +1062,11 @@ impl TextureQueue {
     /// The slots due at `frame`, for [`TextureQueue::in_order`].
     fn all_due(&self, frame: u64) -> Due {
         let mut due = Due::default();
-        for (&index, w) in self.slots.iter().filter(|(_, w)| w.due <= frame) {
+        for (index, w) in self
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|&(_, index)| self.slots.get(&index).map(|w| (index, w)))
+        {
             due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
         }
         due
@@ -1092,7 +1109,17 @@ impl TextureQueue {
         let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
             return false;
         };
+        let (was_due, was_kind) = (w.due, waiting_kind(w));
         edit(w);
+        let (now_due, now_kind) = (w.due, waiting_kind(w));
+        if was_due != now_due {
+            self.by_due.remove(&(was_due, index));
+            self.by_due.insert((now_due, index));
+        }
+        if was_kind != now_kind {
+            self.kinds[was_kind] -= 1;
+            self.kinds[now_kind] += 1;
+        }
         true
     }
 
@@ -1247,19 +1274,28 @@ impl TextureQueue {
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
     fn census(&self, frame: u64) -> [u64; 5] {
-        let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
-        for w in self.slots.values() {
-            if w.mapped > 0 {
-                c[3] += 1;
-            } else if w.looks > 0 {
-                c[2] += 1;
-            }
-            if w.due <= frame {
-                c[1] += 1;
-                c[4] = c[4].max(frame.saturating_sub(w.written));
-            }
+        let mut c = [self.slots.len() as u64, 0, self.kinds[1], self.kinds[2], 0];
+        for w in self
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|(_, index)| self.slots.get(index))
+        {
+            c[1] += 1;
+            c[4] = c[4].max(frame.saturating_sub(w.written));
         }
         c
+    }
+}
+
+/// What a queued slot waits as, for [`TextureQueue::census`]: 0 never looked at,
+/// 1 waiting for its memory (looked at, nothing uploaded), 2 uploaded in part.
+fn waiting_kind(w: &Waiting) -> usize {
+    if w.mapped > 0 {
+        2
+    } else if w.looks > 0 {
+        1
+    } else {
+        0
     }
 }
 

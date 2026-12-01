@@ -3282,6 +3282,40 @@ fn hand_out_at(
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Placed textures found before (`texture_at`) are looked up in 64 hash-table
+/// shards under shared `RwLock`s ahead of the single `PLACED_TEXTURES` mutex
+/// (`VICTORY_PLACED_SHARDS=1`, off by default). Lock order is always
+/// `PLACED_TEXTURES` -> `PLACED_FOUND[shard]`.
+#[cfg(windows)]
+fn placed_shards() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_SHARDS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+const PLACED_SHARD_COUNT: usize = 64;
+
+#[cfg(windows)]
+type PlacedFound = std::collections::HashMap<
+    (u64, [u32; 14]),
+    usize,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[cfg(windows)]
+static PLACED_FOUND: std::sync::LazyLock<Vec<std::sync::RwLock<PlacedFound>>> =
+    std::sync::LazyLock::new(|| (0..PLACED_SHARD_COUNT).map(|_| Default::default()).collect());
+
+#[cfg(windows)]
+fn placed_shard(address: u64, key: &[u32; 14]) -> &'static std::sync::RwLock<PlacedFound> {
+    let mixed = (address
+        ^ (u64::from(key[2]) << 40)
+        ^ (u64::from(key[3]) << 20)
+        ^ u64::from(key[8]))
+    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &PLACED_FOUND[(mixed >> 58) as usize % PLACED_SHARD_COUNT]
+}
+
 #[cfg(windows)]
 pub(crate) struct Placed(usize);
 
@@ -3356,6 +3390,21 @@ fn trim_placed_later(length: usize) {
                                 && r.host.made.try_lock().is_ok_and(|m| m.is_none())
                                 && !crate::texture::host_wrote(v)
                             {
+                                if placed_shards() {
+                                    // Lock order: PLACED_TEXTURES -> shard write lock.
+                                    // Remove from shard first so no reader can retain `v`,
+                                    // then re-check `owners() == 1`.
+                                    let mut shard = placed_shard(k.0, &k.1)
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let was = shard.remove(&k);
+                                    if r.object.owners() != 1 {
+                                        if let Some(old) = was {
+                                            shard.insert(k, old);
+                                        }
+                                        continue;
+                                    }
+                                }
                                 map.remove(&k);
                                 removed.push(Placed(v));
                                 if map.len() == KEEP {
@@ -3465,8 +3514,26 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[1] = 0;
     key[13] = 0;
     let desc = &key;
+    let shards = placed_shards();
+    if shards
+        && let Some(&r) = placed_shard(address, desc)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+    {
+        return Some(Placed::retain(r as This));
+    }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let record_shard = |r: usize| {
+        if shards {
+            placed_shard(address, desc)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((address, *desc), r);
+        }
+    };
     if let Some(&r) = map.get(&(address, *desc)) {
+        record_shard(r);
         return Some(Placed::retain(r as This));
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3484,6 +3551,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    record_shard(out as usize);
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
