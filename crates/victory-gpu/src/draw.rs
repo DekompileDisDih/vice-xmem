@@ -1808,6 +1808,48 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            // What the shader stores through root views and raw addresses is
+            // copied back into title memory afterwards.
+            let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // Title memory by address: run BEFORE `record_tables` / `page_param`
+            // so `hw_bvh::sync_frame*` cannot clobber descriptor tables bound below.
+            let memory = if t
+                .host
+                .root_srvs
+                .contains(&victory_shader::emit::SLOT_MEMORY)
+            {
+                // Only through a store by address: what it stores through
+                // views is declared with them.
+                let use_ = if crate::pipeline::is_builder(self.pipeline as This)
+                    || writes && t.stores_by_address
+                {
+                    crate::memory::Use::Builds { back: writes }
+                } else {
+                    crate::memory::Use::Reads
+                };
+                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                    once!(
+                        "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
+                    );
+                    return false;
+                };
+                if ready.hw_bvh_ran {
+                    // `hw_bvh::sync_frame*` recorded compute work on `list`,
+                    // clobbering compute root signature and PSO.
+                    // SAFETY: `l` is an open list and `p` is the live pipeline being bound.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(&p.root);
+                        } else {
+                            self.host_roots[1] = 0;
+                        }
+                        l.SetPipelineState(&p.pso);
+                    }
+                }
+                Some(ready)
+            } else {
+                None
+            };
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
             let made = self.record_tables(list, canon, &t.tables, compute);
@@ -1841,50 +1883,6 @@ impl State {
                     l.SetPipelineState(&p.pso);
                 }
             }
-            // What the shader stores through root views and raw addresses is
-            // copied back into title memory afterwards.
-            let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
-            // Title memory by address: what the shader finds it by.
-            let memory = if t
-                .host
-                .root_srvs
-                .contains(&victory_shader::emit::SLOT_MEMORY)
-            {
-                // Only through a store by address: what it stores through
-                // views is declared with them.
-                let use_ = if crate::pipeline::is_builder(self.pipeline as This)
-                    || writes && t.stores_by_address
-                {
-                    crate::memory::Use::Builds { back: writes }
-                } else {
-                    crate::memory::Use::Reads
-                };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
-                    once!(
-                        "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
-                    );
-                    return false;
-                };
-                if ready.hw_bvh_ran {
-                    // `hw_bvh::sync_frame*` recorded compute work on `list`,
-                    // clobbering compute root signature, PSO, and `page_param`.
-                    // SAFETY: `l` is an open list and `p` is the live pipeline being bound.
-                    unsafe {
-                        if compute {
-                            l.SetComputeRootSignature(&p.root);
-                            if let Some(param) = stage.page_param {
-                                l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
-                            }
-                        } else {
-                            self.host_roots[1] = 0;
-                        }
-                        l.SetPipelineState(&p.pso);
-                    }
-                }
-                Some(ready)
-            } else {
-                None
-            };
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];

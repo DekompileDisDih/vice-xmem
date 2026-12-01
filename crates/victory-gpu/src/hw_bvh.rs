@@ -2149,7 +2149,9 @@ pub(crate) fn sync_frame_in_place(
             None
         }
     };
-    if let Some((prev_addr, _, _)) = mgr.live_tlas {
+    if let Some((prev_addr, _, _)) = mgr.live_tlas
+        && addresses.contains(&prev_addr)
+    {
         found_tlas = check_tlas_hdr(prev_addr, &mut hdr);
     }
     if found_tlas.is_none() {
