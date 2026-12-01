@@ -133,7 +133,7 @@ pub use lower::{
     DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
-pub use lower::rt_lift::hw_bvh;
+pub use lower::rt_lift::{hw_bvh, hw_bvh_opaque_alpha};
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,

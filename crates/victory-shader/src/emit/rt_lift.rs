@@ -36,6 +36,15 @@ pub fn hw_bvh() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "1"))
 }
 
+/// Also lift BVH traversal loops that contain `image_sample`/`image_load`
+/// alpha-test texture fetches as opaque hardware `RayQuery` (`VICTORY_HW_BVH_OPAQUE_ALPHA=1`,
+/// off by default; requires `VICTORY_HW_BVH=1`). Loops with escaping stores or
+/// unclassified live-outs (e.g. inline shading) remain safely on the software path.
+pub fn hw_bvh_opaque_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_OPAQUE_ALPHA").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 pub(crate) fn with_hw_bvh<T>(on: bool, f: impl FnOnce() -> T) -> T {
     struct Reset(Option<bool>);
@@ -398,7 +407,7 @@ fn resolve_unique_exit(p: &Program, body: &HashSet<usize>, exits: &HashSet<usize
                 && !p.blocks[e]
                     .insts
                     .iter()
-                    .any(|inst| is_alpha_sample(inst) || is_escaping_store(inst));
+                    .any(|inst| (is_alpha_sample(inst) && !hw_bvh_opaque_alpha()) || is_escaping_store(inst));
             if clean {
                 trampolines.push(e);
             } else {
@@ -551,7 +560,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         let mut skip_op: Option<&'static str> = None;
         for &b in &body {
             for inst in &p.blocks[b].insts {
-                if is_alpha_sample(inst) {
+                if is_alpha_sample(inst) && !hw_bvh_opaque_alpha() {
                     skip_op = Some("alpha_sample");
                     break;
                 }

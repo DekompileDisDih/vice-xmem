@@ -658,6 +658,18 @@ pub(crate) struct HwBvhManager {
     extract_verts: Option<ScratchBuf>,
     instance_descs: Option<ScratchBuf>,
     build_scratch: Option<ScratchBuf>,
+    /// Reusable buffer for windowed TLAS instance scanning in `sync_frame_in_place`.
+    inst_scan_buf: Vec<u8>,
+    /// Reusable set for deduplicating BLAS addresses during a scan window.
+    inst_scan_seen: std::collections::HashSet<u64>,
+    /// Rotating cursor into the TLAS instance array (`0..inst_count`).
+    inst_scan_cursor: usize,
+    /// True once a full pass over the TLAS instance array found zero uncached BLASes.
+    inst_scan_warm: bool,
+    /// Number of new BLASes built during the current full sweep of `0..inst_count`.
+    inst_scan_pass_built: usize,
+    /// Last seen TLAS instance count (used to detect scene transitions).
+    last_tlas_inst_count: u32,
 }
 
 // SAFETY: D3D12 device and resource COM interfaces are free-threaded.
@@ -687,6 +699,12 @@ impl HwBvhManager {
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
+            inst_scan_buf: Vec::new(),
+            inst_scan_seen: std::collections::HashSet::new(),
+            inst_scan_cursor: 0,
+            inst_scan_warm: false,
+            inst_scan_pass_built: 0,
+            last_tlas_inst_count: 0,
         })
     }
 
@@ -724,6 +742,12 @@ impl HwBvhManager {
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
+            inst_scan_buf: Vec::new(),
+            inst_scan_seen: std::collections::HashSet::new(),
+            inst_scan_cursor: 0,
+            inst_scan_warm: false,
+            inst_scan_pass_built: 0,
+            last_tlas_inst_count: 0,
         })
     }
 
@@ -2102,11 +2126,12 @@ pub(crate) fn sync_frame_in_place(
     mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
 
     // Step 1: Discover the live TLAS directly from CPU-readable unified memory.
+    // Fast path: check the previously discovered TLAS address first (1 x 64-byte read).
     let mut found_tlas = None;
     let mut hdr = [0u8; 64];
-    for &addr in addresses {
+    let check_tlas_hdr = |addr: u64, hdr: &mut [u8; 64]| -> Option<(u64, u32, u32)> {
         if addr < (1u64 << 32) {
-            continue;
+            return None;
         }
         crate::host::copy_mapped(hdr.as_mut_ptr(), addr as *const u8, 64, false);
         let version_marks = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
@@ -2119,14 +2144,32 @@ pub(crate) fn sync_frame_in_place(
             && elem_count > 0
             && elem_count <= 65536
         {
-            found_tlas = Some((addr, elem_count, elem_offset));
-            break;
+            Some((addr, elem_count, elem_offset))
+        } else {
+            None
+        }
+    };
+    if let Some((prev_addr, _, _)) = mgr.live_tlas {
+        found_tlas = check_tlas_hdr(prev_addr, &mut hdr);
+    }
+    if found_tlas.is_none() {
+        for &addr in addresses {
+            if let Some(tlas) = check_tlas_hdr(addr, &mut hdr) {
+                found_tlas = Some(tlas);
+                break;
+            }
         }
     }
     let Some((tlas_addr, inst_count, tlas_elem_offset)) = found_tlas else {
         return;
     };
     if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
+        if (i64::from(inst_count) - i64::from(mgr.last_tlas_inst_count)).abs() > 256 {
+            mgr.inst_scan_warm = false;
+            mgr.inst_scan_cursor = 0;
+            mgr.inst_scan_pass_built = 0;
+        }
+        mgr.last_tlas_inst_count = inst_count;
         mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
         static LOGGED_TLAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED_TLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -2139,30 +2182,43 @@ pub(crate) fn sync_frame_in_place(
         }
     }
 
-    // Step 2: Scan TLAS instance nodes in unified memory to discover any
-    // uncached BLASes (static + dynamic), transcoding up to 128 per frame.
+    // Step 2: Windowed scan of TLAS instance nodes in unified memory to discover
+    // uncached BLASes without reading the entire ~750 KiB WC-VRAM instance array
+    // on the CPU every frame. During initial warmup we scan 1024 instances/frame;
+    // once warm, we rotate through 64 instances/frame (8 KiB, < 0.1 ms CPU).
     const MAX_BLASES_PER_FRAME: usize = 128;
-    let inst_bytes = inst_count as usize * 128;
-    let mut inst_buf = vec![0u8; inst_bytes];
+    let total_insts = inst_count as usize;
+    let inst_bytes = total_insts * 128;
+    let scan_window = if mgr.inst_scan_warm { 64 } else { 1024 }.min(total_insts);
+    if mgr.inst_scan_cursor >= total_insts {
+        mgr.inst_scan_cursor = 0;
+    }
+    let start_idx = mgr.inst_scan_cursor;
+    let count_this_frame = scan_window.min(total_insts - start_idx);
+    let window_bytes = count_this_frame * 128;
+    if mgr.inst_scan_buf.len() < window_bytes {
+        mgr.inst_scan_buf.resize(window_bytes, 0);
+    }
     crate::host::copy_mapped(
-        inst_buf.as_mut_ptr(),
-        (tlas_addr + u64::from(tlas_elem_offset)) as *const u8,
-        inst_bytes,
+        mgr.inst_scan_buf.as_mut_ptr(),
+        (tlas_addr + u64::from(tlas_elem_offset) + (start_idx as u64) * 128) as *const u8,
+        window_bytes,
         false,
     );
     let mut built_this_frame = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for i in 0..inst_count as usize {
+    mgr.inst_scan_seen.clear();
+    for i in 0..count_this_frame {
         if built_this_frame >= MAX_BLASES_PER_FRAME {
             break;
         }
         let off = i * 128;
-        let blas_addr_256 = u32::from_le_bytes(inst_buf[off + 60..off + 64].try_into().unwrap());
+        let blas_addr_256 =
+            u32::from_le_bytes(mgr.inst_scan_buf[off + 60..off + 64].try_into().unwrap());
         if blas_addr_256 == 0 {
             continue;
         }
         let blas_addr = u64::from(blas_addr_256) << 8;
-        if mgr.blases.contains_key(&blas_addr) || !seen.insert(blas_addr) {
+        if mgr.blases.contains_key(&blas_addr) || !mgr.inst_scan_seen.insert(blas_addr) {
             continue;
         }
         crate::host::copy_mapped(hdr.as_mut_ptr(), blas_addr as *const u8, 64, false);
@@ -2199,6 +2255,15 @@ pub(crate) fn sync_frame_in_place(
         {
             built_this_frame += 1;
         }
+    }
+    mgr.inst_scan_pass_built += built_this_frame;
+    mgr.inst_scan_cursor = start_idx + count_this_frame;
+    if mgr.inst_scan_cursor >= total_insts {
+        mgr.inst_scan_cursor = 0;
+        if mgr.inst_scan_pass_built == 0 {
+            mgr.inst_scan_warm = true;
+        }
+        mgr.inst_scan_pass_built = 0;
     }
 
     // Step 3: Upload BLAS VA hash table and build native DXR 1.1 TLAS directly

@@ -114,6 +114,9 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::hw_bvh() {
             bytes.extend_from_slice(b"hw_bvh_lift_v12\0");
+            if victory_shader::emit::hw_bvh_opaque_alpha() {
+                bytes.extend_from_slice(b"hw_bvh_opaque_alpha_v1\0");
+            }
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
