@@ -413,6 +413,82 @@ fn resolve_unique_exit(p: &Program, body: &HashSet<usize>, exits: &HashSet<usize
     None
 }
 
+/// Returns `true` if `inst` is a pure `+1` integer increment (`v_add_nc_u32(target, 1)`
+/// or `v_add_nc_u32(1, target)`) with no other non-constant inputs.
+fn is_inc_of(inst: &Inst, target: Value) -> bool {
+    if !inst.name().starts_with("v_add_nc_u32") {
+        return false;
+    }
+    let Fields::Valu(val) = &inst.fields else {
+        return false;
+    };
+    if val.src.len() < 2 {
+        return false;
+    }
+    let is_one = |op: Operand| match op {
+        Operand::Literal(1) => true,
+        Operand::Const(c) => crate::resource::inline(c) == Some(1),
+        _ => false,
+    };
+    let reads_target = |op: Operand| match op {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)) == Some(target),
+        _ => false,
+    };
+    (reads_target(val.src[0]) && is_one(val.src[1]))
+        || (reads_target(val.src[1]) && is_one(val.src[0]))
+}
+
+/// Checks whether a live-out `v` is a pure software BVH traversal step counter:
+/// either a header phi `ph = phi(pre, inc)` where every back-edge `inc` is `ph`
+/// or `v_add_nc_u32(ph, 1)`, OR the `v_add_nc_u32(ph, 1)` instruction itself.
+/// Any non-`+1` add (e.g. a real accumulator) returns `false`.
+fn is_step_counter(
+    p: &Program,
+    header: usize,
+    preheader_idx: usize,
+    body: &HashSet<usize>,
+    def_block: &HashMap<Value, usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    v: Value,
+) -> bool {
+    let check_phi = |phi_val: Value| -> bool {
+        let Some(ph) = p.blocks[header].phis.iter().find(|ph| ph.value == phi_val) else {
+            return false;
+        };
+        let pre = ph.args[preheader_idx];
+        if def_block.get(&pre).is_some_and(|b| body.contains(b)) {
+            return false;
+        }
+        let mut saw_inc = false;
+        for (idx, &arg) in ph.args.iter().enumerate() {
+            if idx == preheader_idx || arg == phi_val {
+                continue;
+            }
+            match def_inst.get(&arg) {
+                Some(&(db, Some(i))) if body.contains(&db) && is_inc_of(&p.blocks[db].insts[i], phi_val) => {
+                    saw_inc = true;
+                }
+                _ => return false,
+            }
+        }
+        saw_inc
+    };
+    match def_inst.get(&v) {
+        Some(&(db, None)) if db == header => check_phi(v),
+        Some(&(db, Some(i))) if body.contains(&db) => {
+            let inst = &p.blocks[db].insts[i];
+            if !inst.name().starts_with("v_add_nc_u32") {
+                return false;
+            }
+            p.blocks[header]
+                .phis
+                .iter()
+                .any(|ph| is_inc_of(inst, ph.value) && check_phi(ph.value))
+        }
+        _ => false,
+    }
+}
+
 /// Checks whether `target` depends on `source` inside `body` (bounded BFS
 /// backwards through instruction reads and phis within `body`).
 fn depends_on_in_body(
@@ -787,6 +863,10 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                     pass
                 } else if let Some(mo) = mov_output {
                     mo
+                } else if is_step_counter(p, header, preheader_idx, &body, &def_block, &def_inst, v) {
+                    // Pure software BVH traversal step counter (`steps += 1`):
+                    // hardware `RayQuery` completes traversal in one op.
+                    OutputKind::Const(1)
                 } else {
                     let desc = match def_inst.get(&v) {
                         Some(&(db, Some(i))) => p.blocks[db].insts[i].name().to_string(),
@@ -1189,6 +1269,56 @@ mod tests {
         with_hw_bvh(true, || {
             let lifted = detect(&alpha);
             assert!(lifted.by_header.is_empty());
+        });
+    }
+
+    #[test]
+    fn step_counter_inc_by_one_lifts_but_general_add_is_rejected() {
+        use crate::gfx10::Valu;
+        let mut p = make_synthetic_bvh_program(false);
+        // Add a header phi `V(30) = phi(pre=Value(0), back=Value(40))` and
+        // `Value(40) = v_add_nc_u32(Value(39), 1)` inside body, live-out to exit.
+        p.blocks[1].phis.push(Phi {
+            reg: Reg::V(30),
+            value: Value(39),
+            args: vec![Value(0), Value(40)],
+        });
+        let make_valu = |src1: Operand| {
+            Fields::Valu(Valu {
+                dst: Some(Operand::Vector { reg: 30, dwords: 1 }),
+                src: vec![Operand::Vector { reg: 30, dwords: 1 }, src1],
+                abs: 0,
+                neg: 0,
+                neg_hi: 0,
+                omod: 0,
+                clamp: false,
+                carry: None,
+                opsel: 0,
+                opsel_hi: 0,
+                sdwa: None,
+                dpp: None,
+            })
+        };
+        p.blocks[2].insts.push(dummy_inst(
+            "v_add_nc_u32",
+            make_valu(Operand::Literal(1)),
+            vec![(Reg::V(30), Value(39))],
+            vec![(Reg::V(30), Value(40))],
+        ));
+        p.blocks[3].insts[0].reads.push((Reg::V(30), Value(39)));
+        with_hw_bvh(true, || {
+            let lifted = detect(&p);
+            assert_eq!(lifted.by_header.len(), 1);
+            let rt = lifted.by_header.get(&1).expect("step counter loop lifted");
+            assert!(rt.outputs.contains(&(Value(39), OutputKind::Const(1))));
+        });
+
+        // Change `+ 1` to `+ V(1)` (a general accumulator, NOT a step counter) -> MUST reject!
+        p.blocks[2].insts.last_mut().unwrap().fields =
+            make_valu(Operand::Vector { reg: 1, dwords: 1 });
+        with_hw_bvh(true, || {
+            let lifted = detect(&p);
+            assert!(lifted.by_header.is_empty(), "non-counter v_add_nc_u32 must be rejected");
         });
     }
 }

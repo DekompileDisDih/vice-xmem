@@ -358,19 +358,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Direct (non-paged) unified-memory variant of [`TLAS_EXTRACT_INSTANCES_PAGED`]
 /// for `VICTORY_BVH_IN_PLACE=1` (`um.rs`): reads 128-byte Xbox TLAS instance
 /// nodes straight from `tlas_src` (`t0`, bound at `tlas_addr + elem_offset`),
-/// copies the forward Object-to-World 3x4 matrix from bytes `64..112`, and
-/// resolves each instance's native HW BLAS VA via `blas_table` (`t1`).
+/// copies the forward Object-to-World 3x4 matrix from bytes `64..112`, resolves
+/// each instance's native HW BLAS VA via `blas_table` (`t1`), and atomically
+/// appends any uncached `blas_addr_256` into `miss_out` (`u1`) so the CPU never
+/// reads WC-VRAM TLAS instance nodes.
 const TLAS_EXTRACT_INSTANCES_DIRECT: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Params : register(b0) {
     uint inst_count;
     uint table_mask;
-    uint _pad0;
+    uint miss_cap;
     uint _pad1;
 };
 ByteAddressBuffer tlas_src : register(t0);
 ByteAddressBuffer blas_table : register(t1);
 RWByteAddressBuffer out_descs : register(u0);
+RWByteAddressBuffer miss_out : register(u1);
 
 uint2 lookup_blas_va(uint addr_256) {
     if (addr_256 == 0u) return uint2(0u, 0u);
@@ -401,6 +404,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint contrib_flags = tlas_src.Load(src + 52u) & 0x00FFFFFFu;
     uint blas_addr_256 = tlas_src.Load(src + 60u);
     uint2 blas_va = lookup_blas_va(blas_addr_256);
+    if (blas_addr_256 != 0u && blas_va.x == 0u && blas_va.y == 0u && miss_cap > 0u) {
+        uint slot_idx;
+        miss_out.InterlockedAdd(0u, 1u, slot_idx);
+        if (slot_idx < miss_cap) {
+            miss_out.Store(4u + slot_idx * 4u, blas_addr_256);
+        }
+    }
     out_descs.Store4(dst + 48u, uint4(id_mask, contrib_flags, blas_va.x, blas_va.y));
 }
 "#;
@@ -411,21 +421,43 @@ struct ComputePass {
 }
 
 fn compile_pass(device: &ID3D12Device, hlsl: &str, label: &str) -> Option<ComputePass> {
-    let code = crate::host::compile(hlsl, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+    let code = match crate::host::compile(hlsl, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
+        Ok(c) => c,
+        Err(e) => {
+            #[cfg(test)]
+            eprintln!("hw_bvh compile_pass({label}) compile failed: {e}");
+            tracing::warn!(label, error = %e, "hw_bvh: HLSL compile failed");
+            return None;
+        }
+    };
     // SAFETY: `code` is compiled with `[RootSignature(RS)]` embedded.
-    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code) }.ok()?;
+    let root: ID3D12RootSignature = match unsafe { device.CreateRootSignature(0, &code) } {
+        Ok(r) => r,
+        Err(e) => {
+            #[cfg(test)]
+            eprintln!("hw_bvh compile_pass({label}) CreateRootSignature failed: {e}");
+            tracing::warn!(label, error = %e, "hw_bvh: CreateRootSignature failed");
+            return None;
+        }
+    };
     // SAFETY: `root` and `code` stay alive through `CreateComputePipelineState`.
-    let pso: ID3D12PipelineState = unsafe {
-        device
-            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: code.as_ptr().cast(),
-                    BytecodeLength: code.len(),
-                },
-                ..Default::default()
-            })
-            .ok()?
+    let pso: ID3D12PipelineState = match unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        })
+    } {
+        Ok(p) => p,
+        Err(e) => {
+            #[cfg(test)]
+            eprintln!("hw_bvh compile_pass({label}) CreateComputePipelineState failed: {e}");
+            tracing::warn!(label, error = %e, "hw_bvh: CreateComputePipelineState failed");
+            return None;
+        }
     };
     crate::host::name(&pso, || label.into());
     Some(ComputePass { root, pso })
@@ -639,6 +671,16 @@ fn make_cpu_buffer(
 
 /// Manages cached native HW BLASes, per-frame HW TLAS, async GPU header probe
 /// ring, GPU BLAS VA hash table, and reusable extraction/build scratch buffers.
+/// Max missing `blas_addr_256` entries recorded per frame by `TLAS_EXTRACT_INSTANCES_DIRECT`.
+const MISS_CAP: u32 = 1024;
+const MISS_BYTES: u64 = 4 + (MISS_CAP as u64) * 4;
+
+struct MissSlot {
+    uav: ID3D12Resource,
+    readback: ID3D12Resource,
+    pending: bool,
+}
+
 pub(crate) struct HwBvhManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
@@ -649,6 +691,10 @@ pub(crate) struct HwBvhManager {
     live_tlas: Option<(u64, u32, u32)>,
     /// 3-frame async header readback ring.
     hdr_ring: Option<[HdrSlot; 3]>,
+    /// 3-frame GPU-driven missing-BLAS discovery ring (`sync_frame_in_place`).
+    miss_ring: Option<[MissSlot; 3]>,
+    /// 4-byte zero UPLOAD buffer used to reset `miss_ring[slot].uav` dword 0.
+    miss_zero: Option<ID3D12Resource>,
     /// 3-frame GPU open-addressed BLAS VA table (`BLAS_TABLE_SLOTS * 16` bytes each).
     blas_tables: Option<[ID3D12Resource; 3]>,
     blas_table_gen: u64,
@@ -658,18 +704,10 @@ pub(crate) struct HwBvhManager {
     extract_verts: Option<ScratchBuf>,
     instance_descs: Option<ScratchBuf>,
     build_scratch: Option<ScratchBuf>,
-    /// Reusable buffer for windowed TLAS instance scanning in `sync_frame_in_place`.
-    inst_scan_buf: Vec<u8>,
-    /// Reusable set for deduplicating BLAS addresses during a scan window.
+    /// Reusable set for deduplicating missing BLAS addresses in `sync_frame_in_place`.
     inst_scan_seen: std::collections::HashSet<u64>,
-    /// Rotating cursor into the TLAS instance array (`0..inst_count`).
-    inst_scan_cursor: usize,
-    /// True once a full pass over the TLAS instance array found zero uncached BLASes.
-    inst_scan_warm: bool,
-    /// Number of new BLASes built during the current full sweep of `0..inst_count`.
-    inst_scan_pass_built: usize,
-    /// Last seen TLAS instance count (used to detect scene transitions).
-    last_tlas_inst_count: u32,
+    /// Last frame's reported GPU missing-BLAS count (for diagnostics).
+    last_miss_count: u32,
 }
 
 // SAFETY: D3D12 device and resource COM interfaces are free-threaded.
@@ -691,6 +729,8 @@ impl HwBvhManager {
             ready_blases: HashMap::new(),
             live_tlas: None,
             hdr_ring: None,
+            miss_ring: None,
+            miss_zero: None,
             blas_tables: None,
             blas_table_gen: 1,
             blas_table_uploaded: [0; 3],
@@ -699,12 +739,8 @@ impl HwBvhManager {
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
-            inst_scan_buf: Vec::new(),
             inst_scan_seen: std::collections::HashSet::new(),
-            inst_scan_cursor: 0,
-            inst_scan_warm: false,
-            inst_scan_pass_built: 0,
-            last_tlas_inst_count: 0,
+            last_miss_count: 0,
         })
     }
 
@@ -734,6 +770,8 @@ impl HwBvhManager {
             ready_blases: HashMap::new(),
             live_tlas: None,
             hdr_ring: None,
+            miss_ring: None,
+            miss_zero: None,
             blas_tables: None,
             blas_table_gen: 1,
             blas_table_uploaded: [0; 3],
@@ -742,12 +780,8 @@ impl HwBvhManager {
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
-            inst_scan_buf: Vec::new(),
             inst_scan_seen: std::collections::HashSet::new(),
-            inst_scan_cursor: 0,
-            inst_scan_warm: false,
-            inst_scan_pass_built: 0,
-            last_tlas_inst_count: 0,
+            last_miss_count: 0,
         })
     }
 
@@ -1670,9 +1704,59 @@ impl HwBvhManager {
         Some(blas_va)
     }
 
+    /// Ensures the 3-frame GPU-driven missing-BLAS discovery ring and zero buffer exist.
+    fn ensure_miss_ring(&mut self) -> Option<(&mut [MissSlot; 3], &ID3D12Resource)> {
+        if self.miss_zero.is_none() {
+            let z = make_cpu_buffer(
+                &self.device,
+                16,
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                "victory: hw_bvh miss zero",
+            )?;
+            // SAFETY: valid 16-byte UPLOAD buffer map and zero-init.
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                if z.Map(0, None, Some(&mut ptr)).is_ok() {
+                    std::ptr::write_bytes(ptr.cast::<u8>(), 0, 16);
+                    z.Unmap(0, None);
+                }
+            }
+            self.miss_zero = Some(z);
+        }
+        if self.miss_ring.is_none() {
+            let mut slots = Vec::with_capacity(3);
+            for i in 0..3 {
+                let uav = make_default_uav_buffer(
+                    &self.device,
+                    MISS_BYTES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    &format!("victory: hw_bvh miss uav {i}"),
+                )?;
+                let readback = make_cpu_buffer(
+                    &self.device,
+                    MISS_BYTES,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    &format!("victory: hw_bvh miss readback {i}"),
+                )?;
+                slots.push(MissSlot {
+                    uav,
+                    readback,
+                    pending: false,
+                });
+            }
+            let arr: [MissSlot; 3] = slots.try_into().ok()?;
+            self.miss_ring = Some(arr);
+        }
+        Some((self.miss_ring.as_mut()?, self.miss_zero.as_ref()?))
+    }
+
     /// Direct unified-memory TLAS build (`VICTORY_BVH_IN_PLACE=1`): reads
-    /// 128-byte Xbox TLAS instance nodes straight from `tlas_buf + tlas_offset`
-    /// and resolves native HW BLAS VAs via `blas_table_va`.
+    /// 128-byte Xbox TLAS instance nodes straight from `tlas_buf + tlas_offset`,
+    /// resolves native HW BLAS VAs via `blas_table_va`, and records any missing
+    /// `blas_addr_256` entries into `miss_uav_va` (`u1`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_tlas_direct(
         &mut self,
         host_list: &crate::host::HostList,
@@ -1681,6 +1765,7 @@ impl HwBvhManager {
         tlas_offset: u64,
         inst_count: u32,
         blas_table_va: u64,
+        miss_uav_va: u64,
     ) -> Option<u64> {
         if inst_count == 0 {
             return None;
@@ -1703,7 +1788,7 @@ impl HwBvhManager {
         // SAFETY: valid D3D12 buffer VA.
         let descs_va = unsafe { descs_buf.res.GetGPUVirtualAddress() };
 
-        let constants = [inst_count, (BLAS_TABLE_SLOTS - 1) as u32, 0u32, 0u32];
+        let constants = [inst_count, (BLAS_TABLE_SLOTS - 1) as u32, MISS_CAP, 0u32];
         // SAFETY: valid root signature, PSO, and root descriptors.
         unsafe {
             list.SetComputeRootSignature(&passes.extract_insts_direct.root);
@@ -1712,6 +1797,7 @@ impl HwBvhManager {
             list.SetComputeRootShaderResourceView(1, tlas_src_va);
             list.SetComputeRootShaderResourceView(2, blas_table_va);
             list.SetComputeRootUnorderedAccessView(3, descs_va);
+            list.SetComputeRootUnorderedAccessView(4, miss_uav_va);
             list.Dispatch(inst_count.div_ceil(64), 1, 1);
         }
 
@@ -2166,12 +2252,6 @@ pub(crate) fn sync_frame_in_place(
         return;
     };
     if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
-        if (i64::from(inst_count) - i64::from(mgr.last_tlas_inst_count)).abs() > 256 {
-            mgr.inst_scan_warm = false;
-            mgr.inst_scan_cursor = 0;
-            mgr.inst_scan_pass_built = 0;
-        }
-        mgr.last_tlas_inst_count = inst_count;
         mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
         static LOGGED_TLAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED_TLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
@@ -2184,40 +2264,45 @@ pub(crate) fn sync_frame_in_place(
         }
     }
 
-    // Step 2: Windowed scan of TLAS instance nodes in unified memory to discover
-    // uncached BLASes without reading the entire ~750 KiB WC-VRAM instance array
-    // on the CPU every frame. During initial warmup we scan 1024 instances/frame;
-    // once warm, we rotate through 64 instances/frame (8 KiB, < 0.1 ms CPU).
-    const MAX_BLASES_PER_FRAME: usize = 128;
-    let total_insts = inst_count as usize;
-    let inst_bytes = total_insts * 128;
-    let scan_window = if mgr.inst_scan_warm { 64 } else { 1024 }.min(total_insts);
-    if mgr.inst_scan_cursor >= total_insts {
-        mgr.inst_scan_cursor = 0;
+    // Step 2: Drain GPU-discovered missing BLASes from 3 frames ago (CPU RAM
+    // read of <= 4 KiB; ZERO WC-VRAM TLAS instance reads!).
+    const MAX_BLASES_PER_FRAME: usize = 256;
+    let mut missed_addrs: Vec<u32> = Vec::new();
+    let Some((miss_ring, miss_zero)) = mgr.ensure_miss_ring() else {
+        return;
+    };
+    let miss_uav = miss_ring[slot].uav.clone();
+    let miss_rb = miss_ring[slot].readback.clone();
+    let miss_zero = miss_zero.clone();
+    if miss_ring[slot].pending {
+        miss_ring[slot].pending = false;
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: MISS_BYTES as usize,
+        };
+        // SAFETY: valid READBACK buffer mapped for CPU read after 3-frame ring latency.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            if miss_rb.Map(0, Some(&range), Some(&mut ptr)).is_ok() {
+                let words = std::slice::from_raw_parts(
+                    ptr.cast::<u32>(),
+                    (MISS_BYTES as usize) / 4,
+                );
+                let raw_count = words[0];
+                mgr.last_miss_count = raw_count;
+                let n = (raw_count as usize).min(MISS_CAP as usize);
+                missed_addrs.extend_from_slice(&words[1..1 + n]);
+                let empty = D3D12_RANGE { Begin: 0, End: 0 };
+                miss_rb.Unmap(0, Some(&empty));
+            }
+        }
     }
-    let start_idx = mgr.inst_scan_cursor;
-    let count_this_frame = scan_window.min(total_insts - start_idx);
-    let window_bytes = count_this_frame * 128;
-    if mgr.inst_scan_buf.len() < window_bytes {
-        mgr.inst_scan_buf.resize(window_bytes, 0);
-    }
-    crate::host::copy_mapped(
-        mgr.inst_scan_buf.as_mut_ptr(),
-        (tlas_addr + u64::from(tlas_elem_offset) + (start_idx as u64) * 128) as *const u8,
-        window_bytes,
-        false,
-    );
     let mut built_this_frame = 0usize;
-    let mut scanned_this_frame = 0usize;
     mgr.inst_scan_seen.clear();
-    for i in 0..count_this_frame {
+    for blas_addr_256 in missed_addrs {
         if built_this_frame >= MAX_BLASES_PER_FRAME {
             break;
         }
-        scanned_this_frame = i + 1;
-        let off = i * 128;
-        let blas_addr_256 =
-            u32::from_le_bytes(mgr.inst_scan_buf[off + 60..off + 64].try_into().unwrap());
         if blas_addr_256 == 0 {
             continue;
         }
@@ -2260,35 +2345,79 @@ pub(crate) fn sync_frame_in_place(
             built_this_frame += 1;
         }
     }
-    mgr.inst_scan_pass_built += built_this_frame;
-    mgr.inst_scan_cursor = start_idx + scanned_this_frame;
-    if mgr.inst_scan_cursor >= total_insts {
-        mgr.inst_scan_cursor = 0;
-        if mgr.inst_scan_pass_built == 0 {
-            mgr.inst_scan_warm = true;
-        }
-        mgr.inst_scan_pass_built = 0;
-    }
 
-    // Step 3: Upload BLAS VA hash table and build native DXR 1.1 TLAS directly
-    // from unified memory.
+    // Step 3: Upload BLAS VA hash table, reset miss_uav counter to 0, build
+    // native DXR 1.1 TLAS directly from unified memory, and copy miss_uav to
+    // miss_rb for 3 frames from now.
+    let inst_bytes = (inst_count as usize) * 128;
     let tlas_nodes_addr = tlas_addr + u64::from(tlas_elem_offset);
-    if !mgr.blases.is_empty()
-        && crate::um::resident(tlas_nodes_addr as usize, inst_bytes)
+    if crate::um::resident(tlas_nodes_addr as usize, inst_bytes)
         && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot)
         && let Some((tlas_buf, tlas_off)) = crate::um::mirror_at(tlas_nodes_addr, inst_bytes as u64)
-        && mgr
-            .build_tlas_direct(host_list, &list4, &tlas_buf, tlas_off, inst_count, blas_table_va)
-            .is_some()
     {
-        static LOGGED_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n == 0 || n % 120 == 0 {
-            tracing::info!(
-                cached_blases = mgr.blases.len(),
+        host_list.keep(&miss_uav);
+        host_list.keep(&miss_rb);
+        host_list.keep(&miss_zero);
+        transition_barrier(
+            &list4,
+            &miss_uav,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: valid 4-byte copy from zero UPLOAD buffer to miss_uav[0].
+        unsafe {
+            list4.CopyBufferRegion(&miss_uav, 0, &miss_zero, 0, 4);
+        }
+        transition_barrier(
+            &list4,
+            &miss_uav,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        // SAFETY: valid D3D12 buffer VA.
+        let miss_uav_va = unsafe { miss_uav.GetGPUVirtualAddress() };
+        if mgr
+            .build_tlas_direct(
+                host_list,
+                &list4,
+                &tlas_buf,
+                tlas_off,
                 inst_count,
-                "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
+                blas_table_va,
+                miss_uav_va,
+            )
+            .is_some()
+        {
+            transition_barrier(
+                &list4,
+                &miss_uav,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
             );
+            // SAFETY: valid copy from miss_uav to READBACK buffer.
+            unsafe {
+                list4.CopyBufferRegion(&miss_rb, 0, &miss_uav, 0, MISS_BYTES);
+            }
+            transition_barrier(
+                &list4,
+                &miss_uav,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            if let Some(ring) = mgr.miss_ring.as_mut() {
+                ring[slot].pending = true;
+            }
+            static LOGGED_ACTIVE: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n == 0 || n % 120 == 0 {
+                tracing::info!(
+                    cached_blases = mgr.blases.len(),
+                    inst_count,
+                    missed = mgr.last_miss_count,
+                    "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
+                );
+            }
         }
     }
 }
