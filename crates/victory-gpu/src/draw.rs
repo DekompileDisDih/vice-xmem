@@ -1973,10 +1973,17 @@ impl State {
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_TLAS {
-                        // Ours: native DXR 1.1 hardware TLAS (`VICTORY_HW_BVH=1`).
-                        if let Some(host) = crate::host::host()
-                            && let Some(va) = crate::hw_bvh::current_tlas_va(host, list)
-                        {
+                        // Ours: native DXR 1.1 hardware TLAS (`VICTORY_HW_BVH=1`),
+                        // preferring the exact TLAS built for this dispatch's `tlas_addr`.
+                        let va = memory
+                            .as_ref()
+                            .map(|m| m.tlas_va)
+                            .filter(|&va| va != 0)
+                            .or_else(|| {
+                                crate::host::host()
+                                    .and_then(|host| crate::hw_bvh::current_tlas_va(host, list))
+                            });
+                        if let Some(va) = va {
                             // SAFETY: an open list; the TLAS buffer lives in `hw_bvh::MANAGER`.
                             unsafe {
                                 if compute {

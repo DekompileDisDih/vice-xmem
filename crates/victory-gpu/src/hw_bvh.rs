@@ -672,7 +672,7 @@ fn make_cpu_buffer(
 /// Manages cached native HW BLASes, per-frame HW TLAS, async GPU header probe
 /// ring, GPU BLAS VA hash table, and reusable extraction/build scratch buffers.
 /// Max missing `blas_addr_256` entries recorded per frame by `TLAS_EXTRACT_INSTANCES_DIRECT`.
-const MISS_CAP: u32 = 1024;
+const MISS_CAP: u32 = 4096;
 const MISS_BYTES: u64 = 4 + (MISS_CAP as u64) * 4;
 
 struct MissSlot {
@@ -701,6 +701,12 @@ pub(crate) struct HwBvhManager {
     blas_table_uploaded: [u64; 3],
     frame_tick: u64,
     tlas: Option<HwTlas>,
+    /// Per-Xbox-`tlas_addr` native DXR 1.1 TLASes (`sync_frame_in_place`) so
+    /// multiple TLASes in the same frame (e.g. 1.6k secondary vs 5.7k world)
+    /// never overwrite each other.
+    tlases: HashMap<u64, HwTlas>,
+    /// Last frame each Xbox `tlas_addr` was rebuilt.
+    tlas_frame: HashMap<u64, u64>,
     extract_verts: Option<ScratchBuf>,
     instance_descs: Option<ScratchBuf>,
     build_scratch: Option<ScratchBuf>,
@@ -736,6 +742,8 @@ impl HwBvhManager {
             blas_table_uploaded: [0; 3],
             frame_tick: 0,
             tlas: None,
+            tlases: HashMap::new(),
+            tlas_frame: HashMap::new(),
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
@@ -777,6 +785,8 @@ impl HwBvhManager {
             blas_table_uploaded: [0; 3],
             frame_tick: 0,
             tlas: None,
+            tlases: HashMap::new(),
+            tlas_frame: HashMap::new(),
             extract_verts: None,
             instance_descs: None,
             build_scratch: None,
@@ -1491,7 +1501,10 @@ impl HwBvhManager {
         }
 
         let needed_tlas = align_up(prebuild.ResultDataMaxSizeInBytes, 256);
-        let grow_tlas = self.tlas.as_ref().is_none_or(|t| t.capacity < needed_tlas);
+        let grow_tlas = self
+            .tlases
+            .get(&tlas_addr)
+            .is_none_or(|t| t.capacity < needed_tlas);
         if grow_tlas {
             let cap = needed_tlas.next_power_of_two().max(4096);
             let tlas_buffer = make_default_uav_buffer(
@@ -1502,16 +1515,19 @@ impl HwBvhManager {
             )?;
             // SAFETY: valid D3D12 buffer VA.
             let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.tlas.replace(HwTlas {
-                tlas_buffer,
-                gpu_va,
-                capacity: cap,
-                instance_count: inst_count,
-            }) {
+            if let Some(old) = self.tlases.insert(
+                tlas_addr,
+                HwTlas {
+                    tlas_buffer,
+                    gpu_va,
+                    capacity: cap,
+                    instance_count: inst_count,
+                },
+            ) {
                 crate::host::retire_resource(old.tlas_buffer);
             }
         }
-        let tlas = self.tlas.as_mut()?;
+        let tlas = self.tlases.get_mut(&tlas_addr)?;
         tlas.instance_count = inst_count;
         let tlas_va = tlas.gpu_va;
         host_list.keep(&tlas.tlas_buffer);
@@ -1536,7 +1552,7 @@ impl HwBvhManager {
         unsafe {
             list.BuildRaytracingAccelerationStructure(&build_desc, None);
         }
-        let tlas_res = &self.tlas.as_ref()?.tlas_buffer;
+        let tlas_res = &self.tlases.get(&tlas_addr)?.tlas_buffer;
         uav_barrier(list, tlas_res);
         uav_barrier(list, &scratch.res);
         Some(tlas_va)
@@ -1761,6 +1777,7 @@ impl HwBvhManager {
         &mut self,
         host_list: &crate::host::HostList,
         list: &ID3D12GraphicsCommandList4,
+        tlas_addr: u64,
         tlas_buf: &ID3D12Resource,
         tlas_offset: u64,
         inst_count: u32,
@@ -1825,7 +1842,10 @@ impl HwBvhManager {
                 .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
         }
         let needed_tlas = align_up(prebuild.ResultDataMaxSizeInBytes, 256);
-        let grow_tlas = self.tlas.as_ref().is_none_or(|t| t.capacity < needed_tlas);
+        let grow_tlas = self
+            .tlases
+            .get(&tlas_addr)
+            .is_none_or(|t| t.capacity < needed_tlas);
         if grow_tlas {
             let cap = needed_tlas.next_power_of_two().max(4096);
             let tlas_buffer = make_default_uav_buffer(
@@ -1836,16 +1856,19 @@ impl HwBvhManager {
             )?;
             // SAFETY: valid D3D12 buffer VA.
             let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.tlas.replace(HwTlas {
-                tlas_buffer,
-                gpu_va,
-                capacity: cap,
-                instance_count: inst_count,
-            }) {
+            if let Some(old) = self.tlases.insert(
+                tlas_addr,
+                HwTlas {
+                    tlas_buffer,
+                    gpu_va,
+                    capacity: cap,
+                    instance_count: inst_count,
+                },
+            ) {
                 crate::host::retire_resource(old.tlas_buffer);
             }
         }
-        let tlas = self.tlas.as_mut()?;
+        let tlas = self.tlases.get_mut(&tlas_addr)?;
         tlas.instance_count = inst_count;
         let tlas_va = tlas.gpu_va;
         host_list.keep(&tlas.tlas_buffer);
@@ -1870,7 +1893,7 @@ impl HwBvhManager {
         unsafe {
             list.BuildRaytracingAccelerationStructure(&build_desc, None);
         }
-        let tlas_res = &self.tlas.as_ref()?.tlas_buffer;
+        let tlas_res = &self.tlases.get(&tlas_addr)?.tlas_buffer;
         uav_barrier(list, tlas_res);
         uav_barrier(list, &scratch.res);
         Some(tlas_va)
@@ -2186,33 +2209,33 @@ pub(crate) fn sync_frame(
 /// (`um.rs`), discovers all active BLASes (both static and dynamic/skinned!),
 /// transcodes new BLASes straight from `um::mirror_at(...)`, and rebuilds the
 /// native DXR 1.1 TLAS on the RX 9060 XT with zero arena copies or readbacks.
+/// Direct unified-memory HW-BVH sync for `VICTORY_BVH_IN_PLACE=1`.
+/// Returns `(tlas_gpu_va, recorded_compute)` for the TLAS referenced by `addresses`.
 pub(crate) fn sync_frame_in_place(
     host: &Host,
     host_list: &crate::host::HostList,
     addresses: &[u64],
-) {
+    frame: u64,
+) -> (u64, bool) {
     if !enabled() || !host.dxr11_supported() {
-        return;
+        return (0, false);
     }
     let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let Some(mgr) = HwBvhManager::new(host) else {
-            return;
+            return (0, false);
         };
         tracing::info!("hw_bvh: DXR 1.1 hardware BLAS/TLAS manager initialized (VICTORY_HW_BVH=1)");
         *guard = Some(mgr);
     }
     let Some(mgr) = guard.as_mut() else {
-        return;
+        return (0, false);
     };
     let Ok(list4) = host_list.list.cast::<ID3D12GraphicsCommandList4>() else {
-        return;
+        return (0, false);
     };
-    let slot = (mgr.frame_tick % 3) as usize;
-    mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
 
-    // Step 1: Discover the live TLAS directly from CPU-readable unified memory.
-    // Fast path: check the previously discovered TLAS address first (1 x 64-byte read).
+    // Step 1: Discover the live TLAS for THIS dispatch from `addresses`.
     let mut found_tlas = None;
     let mut hdr = [0u8; 64];
     let check_tlas_hdr = |addr: u64, hdr: &mut [u8; 64]| -> Option<(u64, u32, u32)> {
@@ -2235,26 +2258,30 @@ pub(crate) fn sync_frame_in_place(
             None
         }
     };
-    if let Some((prev_addr, _, _)) = mgr.live_tlas
-        && addresses.contains(&prev_addr)
-    {
-        found_tlas = check_tlas_hdr(prev_addr, &mut hdr);
+    // Fast path: if any address in `addresses` was already built as a TLAS THIS frame, reuse it!
+    for &addr in addresses {
+        if mgr.tlas_frame.get(&addr) == Some(&frame)
+            && let Some(t) = mgr.tlases.get(&addr)
+        {
+            host_list.keep(&t.tlas_buffer);
+            return (t.gpu_va, false);
+        }
     }
-    if found_tlas.is_none() {
-        for &addr in addresses {
-            if let Some(tlas) = check_tlas_hdr(addr, &mut hdr) {
-                found_tlas = Some(tlas);
-                break;
-            }
+    for &addr in addresses {
+        if let Some(tlas) = check_tlas_hdr(addr, &mut hdr) {
+            found_tlas = Some(tlas);
+            break;
         }
     }
     let Some((tlas_addr, inst_count, tlas_elem_offset)) = found_tlas else {
-        return;
+        return (0, false);
     };
+    let slot = (mgr.frame_tick % 3) as usize;
+    mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
     if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
         mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
         static LOGGED_TLAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if LOGGED_TLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        if LOGGED_TLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
             tracing::info!(
                 tlas_addr = format_args!("{tlas_addr:#x}"),
                 inst_count,
@@ -2265,11 +2292,11 @@ pub(crate) fn sync_frame_in_place(
     }
 
     // Step 2: Drain GPU-discovered missing BLASes from 3 frames ago (CPU RAM
-    // read of <= 4 KiB; ZERO WC-VRAM TLAS instance reads!).
+    // read of <= 16 KiB; ZERO WC-VRAM TLAS instance reads!).
     const MAX_BLASES_PER_FRAME: usize = 256;
     let mut missed_addrs: Vec<u32> = Vec::new();
     let Some((miss_ring, miss_zero)) = mgr.ensure_miss_ring() else {
-        return;
+        return (0, false);
     };
     let miss_uav = miss_ring[slot].uav.clone();
     let miss_rb = miss_ring[slot].readback.clone();
@@ -2376,18 +2403,17 @@ pub(crate) fn sync_frame_in_place(
         );
         // SAFETY: valid D3D12 buffer VA.
         let miss_uav_va = unsafe { miss_uav.GetGPUVirtualAddress() };
-        if mgr
-            .build_tlas_direct(
-                host_list,
-                &list4,
-                &tlas_buf,
-                tlas_off,
-                inst_count,
-                blas_table_va,
-                miss_uav_va,
-            )
-            .is_some()
-        {
+        if let Some(tlas_va) = mgr.build_tlas_direct(
+            host_list,
+            &list4,
+            tlas_addr,
+            &tlas_buf,
+            tlas_off,
+            inst_count,
+            blas_table_va,
+            miss_uav_va,
+        ) {
+            mgr.tlas_frame.insert(tlas_addr, frame);
             transition_barrier(
                 &list4,
                 &miss_uav,
@@ -2412,14 +2438,18 @@ pub(crate) fn sync_frame_in_place(
             let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n == 0 || n % 120 == 0 {
                 tracing::info!(
+                    tlas_addr = format_args!("{tlas_addr:#x}"),
+                    tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
                     inst_count,
                     missed = mgr.last_miss_count,
                     "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
                 );
             }
+            return (tlas_va, true);
         }
     }
+    (0, false)
 }
 
 /// Invalidates a cached HW BLAS when `memory.rs` marks a packed structure gone.

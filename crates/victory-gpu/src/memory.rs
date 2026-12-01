@@ -331,8 +331,10 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// Native DXR 1.1 TLAS GPU VA for this dispatch's TLAS (`0` if not built).
+    pub(crate) tlas_va: u64,
     /// True if `hw_bvh::sync_frame*` recorded compute work on `list` (caller
-    /// must restore compute root signature, PSO, and `page_param`).
+    /// must restore compute root signature and PSO).
     pub(crate) hw_bvh_ran: bool,
 }
 
@@ -1682,15 +1684,17 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     let directory_va = directory.gpu(directory.span().0);
     let mut hw_bvh_ran = false;
-    if use_ == Use::Reads && crate::hw_bvh::enabled() {
-        static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-        if LAST_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame
-            && let Some(host) = crate::host::host()
-        {
-            if in_place() {
-                crate::hw_bvh::sync_frame_in_place(host, list, addresses);
-                hw_bvh_ran = true;
-            } else if !m.arenas.is_empty() {
+    let mut tlas_va = 0u64;
+    if use_ == Use::Reads
+        && crate::hw_bvh::enabled()
+        && let Some(host) = crate::host::host()
+    {
+        if in_place() {
+            (tlas_va, hw_bvh_ran) = crate::hw_bvh::sync_frame_in_place(host, list, addresses, frame);
+        } else if !m.arenas.is_empty() {
+            static LAST_FRAME: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(u64::MAX);
+            if LAST_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
                 let arena_slot = m.arenas[0].0;
                 let packed: Vec<(u64, u64)> = m.packed.iter().map(|(&a, p)| (a, p.len)).collect();
                 crate::hw_bvh::sync_frame(
@@ -1710,6 +1714,7 @@ pub(crate) fn ready(
         directory: directory_va,
         faults: m.faults.2,
         base,
+        tlas_va,
         hw_bvh_ran,
     })
 }
