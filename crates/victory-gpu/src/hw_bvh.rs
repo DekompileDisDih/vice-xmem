@@ -671,6 +671,18 @@ fn make_cpu_buffer(
 
 /// Manages cached native HW BLASes, per-frame HW TLAS, async GPU header probe
 /// ring, GPU BLAS VA hash table, and reusable extraction/build scratch buffers.
+/// 64 MiB VRAM slab for 256-byte aligned BLAS sub-allocation (`build_blas_direct`).
+/// Replaces thousands of individual `CreateCommittedResource` calls (which fragmented
+/// VRAM by gigabytes and triggered massive texture evictions).
+const BLAS_SLAB_BYTES: u64 = 64 << 20;
+
+struct BlasSlab {
+    res: ID3D12Resource,
+    gpu_va: u64,
+    used: u64,
+    size: u64,
+}
+
 /// Max missing `blas_addr_256` entries recorded per frame by `TLAS_EXTRACT_INSTANCES_DIRECT`.
 const MISS_CAP: u32 = 4096;
 const MISS_BYTES: u64 = 4 + (MISS_CAP as u64) * 4;
@@ -707,7 +719,10 @@ pub(crate) struct HwBvhManager {
     tlases: HashMap<u64, HwTlas>,
     /// Last frame each Xbox `tlas_addr` was rebuilt.
     tlas_frame: HashMap<u64, u64>,
+    /// Shared 64 MiB VRAM slabs for sub-allocating native HW BLASes at 256-byte alignment.
+    blas_slabs: Vec<BlasSlab>,
     extract_verts: Option<ScratchBuf>,
+    extract_remap: Option<ScratchBuf>,
     instance_descs: Option<ScratchBuf>,
     build_scratch: Option<ScratchBuf>,
     /// Reusable set for deduplicating missing BLAS addresses in `sync_frame_in_place`.
@@ -744,7 +759,9 @@ impl HwBvhManager {
             tlas: None,
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
+            blas_slabs: Vec::new(),
             extract_verts: None,
+            extract_remap: None,
             instance_descs: None,
             build_scratch: None,
             inst_scan_seen: std::collections::HashSet::new(),
@@ -787,7 +804,9 @@ impl HwBvhManager {
             tlas: None,
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
+            blas_slabs: Vec::new(),
             extract_verts: None,
+            extract_remap: None,
             instance_descs: None,
             build_scratch: None,
             inst_scan_seen: std::collections::HashSet::new(),
@@ -1602,13 +1621,21 @@ impl HwBvhManager {
         // SAFETY: valid D3D12 buffer VA.
         let verts_va = unsafe { verts_buf.res.GetGPUVirtualAddress() };
 
-        let prim_remap = make_default_uav_buffer(
+        let remap_buf = Self::ensure_scratch(
             &self.device,
+            &mut self.extract_remap,
             remap_bytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            "victory: hw_bvh prim_remap",
+            "victory: hw_bvh extract remap",
         )?;
-        host_list.keep(&prim_remap);
+        host_list.keep(&remap_buf.res);
+        transition_barrier(
+            list,
+            &remap_buf.res,
+            remap_buf.state,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        remap_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let prim_remap = remap_buf.res.clone();
         // SAFETY: valid D3D12 buffer VA.
         let remap_va = unsafe { prim_remap.GetGPUVirtualAddress() };
 
@@ -1631,12 +1658,6 @@ impl HwBvhManager {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         );
         verts_buf.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        transition_barrier(
-            list,
-            &prim_remap,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        );
 
         let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -1671,16 +1692,9 @@ impl HwBvhManager {
             self.device5
                 .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
         }
-        let result_size = align_up(prebuild.ResultDataMaxSizeInBytes, 256);
-        let blas_buffer = make_default_uav_buffer(
-            &self.device,
-            result_size,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            "victory: hw_bvh blas",
-        )?;
+        let result_size = align_up(prebuild.ResultDataMaxSizeInBytes.max(256), 256);
+        let (blas_buffer, blas_va) = self.alloc_blas_slice(result_size)?;
         host_list.keep(&blas_buffer);
-        // SAFETY: valid D3D12 buffer VA.
-        let blas_va = unsafe { blas_buffer.GetGPUVirtualAddress() };
 
         let scratch = Self::ensure_scratch(
             &self.device,
@@ -1718,6 +1732,34 @@ impl HwBvhManager {
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
         Some(blas_va)
+    }
+
+    /// Sub-allocates a 256-byte aligned BLAS slice from shared 64 MiB VRAM slabs.
+    fn alloc_blas_slice(&mut self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+        let size = align_up(bytes.max(256), 256);
+        if let Some(slab) = self.blas_slabs.last_mut()
+            && slab.used + size <= slab.size
+        {
+            let va = slab.gpu_va + slab.used;
+            slab.used += size;
+            return Some((slab.res.clone(), va));
+        }
+        let slab_size = BLAS_SLAB_BYTES.max(size.next_power_of_two());
+        let res = make_default_uav_buffer(
+            &self.device,
+            slab_size,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "victory: hw_bvh blas slab",
+        )?;
+        // SAFETY: valid D3D12 buffer VA.
+        let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+        self.blas_slabs.push(BlasSlab {
+            res: res.clone(),
+            gpu_va,
+            used: size,
+            size: slab_size,
+        });
+        Some((res, gpu_va))
     }
 
     /// Ensures the 3-frame GPU-driven missing-BLAS discovery ring and zero buffer exist.
