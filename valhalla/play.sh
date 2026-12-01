@@ -65,6 +65,7 @@ export VICTORY_OUTPUT="${XOUT:-${VICTORY_OUTPUT:-1920x1080}}" VICTORY_FRAME_INTE
 export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"   # 1: ray tracing (about three times slower)
 if [ "${HW_BVH:-0}" = 1 ]; then
   export VICTORY_BVH_BUILDER=1
+  export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
   export VICTORY_HW_BVH=1
   export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}dxr,dxr11"
 fi

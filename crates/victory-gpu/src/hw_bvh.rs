@@ -355,6 +355,56 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Direct (non-paged) unified-memory variant of [`TLAS_EXTRACT_INSTANCES_PAGED`]
+/// for `VICTORY_BVH_IN_PLACE=1` (`um.rs`): reads 128-byte Xbox TLAS instance
+/// nodes straight from `tlas_src` (`t0`, bound at `tlas_addr + elem_offset`),
+/// copies the forward Object-to-World 3x4 matrix from bytes `64..112`, and
+/// resolves each instance's native HW BLAS VA via `blas_table` (`t1`).
+const TLAS_EXTRACT_INSTANCES_DIRECT: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Params : register(b0) {
+    uint inst_count;
+    uint table_mask;
+    uint _pad0;
+    uint _pad1;
+};
+ByteAddressBuffer tlas_src : register(t0);
+ByteAddressBuffer blas_table : register(t1);
+RWByteAddressBuffer out_descs : register(u0);
+
+uint2 lookup_blas_va(uint addr_256) {
+    if (addr_256 == 0u) return uint2(0u, 0u);
+    uint h = (addr_256 * 2654435761u) & table_mask;
+    [loop]
+    for (uint probe = 0u; probe < 16u; ++probe) {
+        uint slot = (h + probe) & table_mask;
+        uint4 entry = blas_table.Load4(slot * 16u);
+        if (entry.x == addr_256) return uint2(entry.z, entry.w);
+        if (entry.x == 0u) return uint2(0u, 0u);
+    }
+    return uint2(0u, 0u);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint tid = id.x;
+    if (tid >= inst_count) return;
+
+    uint src = tid * 128u;
+    uint dst = tid * 64u;
+
+    out_descs.Store4(dst + 0u,  tlas_src.Load4(src + 64u));
+    out_descs.Store4(dst + 16u, tlas_src.Load4(src + 80u));
+    out_descs.Store4(dst + 32u, tlas_src.Load4(src + 96u));
+    uint id_mask = (tlas_src.Load(src + 48u) & 0x00FFFFFFu) | 0xFF000000u;
+    uint contrib_flags = tlas_src.Load(src + 52u) & 0x00FFFFFFu;
+    uint blas_addr_256 = tlas_src.Load(src + 60u);
+    uint2 blas_va = lookup_blas_va(blas_addr_256);
+    out_descs.Store4(dst + 48u, uint4(id_mask, contrib_flags, blas_va.x, blas_va.y));
+}
+"#;
+
 struct ComputePass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -386,6 +436,7 @@ struct Passes {
     extract_tris_paged: ComputePass,
     extract_insts: ComputePass,
     extract_insts_paged: ComputePass,
+    extract_insts_direct: ComputePass,
     read_headers: ComputePass,
 }
 
@@ -405,12 +456,18 @@ fn passes(device: &ID3D12Device) -> Option<&'static Passes> {
                 TLAS_EXTRACT_INSTANCES_PAGED,
                 "victory: hw_bvh extract instances paged",
             )?;
+            let extract_insts_direct = compile_pass(
+                device,
+                TLAS_EXTRACT_INSTANCES_DIRECT,
+                "victory: hw_bvh extract instances direct",
+            )?;
             let read_headers = compile_pass(device, BVH4_READ_HEADERS, "victory: hw_bvh read headers")?;
             Some(Passes {
                 extract_tris,
                 extract_tris_paged,
                 extract_insts,
                 extract_insts_paged,
+                extract_insts_direct,
                 read_headers,
             })
         })
@@ -1410,6 +1467,286 @@ impl HwBvhManager {
         Some(tlas_va)
     }
 
+    /// Direct unified-memory BLAS build (`VICTORY_BVH_IN_PLACE=1`): extracts
+    /// triangles straight from `src_buf + src_offset` (from `um::mirror_at`)
+    /// without page-directory indirection and keeps all buffers alive on
+    /// `host_list`.
+    pub(crate) fn build_blas_direct(
+        &mut self,
+        host_list: &crate::host::HostList,
+        list: &ID3D12GraphicsCommandList4,
+        blas_addr: u64,
+        src_len: u64,
+        generation: u64,
+        src_buf: &ID3D12Resource,
+        src_offset: u64,
+        node_count: u32,
+        node_base_offset: u32,
+    ) -> Option<u64> {
+        if node_count == 0 {
+            return None;
+        }
+        if let Some(existing) = self.blases.get(&blas_addr)
+            && existing.generation == generation
+        {
+            return Some(existing.gpu_va);
+        }
+        host_list.keep(src_buf);
+        // SAFETY: valid D3D12 buffer VA.
+        let bvh_src_va = unsafe { src_buf.GetGPUVirtualAddress() } + src_offset;
+        let passes = passes(&self.device)?;
+        let tri_count = node_count.checked_mul(4)?;
+        let verts_bytes = u64::from(tri_count) * 36;
+        let remap_bytes = u64::from(tri_count) * 4;
+
+        let verts_buf = Self::ensure_scratch(
+            &self.device,
+            &mut self.extract_verts,
+            verts_bytes,
+            "victory: hw_bvh extract verts",
+        )?;
+        host_list.keep(&verts_buf.res);
+        transition_barrier(list, &verts_buf.res, verts_buf.state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        verts_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // SAFETY: valid D3D12 buffer VA.
+        let verts_va = unsafe { verts_buf.res.GetGPUVirtualAddress() };
+
+        let prim_remap = make_default_uav_buffer(
+            &self.device,
+            remap_bytes,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "victory: hw_bvh prim_remap",
+        )?;
+        host_list.keep(&prim_remap);
+        // SAFETY: valid D3D12 buffer VA.
+        let remap_va = unsafe { prim_remap.GetGPUVirtualAddress() };
+
+        let constants = [0u32, node_count, node_base_offset, 0u32];
+        // SAFETY: valid root signature, PSO, and root descriptors.
+        unsafe {
+            list.SetComputeRootSignature(&passes.extract_tris.root);
+            list.SetPipelineState(&passes.extract_tris.pso);
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, bvh_src_va);
+            list.SetComputeRootUnorderedAccessView(2, verts_va);
+            list.SetComputeRootUnorderedAccessView(3, remap_va);
+            list.Dispatch(node_count.div_ceil(64), 1, 1);
+        }
+
+        transition_barrier(
+            list,
+            &verts_buf.res,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        verts_buf.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        transition_barrier(
+            list,
+            &prim_remap,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+
+        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_UNKNOWN,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 0,
+                    VertexCount: tri_count * 3,
+                    IndexBuffer: 0,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: verts_va,
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                pGeometryDescs: &geom,
+            },
+        };
+        let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid stack descriptors.
+        unsafe {
+            self.device5
+                .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
+        }
+        let result_size = align_up(prebuild.ResultDataMaxSizeInBytes, 256);
+        let blas_buffer = make_default_uav_buffer(
+            &self.device,
+            result_size,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "victory: hw_bvh blas",
+        )?;
+        host_list.keep(&blas_buffer);
+        // SAFETY: valid D3D12 buffer VA.
+        let blas_va = unsafe { blas_buffer.GetGPUVirtualAddress() };
+
+        let scratch = Self::ensure_scratch(
+            &self.device,
+            &mut self.build_scratch,
+            prebuild.ScratchDataSizeInBytes,
+            "victory: hw_bvh build scratch",
+        )?;
+        host_list.keep(&scratch.res);
+        // SAFETY: valid D3D12 buffer VA.
+        let scratch_va = unsafe { scratch.res.GetGPUVirtualAddress() };
+
+        let build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: blas_va,
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch_va,
+        };
+        // SAFETY: all GPU VAs are valid and barriered.
+        unsafe {
+            list.BuildRaytracingAccelerationStructure(&build_desc, None);
+        }
+        uav_barrier(list, &blas_buffer);
+        uav_barrier(list, &scratch.res);
+
+        self.blases.insert(
+            blas_addr,
+            HwBlas {
+                blas_buffer,
+                gpu_va: blas_va,
+                prim_remap,
+                tri_count,
+                src_len,
+                generation,
+            },
+        );
+        self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
+        Some(blas_va)
+    }
+
+    /// Direct unified-memory TLAS build (`VICTORY_BVH_IN_PLACE=1`): reads
+    /// 128-byte Xbox TLAS instance nodes straight from `tlas_buf + tlas_offset`
+    /// and resolves native HW BLAS VAs via `blas_table_va`.
+    pub(crate) fn build_tlas_direct(
+        &mut self,
+        host_list: &crate::host::HostList,
+        list: &ID3D12GraphicsCommandList4,
+        tlas_buf: &ID3D12Resource,
+        tlas_offset: u64,
+        inst_count: u32,
+        blas_table_va: u64,
+    ) -> Option<u64> {
+        if inst_count == 0 {
+            return None;
+        }
+        host_list.keep(tlas_buf);
+        // SAFETY: valid D3D12 buffer VA.
+        let tlas_src_va = unsafe { tlas_buf.GetGPUVirtualAddress() } + tlas_offset;
+        let passes = passes(&self.device)?;
+        let descs_bytes = u64::from(inst_count) * 64;
+
+        let descs_buf = Self::ensure_scratch(
+            &self.device,
+            &mut self.instance_descs,
+            descs_bytes,
+            "victory: hw_bvh instance descs",
+        )?;
+        host_list.keep(&descs_buf.res);
+        transition_barrier(list, &descs_buf.res, descs_buf.state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        descs_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // SAFETY: valid D3D12 buffer VA.
+        let descs_va = unsafe { descs_buf.res.GetGPUVirtualAddress() };
+
+        let constants = [inst_count, (BLAS_TABLE_SLOTS - 1) as u32, 0u32, 0u32];
+        // SAFETY: valid root signature, PSO, and root descriptors.
+        unsafe {
+            list.SetComputeRootSignature(&passes.extract_insts_direct.root);
+            list.SetPipelineState(&passes.extract_insts_direct.pso);
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, tlas_src_va);
+            list.SetComputeRootShaderResourceView(2, blas_table_va);
+            list.SetComputeRootUnorderedAccessView(3, descs_va);
+            list.Dispatch(inst_count.div_ceil(64), 1, 1);
+        }
+
+        transition_barrier(
+            list,
+            &descs_buf.res,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        descs_buf.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD,
+            NumDescs: inst_count,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+                InstanceDescs: descs_va,
+            },
+        };
+        let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: valid stack descriptors.
+        unsafe {
+            self.device5
+                .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
+        }
+        let needed_tlas = align_up(prebuild.ResultDataMaxSizeInBytes, 256);
+        let grow_tlas = self.tlas.as_ref().is_none_or(|t| t.capacity < needed_tlas);
+        if grow_tlas {
+            let cap = needed_tlas.next_power_of_two().max(4096);
+            let tlas_buffer = make_default_uav_buffer(
+                &self.device,
+                cap,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "victory: hw_bvh tlas",
+            )?;
+            // SAFETY: valid D3D12 buffer VA.
+            let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
+            self.tlas = Some(HwTlas {
+                tlas_buffer,
+                gpu_va,
+                capacity: cap,
+                instance_count: inst_count,
+            });
+        }
+        let tlas = self.tlas.as_mut()?;
+        tlas.instance_count = inst_count;
+        let tlas_va = tlas.gpu_va;
+        host_list.keep(&tlas.tlas_buffer);
+
+        let scratch = Self::ensure_scratch(
+            &self.device,
+            &mut self.build_scratch,
+            prebuild.ScratchDataSizeInBytes,
+            "victory: hw_bvh build scratch",
+        )?;
+        host_list.keep(&scratch.res);
+        // SAFETY: valid D3D12 buffer VA.
+        let scratch_va = unsafe { scratch.res.GetGPUVirtualAddress() };
+
+        let build_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: tlas_va,
+            Inputs: inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: scratch_va,
+        };
+        // SAFETY: all GPU VAs are valid and barriered.
+        unsafe {
+            list.BuildRaytracingAccelerationStructure(&build_desc, None);
+        }
+        let tlas_res = &self.tlas.as_ref()?.tlas_buffer;
+        uav_barrier(list, tlas_res);
+        uav_barrier(list, &scratch.res);
+        Some(tlas_va)
+    }
+
     /// Ensures a valid (empty, 0-instance) native DXR 1.1 TLAS exists so
     /// `SLOT_TLAS` is never bound to a null GPU VA before the first scene TLAS
     /// build runs.
@@ -1712,6 +2049,157 @@ pub(crate) fn sync_frame(
             );
         }
         hs.pending = batch;
+    }
+}
+
+/// Unified-memory (`VICTORY_BVH_IN_PLACE=1`) per-frame HW-BVH sync: reads the
+/// live TLAS header and instance list directly from CPU-readable unified memory
+/// (`um.rs`), discovers all active BLASes (both static and dynamic/skinned!),
+/// transcodes new BLASes straight from `um::mirror_at(...)`, and rebuilds the
+/// native DXR 1.1 TLAS on the RX 9060 XT with zero arena copies or readbacks.
+pub(crate) fn sync_frame_in_place(
+    host: &Host,
+    host_list: &crate::host::HostList,
+    addresses: &[u64],
+) {
+    if !enabled() || !host.dxr11_supported() {
+        return;
+    }
+    let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let Some(mgr) = HwBvhManager::new(host) else {
+            return;
+        };
+        tracing::info!("hw_bvh: DXR 1.1 hardware BLAS/TLAS manager initialized (VICTORY_HW_BVH=1)");
+        *guard = Some(mgr);
+    }
+    let Some(mgr) = guard.as_mut() else {
+        return;
+    };
+    let Ok(list4) = host_list.list.cast::<ID3D12GraphicsCommandList4>() else {
+        return;
+    };
+    let slot = (mgr.frame_tick % 3) as usize;
+    mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
+
+    // Step 1: Discover the live TLAS directly from CPU-readable unified memory.
+    let mut found_tlas = None;
+    let mut hdr = [0u8; 64];
+    for &addr in addresses {
+        if addr < (1u64 << 32) {
+            continue;
+        }
+        crate::host::copy_mapped(hdr.as_mut_ptr(), addr as *const u8, 64, false);
+        let version_marks = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let elem_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let elem_offset = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
+        let version = version_marks & 0xFFFF;
+        let marks = version_marks >> 16;
+        if version == BVH4_VERSION
+            && (marks & BVH4_MARK_BLAS) == 0
+            && elem_count > 0
+            && elem_count <= 65536
+        {
+            found_tlas = Some((addr, elem_count, elem_offset));
+            break;
+        }
+    }
+    let Some((tlas_addr, inst_count, tlas_elem_offset)) = found_tlas else {
+        return;
+    };
+    if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
+        mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
+        static LOGGED_TLAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED_TLAS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::info!(
+                tlas_addr = format_args!("{tlas_addr:#x}"),
+                inst_count,
+                tlas_elem_offset,
+                "hw_bvh: discovered live unified-memory Xbox BVH4 TLAS"
+            );
+        }
+    }
+
+    // Step 2: Scan TLAS instance nodes in unified memory to discover any
+    // uncached BLASes (static + dynamic), transcoding up to 128 per frame.
+    const MAX_BLASES_PER_FRAME: usize = 128;
+    let inst_bytes = inst_count as usize * 128;
+    let mut inst_buf = vec![0u8; inst_bytes];
+    crate::host::copy_mapped(
+        inst_buf.as_mut_ptr(),
+        (tlas_addr + u64::from(tlas_elem_offset)) as *const u8,
+        inst_bytes,
+        false,
+    );
+    let mut built_this_frame = 0usize;
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..inst_count as usize {
+        if built_this_frame >= MAX_BLASES_PER_FRAME {
+            break;
+        }
+        let off = i * 128;
+        let blas_addr_256 = u32::from_le_bytes(inst_buf[off + 60..off + 64].try_into().unwrap());
+        if blas_addr_256 == 0 {
+            continue;
+        }
+        let blas_addr = u64::from(blas_addr_256) << 8;
+        if mgr.blases.contains_key(&blas_addr) || !seen.insert(blas_addr) {
+            continue;
+        }
+        crate::host::copy_mapped(hdr.as_mut_ptr(), blas_addr as *const u8, 64, false);
+        let version_marks = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let elem_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+        let elem_offset = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
+        let version = version_marks & 0xFFFF;
+        let marks = version_marks >> 16;
+        if version != BVH4_VERSION
+            || (marks & BVH4_MARK_BLAS) == 0
+            || (marks & BVH4_MARK_PACKED) != 0
+            || elem_count == 0
+            || elem_count > 65536
+        {
+            continue;
+        }
+        let byte_len = u64::from(elem_count) * BVH4_NODE_BYTES;
+        if let Some((src_buf, src_off)) =
+            crate::um::mirror_at(blas_addr + u64::from(elem_offset), byte_len)
+            && mgr
+                .build_blas_direct(
+                    host_list,
+                    &list4,
+                    blas_addr,
+                    u64::from(elem_offset) + byte_len,
+                    1,
+                    &src_buf,
+                    src_off,
+                    elem_count,
+                    elem_offset,
+                )
+                .is_some()
+        {
+            built_this_frame += 1;
+        }
+    }
+
+    // Step 3: Upload BLAS VA hash table and build native DXR 1.1 TLAS directly
+    // from unified memory.
+    if !mgr.blases.is_empty()
+        && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot)
+        && let Some((tlas_buf, tlas_off)) =
+            crate::um::mirror_at(tlas_addr + u64::from(tlas_elem_offset), inst_bytes as u64)
+        && mgr
+            .build_tlas_direct(host_list, &list4, &tlas_buf, tlas_off, inst_count, blas_table_va)
+            .is_some()
+    {
+        static LOGGED_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n == 0 || n % 120 == 0 {
+            tracing::info!(
+                cached_blases = mgr.blases.len(),
+                inst_count,
+                "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
+            );
+        }
     }
 }
 

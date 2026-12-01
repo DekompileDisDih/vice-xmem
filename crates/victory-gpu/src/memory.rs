@@ -1678,22 +1678,26 @@ pub(crate) fn ready(
     }
     let directory = &m.directory.1;
     let directory_va = directory.gpu(directory.span().0);
-    if use_ == Use::Reads && crate::hw_bvh::enabled() && !m.arenas.is_empty() {
+    if use_ == Use::Reads && crate::hw_bvh::enabled() {
         static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
         if LAST_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame
             && let Some(host) = crate::host::host()
         {
-            let arena_slot = m.arenas[0].0;
-            let packed: Vec<(u64, u64)> = m.packed.iter().map(|(&a, p)| (a, p.len)).collect();
-            crate::hw_bvh::sync_frame(
-                host,
-                list,
-                &m.copies[arena_slot].buffer,
-                arena_slot as u32,
-                directory_va,
-                &packed,
-                addresses,
-            );
+            if in_place() {
+                crate::hw_bvh::sync_frame_in_place(host, list, addresses);
+            } else if !m.arenas.is_empty() {
+                let arena_slot = m.arenas[0].0;
+                let packed: Vec<(u64, u64)> = m.packed.iter().map(|(&a, p)| (a, p.len)).collect();
+                crate::hw_bvh::sync_frame(
+                    host,
+                    list,
+                    &m.copies[arena_slot].buffer,
+                    arena_slot as u32,
+                    directory_va,
+                    &packed,
+                    addresses,
+                );
+            }
         }
     }
     Some(Ready {
