@@ -738,11 +738,13 @@ impl HwBvhManager {
         if grow {
             let alloc = aligned.next_power_of_two().max(4096);
             let res = make_default_uav_buffer(device, alloc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, label)?;
-            *slot = Some(ScratchBuf {
+            if let Some(old) = slot.replace(ScratchBuf {
                 res,
                 size: alloc,
                 state: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            });
+            }) {
+                crate::host::retire_resource(old.res);
+            }
         }
         slot.as_mut()
     }
@@ -765,7 +767,9 @@ impl HwBvhManager {
     /// Evicts a single cached BLAS (called when `memory.rs` marks a packed structure gone).
     pub(crate) fn invalidate_blas(&mut self, blas_addr: u64) {
         self.ready_blases.remove(&blas_addr);
-        if self.blases.remove(&blas_addr).is_some() {
+        if let Some(old) = self.blases.remove(&blas_addr) {
+            crate::host::retire_resource(old.blas_buffer);
+            crate::host::retire_resource(old.prim_remap);
             self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
         }
     }
@@ -780,12 +784,21 @@ impl HwBvhManager {
         if self.blases.is_empty() {
             return;
         }
-        let before = self.blases.len();
-        self.blases.retain(|&addr, blas| {
-            let blas_end = addr.saturating_add(blas.src_len.max(BVH4_HEADER_BYTES));
-            blas_end <= at || addr >= end
-        });
-        if self.blases.len() != before {
+        let evicted: Vec<u64> = self
+            .blases
+            .iter()
+            .filter_map(|(&addr, blas)| {
+                let blas_end = addr.saturating_add(blas.src_len.max(BVH4_HEADER_BYTES));
+                (!(blas_end <= at || addr >= end)).then_some(addr)
+            })
+            .collect();
+        if !evicted.is_empty() {
+            for addr in evicted {
+                if let Some(old) = self.blases.remove(&addr) {
+                    crate::host::retire_resource(old.blas_buffer);
+                    crate::host::retire_resource(old.prim_remap);
+                }
+            }
             self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
         }
     }
@@ -1041,12 +1054,14 @@ impl HwBvhManager {
             )?;
             // SAFETY: valid D3D12 buffer VA.
             let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
-            self.tlas = Some(HwTlas {
+            if let Some(old) = self.tlas.replace(HwTlas {
                 tlas_buffer,
                 gpu_va,
                 capacity: cap,
                 instance_count: inst_count,
-            });
+            }) {
+                crate::host::retire_resource(old.tlas_buffer);
+            }
         }
         let tlas = self.tlas.as_mut()?;
         tlas.instance_count = inst_count;
@@ -1429,12 +1444,14 @@ impl HwBvhManager {
             )?;
             // SAFETY: valid D3D12 buffer VA.
             let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
-            self.tlas = Some(HwTlas {
+            if let Some(old) = self.tlas.replace(HwTlas {
                 tlas_buffer,
                 gpu_va,
                 capacity: cap,
                 instance_count: inst_count,
-            });
+            }) {
+                crate::host::retire_resource(old.tlas_buffer);
+            }
         }
         let tlas = self.tlas.as_mut()?;
         tlas.instance_count = inst_count;
@@ -1709,12 +1726,14 @@ impl HwBvhManager {
             )?;
             // SAFETY: valid D3D12 buffer VA.
             let gpu_va = unsafe { tlas_buffer.GetGPUVirtualAddress() };
-            self.tlas = Some(HwTlas {
+            if let Some(old) = self.tlas.replace(HwTlas {
                 tlas_buffer,
                 gpu_va,
                 capacity: cap,
                 instance_count: inst_count,
-            });
+            }) {
+                crate::host::retire_resource(old.tlas_buffer);
+            }
         }
         let tlas = self.tlas.as_mut()?;
         tlas.instance_count = inst_count;
@@ -2161,8 +2180,9 @@ pub(crate) fn sync_frame_in_place(
             continue;
         }
         let byte_len = u64::from(elem_count) * BVH4_NODE_BYTES;
-        if let Some((src_buf, src_off)) =
-            crate::um::mirror_at(blas_addr + u64::from(elem_offset), byte_len)
+        let blas_nodes_addr = blas_addr + u64::from(elem_offset);
+        if crate::um::resident(blas_nodes_addr as usize, byte_len as usize)
+            && let Some((src_buf, src_off)) = crate::um::mirror_at(blas_nodes_addr, byte_len)
             && mgr
                 .build_blas_direct(
                     host_list,
@@ -2183,10 +2203,11 @@ pub(crate) fn sync_frame_in_place(
 
     // Step 3: Upload BLAS VA hash table and build native DXR 1.1 TLAS directly
     // from unified memory.
+    let tlas_nodes_addr = tlas_addr + u64::from(tlas_elem_offset);
     if !mgr.blases.is_empty()
+        && crate::um::resident(tlas_nodes_addr as usize, inst_bytes)
         && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot)
-        && let Some((tlas_buf, tlas_off)) =
-            crate::um::mirror_at(tlas_addr + u64::from(tlas_elem_offset), inst_bytes as u64)
+        && let Some((tlas_buf, tlas_off)) = crate::um::mirror_at(tlas_nodes_addr, inst_bytes as u64)
         && mgr
             .build_tlas_direct(host_list, &list4, &tlas_buf, tlas_off, inst_count, blas_table_va)
             .is_some()
