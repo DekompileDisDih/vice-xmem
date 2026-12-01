@@ -1770,9 +1770,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // What is kept for the render targets a world makes in its first
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
-            used < budget / 100 * 92
+            let pct = room_percent();
+            let ceiling = pct.max(92);
+            used < budget / 100 * ceiling
                 && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
-                    < budget / 100 * ROOM_PERCENT
+                    < budget / 100 * pct
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1851,6 +1853,21 @@ pub(crate) fn room_lately() -> bool {
 /// and 94 gives the textures about that much back.
 #[cfg(windows)]
 const ROOM_PERCENT: u64 = 86;
+
+/// Share of the card's VRAM budget (in percent, clamped to `50..=98`) up to
+/// which host texture copies are admitted (`VICTORY_ROOM_PERCENT`, default `86`).
+/// On 16 GB cards with `um.rs` + DXR acceleration structures (~12.2 / 13.8 GB),
+/// raising this to `94` stops constant texture eviction thrashing.
+#[cfg(windows)]
+fn room_percent() -> u64 {
+    static PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PCT.get_or_init(|| {
+        std::env::var("VICTORY_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(ROOM_PERCENT, |p| p.clamp(50, 98))
+    })
+}
 
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
