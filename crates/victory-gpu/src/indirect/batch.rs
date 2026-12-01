@@ -52,9 +52,13 @@ uint load(uint source, uint at) {
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    // Read count, this thread's job (always within the JOBS-sized table), and
+    // the budget together up front to avoid four serialized memory round-trips
+    // on every clamp pass.
     uint count = jobs.Load(0);
+    uint4 job = jobs.Load4(16 + id.x * 16);
+    uint seen = budget.Load(0);
     bool active = id.x < count;
-    uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
@@ -66,7 +70,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
-        job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
@@ -123,13 +126,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         uint before = 0;
         if (total > 0) {
-            budget.InterlockedOr(0, 0, before);
-            [allow_uav_condition]
-            while (before < BUDGET) {
-                uint prev;
-                budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
-                if (prev == before) break;
-                before = prev;
+            if (count <= 64u && seen < BUDGET && total <= BUDGET - seen) {
+                before = seen;
+                budget.InterlockedAdd(0, total);
+            } else {
+                budget.InterlockedOr(0, 0, before);
+                [allow_uav_condition]
+                while (before < BUDGET) {
+                    uint prev;
+                    budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
+                    if (prev == before) break;
+                    before = prev;
+                }
             }
         }
         group_start = before;
@@ -138,10 +146,38 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             budget.InterlockedMax(16, biggest, told);
         }
 #else
-        uint before;
-        budget.InterlockedOr(0, 0, before);
+        uint before = seen;
+        // With at most one group's jobs this group is the only one of the pass
+        // charging the budget, and the pass begins after earlier shader writes:
+        // when every record fits in what is left, add them in one fire-and-forget
+        // atomic instead of InterlockedOr + compare-and-exchange.
+        bool charged = false;
+        if (count <= 64u && seen < BUDGET) {
+            uint left = BUDGET - seen;
+            uint total = 0;
+            bool all_fit = true;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && all_fit) {
+                    if (c <= left - total) {
+                        total += c;
+                    } else {
+                        all_fit = false;
+                    }
+                }
+            }
+            if (all_fit) {
+                if (total > 0) {
+                    budget.InterlockedAdd(0, total);
+                }
+                charged = true;
+            }
+        }
+        if (!charged) {
+            budget.InterlockedOr(0, 0, before);
+        }
         [allow_uav_condition]
-        while (before < BUDGET) {
+        while (!charged && before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];

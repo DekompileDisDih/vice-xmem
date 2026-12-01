@@ -5824,7 +5824,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
@@ -5860,7 +5860,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -6293,6 +6293,21 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] for a step that writes `[dst, dst + len)` of title memory and
+    /// nothing else (`VICTORY_WRITTEN_RANGE=1`, off by default): only the copies whose refreshed
+    /// span meets that range are evicted from `ahead` instead of clearing every refreshed copy.
+    fn title_written_at(&mut self, dst: usize, len: usize) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_WRITTEN_RANGE").is_some_and(|v| v == "1"))
+        {
+            return self.title_written();
+        }
+        self.flush();
+        let end = dst.saturating_add(len);
+        self.ahead.retain(|_, &mut (from, to)| to <= dst || end <= from);
         self.textures.clear();
     }
 
