@@ -34,6 +34,7 @@ mod profile;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod rt_preset;
 #[cfg(windows)]
 mod stacks;
 #[cfg(windows)]

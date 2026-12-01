@@ -25,6 +25,11 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 #[path = "intersect.rs"]
 pub(super) mod intersect;
 
+/// Stage 3 HW-RT traversal-loop lifter (`VICTORY_HW_BVH=1`), a child module so
+/// it shares the emitter's state.
+#[path = "rt_lift.rs"]
+pub(super) mod rt_lift;
+
 #[path = "halves.rs"]
 mod halves;
 
@@ -698,6 +703,8 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// Opaque RT traversal loops lifted to DXIL `RayQuery` (`VICTORY_HW_BVH=1`).
+    rt_loops: rt_lift::LiftedLoops,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2665,6 +2672,7 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
+            rt_loops: rt_lift::detect(x.p),
         }
     }
 
@@ -3310,6 +3318,9 @@ impl<'a> Lower<'a> {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if self.rt_loops.skipped.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
@@ -3319,6 +3330,9 @@ impl<'a> Lower<'a> {
         self.shadow_exits = exits;
         // Loop headers count iterations (`LOOP_LIMIT`).
         for &b in &order {
+            if self.block[b].is_none() || self.rt_loops.by_header.contains_key(&b) {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -3342,8 +3356,14 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if self.rt_loops.skipped.contains(&b) {
+                continue;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            if self.try_emit_rt_loop(b)? {
+                continue;
+            }
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -3400,7 +3420,13 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_srvs = self
+            .s
+            .root_srvs
+            .iter()
+            .chain(&self.s.root_rtas)
+            .map(|r| r.0)
+            .collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;

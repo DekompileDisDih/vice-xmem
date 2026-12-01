@@ -282,6 +282,12 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

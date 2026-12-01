@@ -1958,6 +1958,22 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                        // Ours: native DXR 1.1 hardware TLAS (`VICTORY_HW_BVH=1`).
+                        if let Some(host) = crate::host::host()
+                            && let Some(va) = crate::hw_bvh::current_tlas_va(host, list)
+                        {
+                            // SAFETY: an open list; the TLAS buffer lives in `hw_bvh::MANAGER`.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, va);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, va);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.

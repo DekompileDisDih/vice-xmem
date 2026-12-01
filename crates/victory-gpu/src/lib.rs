@@ -49,6 +49,8 @@ mod gpuvm;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub(crate) mod hw_bvh;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

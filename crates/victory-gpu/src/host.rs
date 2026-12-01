@@ -8074,6 +8074,38 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    /// Whether the host adapter supports DXR 1.1 (`TraceRayInline` / `RayQuery`
+    /// and `BuildRaytracingAccelerationStructure`); logged once.
+    pub(crate) fn dxr11_supported(&self) -> bool {
+        static THERE: OnceLock<bool> = OnceLock::new();
+        *THERE.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS5,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let supported = ok && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+            tracing::info!(
+                supported,
+                tier = options.RaytracingTier.0,
+                "host DXR 1.1 raytracing support"
+            );
+            supported
+        })
+    }
+
+    /// `ID3D12Device5` interface for DXR 1.1 acceleration-structure prebuild
+    /// queries (`GetRaytracingAccelerationStructurePrebuildInfo`).
+    pub(crate) fn device5(&self) -> Option<ID3D12Device5> {
+        self.device.cast().ok()
+    }
+
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);

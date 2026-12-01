@@ -78,6 +78,17 @@ impl Instruction {
     pub fn name(&self) -> Option<&'static str> {
         self.name
     }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(name: &'static str) -> Self {
+        Self {
+            offset: 0,
+            encoding: Encoding::Vop1,
+            opcode: 0,
+            words: vec![0],
+            name: Some(name),
+        }
+    }
 }
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.

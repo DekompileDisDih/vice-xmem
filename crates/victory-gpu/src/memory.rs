@@ -88,6 +88,26 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+
+/// Arena size in bytes (`VICTORY_ARENA_MB=<N>`, 64..=1024 MiB; defaults to
+/// 1024 MiB when `VICTORY_HW_BVH=1` so all BVH pages live in one arena buffer
+/// for native DXR 1.1 transcoding, otherwise 64 MiB).
+fn arena_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if let Some(mb) = std::env::var("VICTORY_ARENA_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb.clamp(64, 1024) << 20;
+        }
+        if crate::hw_bvh::enabled() {
+            1024 << 20
+        } else {
+            ARENA
+        }
+    })
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -525,6 +545,7 @@ impl Memory {
 
     fn let_go(&mut self, ranges: Vec<(u64, u64)>) {
         for (at, len) in ranges {
+            crate::hw_bvh::invalidate_range(at, len);
             let end = (at + len).div_ceil(PAGE).min(u64::from(MEMORY_PAGES) - 1);
             for page in at / PAGE..end {
                 if self.copy_of(page).is_some_and(stretched) {
@@ -626,17 +647,18 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let arena = arena_bytes();
+        let Some(at) = crate::upload::reserve(arena as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s))
+        let Some(n) = crate::shadow::by_address(at as u64, arena).and_then(|s| self.number(s))
         else {
             return false;
         };
         self.arenas.push((n, at));
         // The lowest first.
         self.free.extend(
-            (0..(ARENA / PAGE) as usize)
+            (0..(arena / PAGE) as usize)
                 .rev()
                 .map(|i| (n, at + i * PAGE as usize)),
         );
@@ -696,6 +718,7 @@ impl Memory {
         let Some(packed) = self.packed.remove(&address) else {
             return;
         };
+        crate::hw_bvh::invalidate_blas(address);
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -1654,8 +1677,27 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    let directory_va = directory.gpu(directory.span().0);
+    if use_ == Use::Reads && crate::hw_bvh::enabled() && !m.arenas.is_empty() {
+        static LAST_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        if LAST_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame
+            && let Some(host) = crate::host::host()
+        {
+            let arena_slot = m.arenas[0].0;
+            let packed: Vec<(u64, u64)> = m.packed.iter().map(|(&a, p)| (a, p.len)).collect();
+            crate::hw_bvh::sync_frame(
+                host,
+                list,
+                &m.copies[arena_slot].buffer,
+                arena_slot as u32,
+                directory_va,
+                &packed,
+                addresses,
+            );
+        }
+    }
     Some(Ready {
-        directory: directory.gpu(directory.span().0),
+        directory: directory_va,
         faults: m.faults.2,
         base,
     })

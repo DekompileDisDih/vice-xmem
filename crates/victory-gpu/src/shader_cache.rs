@@ -91,6 +91,7 @@ fn build() -> [u8; 32] {
         for name in [
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_HW_BVH",
             "VICTORY_PACK16",
             "VICTORY_ASSUME_DESCRIPTOR_STRIDE",
             "VICTORY_NAN_GUARD",
@@ -110,6 +111,9 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        if victory_shader::emit::hw_bvh() {
+            bytes.extend_from_slice(b"hw_bvh_lift_v12\0");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());

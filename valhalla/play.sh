@@ -63,6 +63,12 @@ export VICTORY_GAME_DIR="$(win "$GAME")" VICTORY_CACHE_DIR="$(win "$H/data/cache
 export VICTORY_DATA_DIR="$(win "${SAVES:-$H/data/saves}")" VICTORY_DXIL="$(win "$H/dlls/dxil.dll")"
 export VICTORY_OUTPUT="${XOUT:-${VICTORY_OUTPUT:-1920x1080}}" VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
 export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"   # 1: ray tracing (about three times slower)
+if [ "${HW_BVH:-0}" = 1 ]; then
+  export VICTORY_BVH_BUILDER=1
+  export VICTORY_HW_BVH=1
+  export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}dxr,dxr11"
+fi
+[ -n "${RT_PRESET:-}" ] && export VICTORY_RT_PRESET="$RT_PRESET"
 # Mouse and keyboard as on a PC: a click into the window captures the mouse, Esc/P frees it.
 export VICTORY_KBM_PC="${VICTORY_KBM_PC:-1}"
 # xmem's own mouse path (raw WM_INPUT) is on by default in the code and turns the mouse look above off;
