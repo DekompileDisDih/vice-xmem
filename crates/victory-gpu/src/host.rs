@@ -37,10 +37,24 @@ pub(crate) fn texture_state(state: u32) -> u32 {
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
 
+/// Route title compute command lists (`D3D12_COMMAND_LIST_TYPE_COMPUTE`) to a
+/// dedicated host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`VICTORY_ASYNC_COMPUTE=1`,
+/// off by default) so BVH build/refit and RT compute dispatches overlap with
+/// graphics rasterization on AMD CUs, synchronized via GPU fences.
+pub(crate) fn async_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+static ASYNC_COMPUTE_SUBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    compute_queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
+    compute_fence: Option<ID3D12Fence>,
+    compute_submitted: std::sync::atomic::AtomicU64,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -844,6 +858,17 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         })?;
+        let (compute_queue, compute_fence) = if async_compute() {
+            let cq: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                ..Default::default()
+            })?;
+            let cf: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            tracing::info!("VICTORY_ASYNC_COMPUTE=1: dedicated host D3D12_COMMAND_LIST_TYPE_COMPUTE queue ready");
+            (Some(cq), Some(cf))
+        } else {
+            (None, None)
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
@@ -877,7 +902,10 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             device,
             queue,
+            compute_queue,
             fence,
+            compute_fence,
+            compute_submitted: std::sync::atomic::AtomicU64::new(0),
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -1137,6 +1165,7 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    pub(crate) is_compute: bool,
     allocator: Mutex<Aged>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
@@ -1206,7 +1235,11 @@ pub(crate) const ALLOCATOR_TRIM: u64 = 60;
 pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
+fn allocator_refresh(
+    slot: &mut Aged,
+    count: &std::sync::atomic::AtomicU64,
+    compute: bool,
+) -> bool {
     let now = now_ms();
     if now.saturating_sub(slot.1) < ALLOCATOR_TRIM * 1000 {
         return false;
@@ -1214,9 +1247,13 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
     let Some(host) = host() else {
         return false;
     };
+    let kind = if compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    };
     let made: windows::core::Result<ID3D12CommandAllocator> = unsafe {
-        host.device
-            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        host.device.CreateCommandAllocator(kind)
     };
     match made {
         Ok(fresh) => {
@@ -1255,7 +1292,7 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
             .map(|at| pool.remove(at))
     };
     if let Some(mut pooled) = taken {
-        if !allocator_refresh(&mut pooled.allocator, &ALLOCATOR_TRIMS[1])
+        if !allocator_refresh(&mut pooled.allocator, &ALLOCATOR_TRIMS[1], false)
             && let Err(e) = unsafe { pooled.allocator.0.Reset() }
         {
             fail(format_args!(
@@ -2382,6 +2419,9 @@ fn placed_landed(finished: u64) {
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// Value signalled on `compute_fence` if this submission ran on the async
+    /// compute queue (`0` for direct-queue submissions).
+    compute_fence: u64,
     card: Option<CardPlan>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
@@ -2441,6 +2481,8 @@ struct Flight {
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
+    /// The value signalled on `compute_fence` behind it (`0` for direct flights).
+    compute_fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -3041,20 +3083,33 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
+                let fences: Vec<Option<(u64, u64)>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
+                        Late::Run(flight) => Some((flight.fence, flight.compute_fence)),
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
+                // SAFETY: plain fence queries.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let c_completed = host
+                    .compute_fence
+                    .as_ref()
+                    .map_or(u64::MAX, |f| unsafe { f.GetCompletedValue() });
+                let n = fences
+                    .iter()
+                    .position(|f| {
+                        f.is_some_and(|(df, cf)| df > completed || cf > c_completed)
+                    })
+                    .unwrap_or(fences.len());
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    let (df, cf) = fences[0].unwrap_or((0, 0));
+                    if cf > c_completed {
+                        break Err((true, cf));
+                    }
+                    break Err((false, df));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -3070,13 +3125,18 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items),
-            Err(target) => {
+            Err((is_compute, target)) => {
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
+                    let f = if is_compute {
+                        host.compute_fence.as_ref().unwrap_or(&host.fence)
+                    } else {
+                        &host.fence
+                    };
+                    f.SetEventOnCompletion(target, event).map(|()| {
                         WaitForSingleObject(event, INFINITE);
                     })
                 };
@@ -3094,6 +3154,13 @@ fn relay_worker() {
 fn late_line(frames: f64) {
     let [sent, met, signals] =
         [0, 1, 2].map(|i| LATE_SENT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let async_subs = ASYNC_COMPUTE_SUBS.swap(0, Ordering::Relaxed) as f64 / frames;
+    if async_compute() {
+        tracing::info!(
+            async_compute_subs = format_args!("{async_subs:.2}"),
+            "VICTORY_ASYNC_COMPUTE per frame"
+        );
+    }
     let [copies, fills, textures] =
         [0, 1, 2].map(|i| LATE_READS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let waits: [f64; WHYS] =
@@ -3416,11 +3483,18 @@ impl Host {
 
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_typed(false)
+    }
+
+    /// A new list, open for recording (`compute = true` creates a
+    /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` list when `VICTORY_ASYNC_COMPUTE=1`).
+    pub(crate) fn new_list_typed(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let is_compute = compute && async_compute();
+        let list = self.make_list(is_compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -3463,15 +3537,20 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list(&self, is_compute: bool) -> windows::core::Result<HostList> {
+        let kind = if is_compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(kind)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                kind,
                 &allocator,
                 None,
             )?;
@@ -3503,6 +3582,7 @@ impl Host {
             Ok(HostList {
                 #[cfg(feature = "diagnostics")]
                 gpuvm: Mutex::default(),
+                is_compute,
                 allocator: Mutex::new((allocator, now_ms())),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
@@ -3823,7 +3903,12 @@ impl Host {
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
-                fence: *submitted,
+                fence: if sent.compute_fence != 0 && sent.card.is_none() {
+                    0
+                } else {
+                    *submitted
+                },
+                compute_fence: sent.compute_fence,
                 lists,
                 order,
                 card: sent.card,
@@ -3874,6 +3959,7 @@ impl Host {
             items.push(Late::Run(Flight {
                 number,
                 fence: *submitted,
+                compute_fence: sent.compute_fence,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -4057,12 +4143,22 @@ impl Host {
         stage.next("submit: refreshes");
         batch.refresh_front(runs);
         stage.next("submit: the lists' steps");
+        let use_compute = async_compute()
+            && late
+            && !runs.is_empty()
+            && runs.iter().all(|l| l.is_compute)
+            && self.compute_queue.is_some();
         let mut pooled = Vec::new();
+        let mut prelude_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
-                lists.push(Some(prelude));
+                if use_compute {
+                    prelude_lists.push(Some(prelude));
+                } else {
+                    lists.push(Some(prelude));
+                }
             }
             lists.push(list.list.cast().ok());
         }
@@ -4110,41 +4206,84 @@ impl Host {
         let sending = crate::timeline::ticks();
         let mut texture_back_ranges = placed_sent(this_submission, runs);
         if late {
-            *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists([feed_begin, feed_steps, feed_finish]) {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
-            let cuts: Vec<usize> = parts
-                .iter()
-                .filter_map(|&n| firsts.get(n).copied())
-                .collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                image_fence::sending(*submitted);
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            let mut compute_fence_val = 0u64;
+            if use_compute
+                && let (Some(cq), Some(cf)) = (&self.compute_queue, &self.compute_fence)
+            {
+                let cuts: Vec<usize> = parts
+                    .iter()
+                    .filter_map(|&n| firsts.get(n).copied())
+                    .collect();
+                let need_direct_sync = !prelude_lists.is_empty() || card.is_some();
+                // SAFETY: closed lists; queues and fences are ours.
+                let signalled: windows::core::Result<()> = unsafe {
+                    (|| {
+                        if need_direct_sync {
+                            if !prelude_lists.is_empty() {
+                                self.queue.ExecuteCommandLists(&prelude_lists);
+                            }
+                            *submitted += 1;
+                            self.queue.Signal(&self.fence, *submitted)?;
+                            cq.Wait(&self.fence, *submitted)?;
+                        }
+                        let mut from = 0;
+                        for to in cuts.into_iter().chain([lists.len()]) {
+                            cq.ExecuteCommandLists(&lists[from..to]);
+                            from = to;
+                        }
+                        compute_fence_val =
+                            self.compute_submitted.fetch_add(1, Ordering::Relaxed) + 1;
+                        cq.Signal(cf, compute_fence_val)
+                    })()
+                };
+                ASYNC_COMPUTE_SUBS.fetch_add(1, Ordering::Relaxed);
+                if !pooled.is_empty() {
+                    preludes_sent(pooled, *submitted, unsafe {
+                        self.fence.GetCompletedValue()
+                    });
                 }
-                self.queue.Signal(&self.fence, *submitted)
-            };
-            #[cfg(feature = "diagnostics")]
-            spans::sent();
-            #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
-            stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!(
-                    "a submission sent ahead could not be followed by a signal ({e})"
-                ));
+                if let Err(e) = signalled {
+                    fail(format_args!(
+                        "an async compute submission could not be signalled ({e})"
+                    ));
+                }
+            } else {
+                *submitted += 1;
+                #[cfg(feature = "diagnostics")]
+                if let Some([front, behind]) = self.span_lists([feed_begin, feed_steps, feed_finish]) {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
+                }
+                let cuts: Vec<usize> = parts
+                    .iter()
+                    .filter_map(|&n| firsts.get(n).copied())
+                    .collect();
+                // SAFETY: closed lists; the fence is ours.
+                let signalled = unsafe {
+                    image_fence::sending(*submitted);
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
+                };
+                #[cfg(feature = "diagnostics")]
+                spans::sent();
+                #[cfg(feature = "diagnostics")]
+                crate::timeline::sent(sending, *submitted, stamp);
+                self.card_sent();
+                preludes_sent(pooled, *submitted, unsafe {
+                    self.fence.GetCompletedValue()
+                });
+                if let Err(e) = signalled {
+                    fail(format_args!(
+                        "a submission sent ahead could not be followed by a signal ({e})"
+                    ));
+                }
             }
+            stage.next("submit: noting what is in the air");
             #[cfg(feature = "diagnostics")]
             split.part(split::SEND);
             for list in runs {
@@ -4168,6 +4307,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                compute_fence: compute_fence_val,
                 card,
                 texture_back_ranges,
                 writes,
@@ -4637,7 +4777,7 @@ impl HostList {
             }
         }
         let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0]);
+        let fresh = allocator_refresh(&mut allocator, &ALLOCATOR_TRIMS[0], self.is_compute);
         // SAFETY: the list is not executing.
         let reset = unsafe {
             (if fresh { Ok(()) } else { allocator.0.Reset() })
