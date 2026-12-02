@@ -1850,6 +1850,30 @@ impl State {
             } else {
                 None
             };
+            // Pre-ensure fallback empty TLAS BEFORE binding descriptor tables
+            // or root parameters: `ensure_empty_tlas` calls
+            // `BuildRaytracingAccelerationStructure`, which in vkd3d-proton
+            // clobbers the compute root signature and PSO.
+            let fallback_tlas = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                && memory.as_ref().is_none_or(|m| m.tlas_va == 0)
+            {
+                let va = crate::host::host()
+                    .and_then(|host| crate::hw_bvh::current_tlas_va(host, list));
+                if va.is_some() {
+                    // SAFETY: `l` is an open list and `p` is the live pipeline being bound.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(&p.root);
+                        } else {
+                            self.host_roots[1] = 0;
+                        }
+                        l.SetPipelineState(&p.pso);
+                    }
+                }
+                va
+            } else {
+                None
+            };
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
             let made = self.record_tables(list, canon, &t.tables, compute);
@@ -2001,10 +2025,7 @@ impl State {
                             .as_ref()
                             .map(|m| m.tlas_va)
                             .filter(|&va| va != 0)
-                            .or_else(|| {
-                                crate::host::host()
-                                    .and_then(|host| crate::hw_bvh::current_tlas_va(host, list))
-                            });
+                            .or(fallback_tlas);
                         if let Some(va) = va {
                             // SAFETY: an open list; the TLAS buffer lives in `hw_bvh::MANAGER`.
                             unsafe {
