@@ -2680,7 +2680,11 @@ impl<'a> Lower<'a> {
         let mut ensure_remap = |s: &mut super::super::shader::Shader| -> (V, V) {
             *remap_pair.get_or_insert_with(|| {
                 let remap = s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
-                let i_idx = s.ray_query_committed_instance_index(done_bb, rq);
+                let raw_i_idx = s.ray_query_committed_instance_index(done_bb, rq);
+                // Guard against undefined/0xFFFFFFFF instance index on ray miss:
+                // root SRVs are unbounded, so an unguarded negative/huge offset
+                // faults the GPU VM.
+                let i_idx = s.m.select(done_bb, hit_bool, raw_i_idx, zero);
                 let k3 = s.m.i32(3);
                 let byte = s.m.bin(done_bb, super::Bin::Shl, i_idx, k3);
                 let iu = s.m.undef(s.t.i32);
@@ -2725,13 +2729,15 @@ impl<'a> Lower<'a> {
                 }
                 OutputKind::TriNodePtr => {
                     let (_, prim_base) = ensure_remap(&mut self.s);
-                    let p_idx = *prim_idx.get_or_insert_with(|| {
+                    let raw_p_idx = *prim_idx.get_or_insert_with(|| {
                         self.s.ray_query_committed_primitive_index(done_bb, rq)
                     });
+                    let p_idx = self.s.m.select(done_bb, hit_bool, raw_p_idx, zero);
                     let remap = self.s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
                     let k2 = self.s.m.i32(2);
                     let p_off = self.s.m.bin(done_bb, super::Bin::Shl, p_idx, k2);
-                    let byte = self.s.m.bin(done_bb, super::Bin::Add, prim_base, p_off);
+                    let raw_byte = self.s.m.bin(done_bb, super::Bin::Add, prim_base, p_off);
+                    let byte = self.s.m.select(done_bb, hit_bool, raw_byte, zero);
                     let iu = self.s.m.undef(self.s.t.i32);
                     let m1 = self.s.m.i8(0x1);
                     let align = self.s.m.i32(4);
