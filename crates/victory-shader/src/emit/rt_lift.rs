@@ -2476,13 +2476,18 @@ impl<'a> Lower<'a> {
                     let align = s.m.i32(4);
                     let r = s.op(
                         ahs_setup_bb,
-                        "rawBufferLoad.i32",
+                        "rawBufferLoad.f32",
                         super::Attr::ReadOnly,
                         s.t.res_ret,
                         139,
                         &[remap, byte, iu, m2, align],
                     );
-                    (s.m.extract(ahs_setup_bb, r, 0), s.m.extract(ahs_setup_bb, r, 1))
+                    let f0 = s.m.extract(ahs_setup_bb, r, 0);
+                    let f1 = s.m.extract(ahs_setup_bb, r, 1);
+                    (
+                        s.m.cast(ahs_setup_bb, Cast::Bitcast, f0, s.t.i32),
+                        s.m.cast(ahs_setup_bb, Cast::Bitcast, f1, s.t.i32),
+                    )
                 })
             };
             for &(val, kind) in &ahs.inputs {
@@ -2530,13 +2535,14 @@ impl<'a> Lower<'a> {
                         let align = self.s.m.i32(4);
                         let r = self.s.op(
                             ahs_setup_bb,
-                            "rawBufferLoad.i32",
+                            "rawBufferLoad.f32",
                             super::Attr::ReadOnly,
                             self.s.t.res_ret,
                             139,
                             &[remap, byte, iu, m1, align],
                         );
-                        self.s.m.extract(ahs_setup_bb, r, 0)
+                        let f0 = self.s.m.extract(ahs_setup_bb, r, 0);
+                        self.s.m.cast(ahs_setup_bb, Cast::Bitcast, f0, self.s.t.i32)
                     }),
                     CandInput::PassThrough(src) => self
                         .i32_of(src)
@@ -2682,14 +2688,16 @@ impl<'a> Lower<'a> {
                 let align = s.m.i32(4);
                 let r = s.op(
                     done_bb,
-                    "rawBufferLoad.i32",
+                    "rawBufferLoad.f32",
                     super::Attr::ReadOnly,
                     s.t.res_ret,
                     139,
                     &[remap, byte, iu, m2, align],
                 );
-                let inst_ptr = s.m.extract(done_bb, r, 0);
-                let prim_base = s.m.extract(done_bb, r, 1);
+                let f0 = s.m.extract(done_bb, r, 0);
+                let f1 = s.m.extract(done_bb, r, 1);
+                let inst_ptr = s.m.cast(done_bb, Cast::Bitcast, f0, s.t.i32);
+                let prim_base = s.m.cast(done_bb, Cast::Bitcast, f1, s.t.i32);
                 (inst_ptr, prim_base)
             })
         };
@@ -2729,13 +2737,14 @@ impl<'a> Lower<'a> {
                     let align = self.s.m.i32(4);
                     let r = self.s.op(
                         done_bb,
-                        "rawBufferLoad.i32",
+                        "rawBufferLoad.f32",
                         super::Attr::ReadOnly,
                         self.s.t.res_ret,
                         139,
                         &[remap, byte, iu, m1, align],
                     );
-                    let tri_ptr = self.s.m.extract(done_bb, r, 0);
+                    let f0 = self.s.m.extract(done_bb, r, 0);
+                    let tri_ptr = self.s.m.cast(done_bb, Cast::Bitcast, f0, self.s.t.i32);
                     self.s.m.select(done_bb, hit_bool, tri_ptr, zero)
                 }
                 OutputKind::InstanceId => *inst_id.get_or_insert_with(|| {
