@@ -69,6 +69,11 @@ pub const SLOT_FAULTS: u8 = 253;
 /// Root SRV `t<SLOT_TLAS>` in [`ROOT_CBV_SPACE`] for native DXR 1.1
 /// `RaytracingAccelerationStructure` (`VICTORY_HW_BVH=1`).
 pub const SLOT_TLAS: u8 = 252;
+/// Root SRV `t<SLOT_HW_REMAP>` in [`ROOT_CBV_SPACE`] for native DXR 1.1
+/// instance/primitive remap table (`(xbox_inst_node_ptr, prim_remap_byte_off)`
+/// per TLAS instance, followed by packed `native_prim_idx -> xbox_tri_node_ptr`
+/// dwords).
+pub const SLOT_HW_REMAP: u8 = 251;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

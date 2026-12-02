@@ -23,6 +23,7 @@ use crate::ir::{Inst, Program, Reg, Value};
 #[cfg(test)]
 thread_local! {
     static TEST_HW_BVH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_HW_BVH_ALPHA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Enable hardware ray-tracing traversal-loop lifting to DXIL SM 6.6 `RayQuery`
@@ -34,6 +35,18 @@ pub fn hw_bvh() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "1"))
+}
+
+/// Enable DXR 1.1 `RayQuery::Proceed()` lifting for alpha-tested (`InlineAHS`)
+/// BVH traversal loops (`VICTORY_HW_BVH_ALPHA=1`, off by default; requires
+/// `VICTORY_HW_BVH=1`). Keyed in `victory-gpu`'s shader cache.
+pub fn hw_bvh_alpha() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HW_BVH_ALPHA.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_ALPHA").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -49,18 +62,41 @@ pub(crate) fn with_hw_bvh<T>(on: bool, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(test)]
+pub(crate) fn with_hw_bvh_alpha<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HW_BVH_ALPHA.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HW_BVH_ALPHA.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
 /// Which `RayQuery` committed-hit result a loop-live-out SSA value represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)] // InstanceId/PrimitiveIndex wired as instance-load patterns expand.
 pub(crate) enum OutputKind {
     /// Committed hit status (`0` = miss, `1` = triangle hit).
     Status,
+    /// Committed hit status mask (`0` = miss, `0xFFFF_FFFF` = triangle hit).
+    StatusMask,
     /// Committed ray distance `t` (or `tmax` on miss).
     HitT,
     /// Committed triangle barycentric `u` (`0.0` on miss).
     BaryU,
     /// Committed triangle barycentric `v` (`0.0` on miss).
     BaryV,
+    /// Committed triangle hit kind (`254` = front face, `255` = back face, `0` on miss).
+    HitKind,
+    /// Committed Xbox TLAS instance node pointer (`((inst_byte_off >> 3) | 6)`, `0` on miss),
+    /// reconstructed via `SLOT_HW_REMAP[CommittedInstanceIndex()].x`.
+    InstNodePtr,
+    /// Committed Xbox BLAS triangle node pointer (`((tri_byte_off >> 3) | k)`, `0` on miss),
+    /// reconstructed via `SLOT_HW_REMAP[prim_remap_off + CommittedPrimitiveIndex() * 4]`.
+    TriNodePtr,
     /// Committed `InstanceID` (`0` on miss).
     InstanceId,
     /// Committed `PrimitiveIndex` (`0` on miss).
@@ -73,7 +109,48 @@ pub(crate) enum OutputKind {
     Const(u32),
 }
 
-/// A matched opaque RT traversal loop ready to be lowered to DXIL `RayQuery`.
+/// Which DXR 1.1 `Candidate*` value an `InlineAHS` input SSA value represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CandInput {
+    /// `CandidateTriangleRayT()`.
+    HitT,
+    /// `CandidateTriangleBarycentrics().x`.
+    BaryU,
+    /// `CandidateTriangleBarycentrics().y`.
+    BaryV,
+    /// `CandidateTriangleFrontFace() ? 254 : 255`.
+    HitKind,
+    /// `SLOT_HW_REMAP[CandidateInstanceIndex()].x`.
+    InstNodePtr,
+    /// `SLOT_HW_REMAP[prim_rel_off + CandidatePrimitiveIndex() * 4]`.
+    TriNodePtr,
+    /// Loop-invariant value from outside `body`.
+    PassThrough(Value),
+    /// Constant 32-bit bits (also used for `old_*` sentinel `-1.0f = 0xBF80_0000`
+    /// or dead/inactive `0` values).
+    Const(u32),
+}
+
+/// A matched single-entry single-exit `InlineAHS` region inside an alpha-tested
+/// BVH traversal loop, lowered inside `while (RayQuery::Proceed())`.
+#[derive(Debug, Clone)]
+pub(crate) struct InlineAhsRegion {
+    /// Entry IR block of the SESE InlineAHS region inside `body`.
+    pub entry: usize,
+    /// Post-AHS merge IR block inside `body` (outside `blocks`).
+    pub merge: usize,
+    /// IR blocks belonging to the InlineAHS region in RPO order.
+    pub blocks: Vec<usize>,
+    /// Candidate inputs (values defined in `body \ blocks` and read inside `blocks`).
+    pub inputs: Vec<(Value, CandInput)>,
+    /// Incoming `(pred_block_in_ahs, value)` pairs at `merge` for the commit probe.
+    pub probe_incoming: Vec<(usize, Value)>,
+    /// Sentinel bit pattern written to `old_hit_t` (`-1.0f = 0xBF80_0000`).
+    /// If the merged probe value != `sentinel`, AHS accepted -> `CommitNonOpaqueTriangleHit()`.
+    pub sentinel: u32,
+}
+
+/// A matched RT traversal loop ready to be lowered to DXIL `RayQuery`.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // Diagnostic/CFG metadata kept for future loop-lifting passes.
 pub(crate) struct RtLoop {
@@ -97,6 +174,8 @@ pub(crate) struct RtLoop {
     pub mask: Option<Value>,
     /// True if a triangle hit terminates traversal immediately (shadow/any-hit ray).
     pub any_hit: bool,
+    /// Optional `InlineAHS` region for alpha-tested loops (`VICTORY_HW_BVH_ALPHA=1`).
+    pub ahs: Option<InlineAhsRegion>,
     /// Every SSA value defined in `body` (including `header.phis`) that is read
     /// outside `body`, mapped to its `RayQuery` committed-hit output.
     pub outputs: Vec<(Value, OutputKind)>,
@@ -498,17 +577,518 @@ fn is_step_counter(
 
 /// Checks whether `target` depends on `source` inside `body` (bounded BFS
 /// backwards through instruction reads and phis within `body`).
-fn depends_on_in_body(
+/// Traces `v_readlane_b32(v_spill, lane)` back through phis and `v_writelane_b32`
+/// instructions to find the unique value spilled into `lane` (outside `body` or
+/// inside `body`). Returns `Some(spilled_val)` if all reaching writes to `lane`
+/// agree on a single `Value`.
+fn trace_readlane_source(
+    p: &Program,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    inst: &Inst,
+) -> Option<Value> {
+    if inst.name() != "v_readlane_b32" {
+        return None;
+    }
+    let Fields::Valu(val) = &inst.fields else {
+        return None;
+    };
+    let [Operand::Vector { reg, .. }, lane_op] = val.src[..] else {
+        return None;
+    };
+    let lane = match lane_op {
+        Operand::Literal(bits) => bits,
+        Operand::Const(c) => crate::resource::inline(c)?,
+        _ => return None,
+    };
+    let start = inst.read(Reg::V(reg))?;
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    let mut found: Option<Value> = None;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        let Some(&(b, idx)) = def_inst.get(&cur) else {
+            return None;
+        };
+        match idx {
+            None => {
+                let ph = p.blocks[b].phis.iter().find(|ph| ph.value == cur)?;
+                for &a in &ph.args {
+                    stack.push(a);
+                }
+            }
+            Some(i) => {
+                let wi = &p.blocks[b].insts[i];
+                if wi.name() != "v_writelane_b32" {
+                    return None;
+                }
+                let Fields::Valu(wv) = &wi.fields else {
+                    return None;
+                };
+                let (Some(Operand::Vector { reg: wreg, .. }), [wsrc, wlane_op]) = (wv.dst, &wv.src[..]) else {
+                    return None;
+                };
+                let wlane = match *wlane_op {
+                    Operand::Literal(bits) => bits,
+                    Operand::Const(c) => crate::resource::inline(c)?,
+                    _ => return None,
+                };
+                if wlane == lane {
+                    let sv = match *wsrc {
+                        Operand::Scalar { code, .. } if code < 106 => wi.read(Reg::S(code))?,
+                        Operand::Vector { reg: sr, .. } => wi.read(Reg::V(sr))?,
+                        _ => return None,
+                    };
+                    if let Some(prev) = found && prev != sv {
+                        return None;
+                    }
+                    found = Some(sv);
+                } else {
+                    // Different lane written; follow the previous value of `wreg`.
+                    stack.push(wi.read(Reg::V(wreg))?);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// If `v` is only threaded through `phi`s / `v_mov_b32` / `s_mov_b32` /
+/// `v_readlane_b32` spill-restores inside `body` without ever being modified,
+/// returns its unique outside-of-loop source value.
+fn unchanged_passthrough(
     p: &Program,
     body: &HashSet<usize>,
     def_inst: &HashMap<Value, (usize, Option<usize>)>,
     target: Value,
-    source: Value,
+) -> Option<Value> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![target];
+    let mut outside: Option<Value> = None;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        let Some(&(b, idx)) = def_inst.get(&cur) else {
+            if let Some(prev) = outside && prev != cur {
+                return None;
+            }
+            outside = Some(cur);
+            continue;
+        };
+        if !body.contains(&b) {
+            if let Some(prev) = outside && prev != cur {
+                return None;
+            }
+            outside = Some(cur);
+            continue;
+        }
+        match idx {
+            None => {
+                let ph = p.blocks[b].phis.iter().find(|ph| ph.value == cur)?;
+                for &a in &ph.args {
+                    stack.push(a);
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[b].insts[i];
+                let nm = inst.name();
+                if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask") || nm == "v_readfirstlane_b32")
+                    && let Fields::Valu(val) = &inst.fields
+                {
+                    let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                    for op in val.src.iter().take(tn).copied() {
+                        match op {
+                            Operand::Vector { reg, .. } => stack.push(inst.read(Reg::V(reg))?),
+                            Operand::Scalar { code, .. } if code < 106 => stack.push(inst.read(Reg::S(code))?),
+                            _ => return None,
+                        }
+                    }
+                } else if nm.starts_with("s_mov_b32")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && let Some(Operand::Scalar { code, .. }) = src.first().copied()
+                    && code < 106
+                {
+                    stack.push(inst.read(Reg::S(code))?);
+                } else if let Some(spilled) = trace_readlane_source(p, def_inst, inst) {
+                    stack.push(spilled);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    outside
+}
+
+/// If every data leaf feeding `target` inside `body` (through `phi`, `v_mov`,
+/// and `v_cndmask` data operands) is an integer constant, returns the set of
+/// constant values. Used to soundly identify `Status` (`{0, 1}`) and
+/// `HitKind` (`{254, 255}` / `{0, 254, 255}`).
+fn const_leaves_in_body(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    target: Value,
+) -> Option<Vec<u32>> {
+    let mut visited = HashSet::new();
+    let mut stack = vec![target];
+    let mut consts = Vec::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        let Some(&(b, idx)) = def_inst.get(&cur) else {
+            return None;
+        };
+        if !body.contains(&b) {
+            // Check if outside-body def is a constant `v_mov_b32` / `s_mov_b32` / `s_movk_i32`.
+            if let Some(i) = idx {
+                let inst = &p.blocks[b].insts[i];
+                let c_opt = match &inst.fields {
+                    Fields::Valu(val) if inst.name().starts_with("v_mov") => {
+                        val.src.first().copied().and_then(|op| match op {
+                            Operand::Literal(bits) => Some(bits),
+                            Operand::Const(c) => crate::resource::inline(c),
+                            _ => None,
+                        })
+                    }
+                    Fields::Sop { src, imm, .. }
+                        if inst.name().starts_with("s_mov_b32")
+                            || inst.name().starts_with("s_movk_i32") =>
+                    {
+                        imm.map(|k| k as i16 as i32 as u32).or_else(|| {
+                            src.first().copied().and_then(|op| match op {
+                                Operand::Literal(bits) => Some(bits),
+                                Operand::Const(c) => crate::resource::inline(c),
+                                _ => None,
+                            })
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(c) = c_opt {
+                    if !consts.contains(&c) {
+                        consts.push(c);
+                    }
+                    continue;
+                }
+            }
+            return None;
+        }
+        match idx {
+            None => {
+                let ph = p.blocks[b].phis.iter().find(|ph| ph.value == cur)?;
+                for &a in &ph.args {
+                    stack.push(a);
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[b].insts[i];
+                let name = inst.name();
+                if name.starts_with("v_mov") || name.starts_with("v_cndmask") {
+                    if let Fields::Valu(val) = &inst.fields {
+                        let take_n = if name.starts_with("v_cndmask") { 2 } else { 1 };
+                        for op in val.src.iter().take(take_n).copied() {
+                            match op {
+                                Operand::Literal(bits) => {
+                                    if !consts.contains(&bits) {
+                                        consts.push(bits);
+                                    }
+                                }
+                                Operand::Const(c) => {
+                                    if let Some(bits) = crate::resource::inline(c) {
+                                        if !consts.contains(&bits) {
+                                            consts.push(bits);
+                                        }
+                                    } else {
+                                        return None;
+                                    }
+                                }
+                                Operand::Vector { reg, .. } => stack.push(inst.read(Reg::V(reg))?),
+                                Operand::Scalar { code, .. } if code < 106 => stack.push(inst.read(Reg::S(code))?),
+                                _ => return None,
+                            }
+                        }
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    (!consts.is_empty()).then_some(consts)
+}
+
+/// Recognizes `v_cndmask_b32(0, v_min3_u32(...), cond)` which Scarlett `dxc`
+/// emits for `XboxRayQuery::CommittedStatus()` (`0` on miss, `1` on triangle hit).
+fn is_min3_status_cndmask(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    v: Value,
+) -> bool {
+    let Some(&(db, Some(i))) = def_inst.get(&v) else {
+        return false;
+    };
+    if !body.contains(&db) {
+        return false;
+    }
+    let inst = &p.blocks[db].insts[i];
+    if !inst.name().starts_with("v_cndmask") {
+        return false;
+    }
+    let Fields::Valu(val) = &inst.fields else {
+        return false;
+    };
+    let src0_is_zero = val.src.first().is_some_and(|op| match *op {
+        Operand::Literal(0) => true,
+        Operand::Const(c) => crate::resource::inline(c) == Some(0),
+        _ => false,
+    });
+    if !src0_is_zero {
+        return false;
+    }
+    let Some(r1) = val.src.get(1).and_then(|op| match *op {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+        Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let mut stack = vec![r1];
+    let mut vis = HashSet::new();
+    let mut saw_min3 = false;
+    while let Some(c) = stack.pop() {
+        if !vis.insert(c) || vis.len() > 64 {
+            continue;
+        }
+        let Some(&(cb, ci)) = def_inst.get(&c) else {
+            return false;
+        };
+        if !body.contains(&cb) {
+            continue;
+        }
+        match ci {
+            None => {
+                if let Some(ph) = p.blocks[cb].phis.iter().find(|ph| ph.value == c) {
+                    for &a in &ph.args {
+                        stack.push(a);
+                    }
+                }
+            }
+            Some(ix) => {
+                let ni = &p.blocks[cb].insts[ix];
+                let nm = ni.name();
+                if nm == "v_min3_u32" {
+                    saw_min3 = true;
+                } else if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
+                    && let Fields::Valu(nv) = &ni.fields
+                {
+                    let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                    for nop in nv.src.iter().take(tn).copied() {
+                        match nop {
+                            Operand::Vector { reg, .. } => {
+                                if let Some(nr) = ni.read(Reg::V(reg)) {
+                                    stack.push(nr);
+                                }
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                if let Some(nr) = ni.read(Reg::S(code)) {
+                                    stack.push(nr);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_min3
+}
+
+/// Returns `true` if `target` is computed in `body` as the Xbox `HitKind`
+/// (`254` = front face, `255` = back face, optionally XORed with a 1-bit
+/// winding-flip flag from instance flags).
+fn is_hit_kind_in_body(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    target: Value,
 ) -> bool {
     let mut visited = HashSet::new();
     let mut stack = vec![target];
+    let mut saw_254 = false;
+    let mut saw_255 = false;
     while let Some(cur) = stack.pop() {
-        if cur == source {
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        let Some(&(b, idx)) = def_inst.get(&cur) else {
+            continue;
+        };
+        if !body.contains(&b) {
+            continue;
+        }
+        match idx {
+            None => {
+                if let Some(ph) = p.blocks[b].phis.iter().find(|ph| ph.value == cur) {
+                    for &a in &ph.args {
+                        stack.push(a);
+                    }
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[b].insts[i];
+                let name = inst.name();
+                if (name.starts_with("v_mov") || name.starts_with("v_cndmask") || name.starts_with("v_xor"))
+                    && let Fields::Valu(val) = &inst.fields
+                {
+                    let take_n = if name.starts_with("v_mov") { 1 } else { 2 };
+                    for op in val.src.iter().take(take_n).copied() {
+                        match op {
+                            Operand::Literal(254) => saw_254 = true,
+                            Operand::Literal(255) => saw_255 = true,
+                            Operand::Vector { reg, .. } => {
+                                if let Some(r) = inst.read(Reg::V(reg)) {
+                                    stack.push(r);
+                                }
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                if let Some(r) = inst.read(Reg::S(code)) {
+                                    stack.push(r);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_254 && saw_255
+}
+
+/// Scans `body` for `XDXRStandaloneTraverse` instance-vs-triangle node pointer
+/// tracking: `v_cmp_eq_u32`/`v_cmp_ne_u32 s, 6, kind` followed by
+/// `v_cndmask_b32 dst, src0, src1, s`. Returns `(inst_ptr_defs, tri_ptr_defs)`.
+fn find_node_ptr_trackers(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+) -> (HashSet<Value>, HashSet<Value>) {
+    let mut kind6_eq_masks: HashSet<Value> = HashSet::new();
+    let mut kind6_ne_masks: HashSet<Value> = HashSet::new();
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            let is_eq = inst.name().starts_with("v_cmp_eq_u32");
+            let is_ne = inst.name().starts_with("v_cmp_ne_u32");
+            if (is_eq || is_ne)
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.iter().any(|op| {
+                    matches!(*op, Operand::Literal(6))
+                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(6))
+                })
+            {
+                for &(reg, w) in &inst.writes {
+                    if matches!(reg, Reg::S(_)) {
+                        if is_eq {
+                            kind6_eq_masks.insert(w);
+                        } else {
+                            kind6_ne_masks.insert(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut inst_defs = HashSet::new();
+    let mut tri_defs = HashSet::new();
+    if kind6_eq_masks.is_empty() && kind6_ne_masks.is_empty() {
+        return (inst_defs, tri_defs);
+    }
+    let is_body_phi = |inst: &Inst, op: Operand| -> bool {
+        let r = match op {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+            _ => None,
+        };
+        r.is_some_and(|v| matches!(def_inst.get(&v), Some(&(db, None)) if body.contains(&db)))
+    };
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            if inst.name().starts_with("v_cndmask")
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.len() >= 3
+            {
+                let cond_val = match val.src[2] {
+                    Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                let Some(cv) = cond_val else {
+                    continue;
+                };
+                let is_eq = kind6_eq_masks.contains(&cv);
+                let is_ne = kind6_ne_masks.contains(&cv);
+                if !is_eq && !is_ne {
+                    continue;
+                }
+                let Some(Operand::Vector { reg: dst, .. }) = val.dst else {
+                    continue;
+                };
+                let Some(w) = inst.write(Reg::V(dst)) else {
+                    continue;
+                };
+                let src0_is_self = matches!(val.src[0], Operand::Vector { reg, .. } if reg == dst);
+                let src1_is_self = matches!(val.src[1], Operand::Vector { reg, .. } if reg == dst);
+                let (src0_is_old, src1_is_old) = if src0_is_self != src1_is_self {
+                    (src0_is_self, src1_is_self)
+                } else {
+                    (is_body_phi(inst, val.src[0]), is_body_phi(inst, val.src[1]))
+                };
+                // For `is_eq` (`kind == 6`): `src1` is chosen when `kind == 6`, `src0` when `kind != 6`.
+                // For `is_ne` (`kind != 6`): `src0` is chosen when `kind == 6`, `src1` when `kind != 6`.
+                if src0_is_old && !src1_is_old {
+                    if is_eq {
+                        inst_defs.insert(w);
+                    } else {
+                        tri_defs.insert(w);
+                    }
+                } else if src1_is_old && !src0_is_old {
+                    if is_eq {
+                        tri_defs.insert(w);
+                    } else {
+                        inst_defs.insert(w);
+                    }
+                }
+            }
+        }
+    }
+    (inst_defs, tri_defs)
+}
+
+/// Returns `true` if `target` reaches any value in `sources` solely through
+/// `phi`, `v_mov`, and `v_cndmask` data operands inside `body`.
+fn copy_reaches_in_body(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    target: Value,
+    sources: &HashSet<Value>,
+) -> bool {
+    if sources.is_empty() {
+        return false;
+    }
+    let mut visited = HashSet::new();
+    let mut stack = vec![target];
+    while let Some(cur) = stack.pop() {
+        if sources.contains(&cur) {
             return true;
         }
         if !visited.insert(cur) || visited.len() > 256 {
@@ -522,28 +1102,34 @@ fn depends_on_in_body(
         }
         match idx {
             None => {
-                // Phi in `b`.
-                if let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == cur) {
-                    for &a in &phi.args {
+                if let Some(ph) = p.blocks[b].phis.iter().find(|ph| ph.value == cur) {
+                    for &a in &ph.args {
                         stack.push(a);
                     }
                 }
             }
             Some(i) => {
-                // Stop at the BVH intersect instruction itself so outputs
-                // (`bvh_res[0..3]`) don't cross-contaminate through loop-carried
-                // `best_t` read by the intersect op.
                 let inst = &p.blocks[b].insts[i];
-                if inst.name().starts_with("image_bvh") {
-                    continue;
-                }
-                for &(reg, r) in &inst.reads {
-                    // Skip implicit EXEC/M0 control reads so the BFS stays on
-                    // actual data dependencies instead of walking mask chains.
-                    if matches!(reg, Reg::S(124 | 126 | 127)) {
-                        continue;
+                let name = inst.name();
+                if (name.starts_with("v_mov") || name.starts_with("v_cndmask"))
+                    && let Fields::Valu(val) = &inst.fields
+                {
+                    let take_n = if name.starts_with("v_cndmask") { 2 } else { 1 };
+                    for op in val.src.iter().take(take_n).copied() {
+                        match op {
+                            Operand::Vector { reg, .. } => {
+                                if let Some(r) = inst.read(Reg::V(reg)) {
+                                    stack.push(r);
+                                }
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                if let Some(r) = inst.read(Reg::S(code)) {
+                                    stack.push(r);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                    stack.push(r);
                 }
             }
         }
@@ -551,7 +1137,556 @@ fn depends_on_in_body(
     false
 }
 
-/// Scans `p` for opaque BVH traversal loops that can be lifted to DXIL `RayQuery`.
+/// Returns `true` if `target` has a **floating-point data dependency** on
+/// `source` (`bvh_res[0..3]`) inside `body`. Restricting to float arithmetic,
+/// moves, `v_cndmask` data operands, and phis prevents integer box-child
+/// pointers returned in `bvh_res[0..3]` (`v_lshl_or_b32`, `v_min3_u32`,
+/// `v_bfe_i32`, etc.) from contaminating `HitT`/`BaryU`/`BaryV` classification.
+fn depends_on_in_body(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    target: Value,
+    source: Value,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack = vec![(target, false)];
+    while let Some((cur, saw_float)) = stack.pop() {
+        if cur == source {
+            if saw_float {
+                return true;
+            }
+            continue;
+        }
+        if !visited.insert((cur, saw_float)) || visited.len() > 512 {
+            continue;
+        }
+        let Some(&(b, idx)) = def_inst.get(&cur) else {
+            continue;
+        };
+        if !body.contains(&b) {
+            continue;
+        }
+        match idx {
+            None => {
+                // Phi in `b`.
+                if let Some(phi) = p.blocks[b].phis.iter().find(|ph| ph.value == cur) {
+                    for &a in &phi.args {
+                        stack.push((a, saw_float));
+                    }
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[b].insts[i];
+                let name = inst.name();
+                // Helper: push only the explicit source operands of `Fields::Valu`
+                // (never the implicit `(dst_reg, old_dst)` lane-preservation read or EXEC/VCC/SCC).
+                let push_valu_srcs = |take_n: usize, next_f: bool, stack: &mut Vec<(Value, bool)>| {
+                    if let Fields::Valu(val) = &inst.fields {
+                        for op in val.src.iter().take(take_n) {
+                            match *op {
+                                Operand::Vector { reg, .. } => {
+                                    if let Some(r) = inst.read(Reg::V(reg)) {
+                                        stack.push((r, next_f));
+                                    }
+                                }
+                                Operand::Scalar { code, .. } if code < 106 => {
+                                    if let Some(r) = inst.read(Reg::S(code)) {
+                                        stack.push((r, next_f));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        for &(reg, r) in inst.reads.iter().take(take_n) {
+                            if !matches!(reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127)) {
+                                stack.push((r, next_f));
+                            }
+                        }
+                    }
+                };
+                if name.starts_with("v_cndmask") {
+                    push_valu_srcs(2, saw_float, &mut stack);
+                    continue;
+                }
+                let is_mov = name.starts_with("v_mov");
+                let is_float = name.starts_with("v_rcp_f32")
+                    || name.starts_with("v_mul_f32")
+                    || name.starts_with("v_mul_legacy_f32")
+                    || name.starts_with("v_fma_f32")
+                    || name.starts_with("v_fmac_f32")
+                    || name.starts_with("v_mad_f32")
+                    || name.starts_with("v_add_f32")
+                    || name.starts_with("v_sub_f32")
+                    || name.starts_with("v_subrev_f32")
+                    || name.starts_with("v_min_f32")
+                    || name.starts_with("v_max_f32")
+                    || name.starts_with("v_div_");
+                if !is_mov && !is_float {
+                    continue;
+                }
+                push_valu_srcs(3, saw_float || is_float, &mut stack);
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `target` is only used inside `ahs_set` by pure copy/select
+/// operations (`v_cndmask*`, `v_mov*`, or `Phi`), never in arithmetic or
+/// comparisons. This guarantees a sentinel value bound to `target` cannot
+/// alter the alpha-test computation itself.
+fn only_copy_or_select_in_ahs(p: &Program, ahs_set: &HashSet<usize>, target: Value) -> bool {
+    let mut used = false;
+    for &b in ahs_set {
+        for phi in &p.blocks[b].phis {
+            if phi.args.contains(&target) {
+                used = true;
+            }
+        }
+        for inst in &p.blocks[b].insts {
+            if !inst.reads.iter().any(|&(_, r)| r == target) {
+                continue;
+            }
+            used = true;
+            let name = inst.name();
+            if name.starts_with("v_cndmask") || name.starts_with("v_mov") {
+                continue;
+            }
+            // Implicit overwrite read of destination register is also harmless.
+            let only_implicit = inst.reads.iter().all(|&(reg, r)| {
+                r != target
+                    || (inst.writes.iter().any(|&(wr, _)| wr == reg)
+                        && match &inst.fields {
+                            Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                                (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                    rr >= sr && rr < sr + dwords
+                                }
+                                (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                    rr >= code && rr < code + dwords
+                                }
+                                _ => false,
+                            }),
+                            _ if name.contains("_load") => true,
+                            _ => false,
+                        })
+            });
+            if !only_implicit {
+                return false;
+            }
+        }
+    }
+    used
+}
+
+/// Attempts to isolate a single-entry single-exit `InlineAHS` region inside
+/// `body` containing all `alpha_blocks`, classify its candidate inputs, and
+/// identify a sentinel-based commit probe for `RayQuery::Proceed()`.
+#[allow(clippy::too_many_arguments)]
+fn find_inline_ahs(
+    p: &Program,
+    header: usize,
+    body: &HashSet<usize>,
+    alpha_blocks: &HashSet<usize>,
+    bvh_blocks: &HashSet<usize>,
+    bvh_sites: &[([Value; 10], [Value; 4])],
+    def_block: &HashMap<Value, usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    inst_ptr_defs: &HashSet<Value>,
+    tri_ptr_defs: &HashSet<Value>,
+    outputs: &[(Value, OutputKind)],
+) -> Result<InlineAhsRegion, String> {
+    // 1. Compute loop-internal dominators starting from `header` (no back-edges to `header`).
+    let mut ldom: HashMap<usize, HashSet<usize>> = HashMap::new();
+    ldom.insert(header, HashSet::from([header]));
+    for &b in body {
+        if b != header {
+            ldom.insert(b, body.clone());
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in body {
+            if b == header {
+                continue;
+            }
+            let preds: Vec<usize> = p.blocks[b]
+                .preds
+                .iter()
+                .copied()
+                .filter(|pr| body.contains(pr))
+                .collect();
+            if preds.is_empty() {
+                continue;
+            }
+            let mut new_set = ldom[&preds[0]].clone();
+            for &pr in &preds[1..] {
+                let ps = &ldom[&pr];
+                new_set.retain(|x| ps.contains(x));
+            }
+            new_set.insert(b);
+            if new_set != ldom[&b] {
+                ldom.insert(b, new_set);
+                changed = true;
+            }
+        }
+    }
+
+    // Common dominators of all `alpha_blocks`, sorted deepest-first (largest dom set first).
+    let mut common_doms: HashSet<usize> = body.clone();
+    for &ab in alpha_blocks {
+        if let Some(ds) = ldom.get(&ab) {
+            common_doms.retain(|x| ds.contains(x));
+        }
+    }
+    let mut cand_entries: Vec<usize> = common_doms
+        .into_iter()
+        .filter(|&b| b != header && !bvh_blocks.contains(&b))
+        .collect();
+    cand_entries.sort_by(|a, b| ldom[b].len().cmp(&ldom[a].len()).then_with(|| a.cmp(b)));
+
+    // 2. Find the tightest SESE `(guard, entry, merge, ahs_set)` containing all `alpha_blocks`.
+    let mut found_sese: Option<(usize, usize, usize, HashSet<usize>)> = None;
+    for entry in cand_entries {
+        let preds: Vec<usize> = p.blocks[entry]
+            .preds
+            .iter()
+            .copied()
+            .filter(|pr| body.contains(pr))
+            .collect();
+        if preds.len() != 1 {
+            continue;
+        }
+        let guard = preds[0];
+        let g_succs: Vec<usize> = p.blocks[guard]
+            .exit
+            .successors()
+            .into_iter()
+            .filter(|s| body.contains(s))
+            .collect();
+        if g_succs.len() != 2 {
+            continue;
+        }
+        let merge = if g_succs[0] == entry {
+            g_succs[1]
+        } else if g_succs[1] == entry {
+            g_succs[0]
+        } else {
+            continue;
+        };
+        if merge == header || merge == entry {
+            continue;
+        }
+        // BFS from `entry` inside `body` stopping at `merge`.
+        let mut ahs_set: HashSet<usize> = HashSet::new();
+        let mut q = vec![entry];
+        ahs_set.insert(entry);
+        let mut valid = true;
+        while let Some(u) = q.pop() {
+            if u == header || u == guard || bvh_blocks.contains(&u) {
+                valid = false;
+                break;
+            }
+            for s in p.blocks[u].exit.successors() {
+                if s == merge {
+                    continue;
+                }
+                if !body.contains(&s) || s == header || s == guard {
+                    valid = false;
+                    break;
+                }
+                if ahs_set.insert(s) {
+                    q.push(s);
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if !valid || !alpha_blocks.iter().all(|ab| ahs_set.contains(ab)) {
+            continue;
+        }
+        // Single-entry check: every interior block's predecessors must be inside `ahs_set`.
+        let single_entry = ahs_set.iter().all(|&b| {
+            b == entry
+                || p.blocks[b]
+                    .preds
+                    .iter()
+                    .all(|pr| ahs_set.contains(pr))
+        });
+        if !single_entry {
+            continue;
+        }
+        found_sese = Some((guard, entry, merge, ahs_set));
+        break;
+    }
+
+    let (_guard, entry, merge, ahs_set) = found_sese.ok_or_else(|| "ahs_no_sese".to_string())?;
+
+    // Order `ahs_set` in RPO starting from `entry`.
+    let mut postorder = Vec::with_capacity(ahs_set.len());
+    let mut seen = HashSet::new();
+    fn dfs_rpo(
+        p: &Program,
+        u: usize,
+        ahs_set: &HashSet<usize>,
+        seen: &mut HashSet<usize>,
+        postorder: &mut Vec<usize>,
+    ) {
+        if !seen.insert(u) {
+            return;
+        }
+        for s in p.blocks[u].exit.successors() {
+            if ahs_set.contains(&s) {
+                dfs_rpo(p, s, ahs_set, seen, postorder);
+            }
+        }
+        postorder.push(u);
+    }
+    dfs_rpo(p, entry, &ahs_set, &mut seen, &mut postorder);
+    postorder.reverse();
+    let ahs_blocks = postorder;
+
+    // 3. Identify committed loop-header phis and find the commit probe in `merge`.
+    let mut hit_t_phis: HashSet<Value> = HashSet::new();
+    let mut ptr_phis: HashSet<Value> = HashSet::new();
+    let mut committed_phis: HashSet<Value> = HashSet::new();
+    for &(v, kind) in outputs {
+        match kind {
+            OutputKind::HitT => {
+                hit_t_phis.insert(v);
+                committed_phis.insert(v);
+            }
+            OutputKind::TriNodePtr | OutputKind::InstNodePtr => {
+                ptr_phis.insert(v);
+                committed_phis.insert(v);
+            }
+            OutputKind::BaryU
+            | OutputKind::BaryV
+            | OutputKind::HitKind
+            | OutputKind::Status => {
+                committed_phis.insert(v);
+            }
+            _ => {}
+        }
+    }
+
+    // Collect all `ahs_inputs` reachable from a value in `ahs_set` via copies/selects/phis.
+    let ahs_reachable_inputs = |start: Value| -> Vec<Value> {
+        let mut res = Vec::new();
+        let mut stack = vec![start];
+        let mut visited = HashSet::new();
+        while let Some(v) = stack.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            let Some(&(db, idx)) = def_inst.get(&v) else {
+                continue;
+            };
+            if !ahs_set.contains(&db) {
+                if body.contains(&db) {
+                    res.push(v);
+                }
+                continue;
+            }
+            match idx {
+                None => {
+                    if let Some(phi) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                        for &a in &phi.args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Some(i) => {
+                    let inst = &p.blocks[db].insts[i];
+                    let name = inst.name();
+                    if name.starts_with("v_cndmask") || name.starts_with("v_mov") {
+                        if let Fields::Valu(val) = &inst.fields {
+                            let limit = if name.starts_with("v_cndmask") { 2 } else { 1 };
+                            for op in val.src.iter().take(limit) {
+                                match *op {
+                                    Operand::Vector { reg, .. } => {
+                                        if let Some(r) = inst.read(Reg::V(reg)) {
+                                            stack.push(r);
+                                        }
+                                    }
+                                    Operand::Scalar { code, .. } if code < 106 => {
+                                        if let Some(r) = inst.read(Reg::S(code)) {
+                                            stack.push(r);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        res
+    };
+
+    // An `ahs_input` `x` is a committed-old value if it is in `committed_phis`
+    // or reaches one via copies/phis in `body` (e.g. intermediate loop phi).
+    let reaches_set = |x: Value, set: &HashSet<Value>| -> bool {
+        set.contains(&x) || copy_reaches_in_body(p, body, def_inst, x, set)
+    };
+
+    let mut chosen_probe: Option<(Value, u32, Vec<(usize, Value)>)> = None;
+    for phi in &p.blocks[merge].phis {
+        let mut incoming: Vec<(usize, Value)> = Vec::new();
+        for (&pred, &arg) in p.blocks[merge].preds.iter().zip(phi.args.iter()) {
+            if ahs_set.contains(&pred) {
+                incoming.push((pred, arg));
+            }
+        }
+        if incoming.is_empty() {
+            continue;
+        }
+        let mut cand_old_inputs = Vec::new();
+        for &(_, arg) in &incoming {
+            cand_old_inputs.extend(ahs_reachable_inputs(arg));
+        }
+        // Prefer HitT probe (sentinel = -1.0f = 0xBF80_0000), fallback to Tri/InstNodePtr (0xFFFF_FFFF).
+        if let Some(&old_t) = cand_old_inputs
+            .iter()
+            .find(|&&x| reaches_set(x, &hit_t_phis) && only_copy_or_select_in_ahs(p, &ahs_set, x))
+        {
+            chosen_probe = Some((old_t, 0xBF80_0000u32, incoming));
+            break;
+        }
+        if let Some(&old_p) = cand_old_inputs
+            .iter()
+            .find(|&&x| reaches_set(x, &ptr_phis) && only_copy_or_select_in_ahs(p, &ahs_set, x))
+        {
+            chosen_probe = Some((old_p, 0xFFFF_FFFFu32, incoming));
+            break;
+        }
+    }
+    let Some((old_probe_phi, sentinel, probe_incoming)) = chosen_probe else {
+        return Err(format!(
+            "ahs_no_probe(blocks={},merge_phis={})",
+            ahs_blocks.len(),
+            p.blocks[merge].phis.len()
+        ));
+    };
+
+    // 4. Collect and classify every value defined in `body \ ahs_set` read inside `ahs_set`.
+    let dep_ch = |v: Value, ch: usize| -> bool {
+        bvh_sites
+            .iter()
+            .any(|&(_, res)| depends_on_in_body(p, body, def_inst, v, res[ch]))
+    };
+
+    let mut ahs_in_list: Vec<Value> = Vec::new();
+    let mut ahs_in_seen: HashSet<Value> = HashSet::new();
+    let mut ahs_real_in: HashSet<Value> = HashSet::new();
+    for &b in &ahs_blocks {
+        for phi in &p.blocks[b].phis {
+            for &a in &phi.args {
+                if def_block
+                    .get(&a)
+                    .is_some_and(|db| body.contains(db) && !ahs_set.contains(db))
+                {
+                    ahs_real_in.insert(a);
+                    if ahs_in_seen.insert(a) {
+                        ahs_in_list.push(a);
+                    }
+                }
+            }
+        }
+        for inst in &p.blocks[b].insts {
+            for &(reg, r) in &inst.reads {
+                if matches!(reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127)) {
+                    continue;
+                }
+                if !def_block
+                    .get(&r)
+                    .is_some_and(|db| body.contains(db) && !ahs_set.contains(db))
+                {
+                    continue;
+                }
+                let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
+                let is_implicit = is_dst
+                    && match &inst.fields {
+                        Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                            (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                rr >= sr && rr < sr + dwords
+                            }
+                            (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                rr >= code && rr < code + dwords
+                            }
+                            _ => false,
+                        }),
+                        _ if inst.name().contains("_load") => true,
+                        _ => false,
+                    };
+                if !is_implicit {
+                    ahs_real_in.insert(r);
+                }
+                if ahs_in_seen.insert(r) {
+                    ahs_in_list.push(r);
+                }
+            }
+        }
+    }
+
+    let mut inputs = Vec::with_capacity(ahs_in_list.len());
+    for v in ahs_in_list {
+        if let Some(&(db, None)) = def_inst.get(&v)
+            && let Some(phi) = p.blocks[db].phis.iter().find(|ph| ph.value == v)
+            && matches!(phi.reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127))
+        {
+            continue;
+        }
+        let kind = if v == old_probe_phi {
+            CandInput::Const(sentinel)
+        } else if !ahs_real_in.contains(&v) {
+            CandInput::Const(0)
+        } else if reaches_set(v, &committed_phis) && only_copy_or_select_in_ahs(p, &ahs_set, v) {
+            CandInput::Const(0)
+        } else if let Some(pre) = unchanged_passthrough(p, body, def_inst, v) {
+            CandInput::PassThrough(pre)
+        } else if let Some(cs) = const_leaves_in_body(p, body, def_inst, v)
+            && cs.len() == 1
+        {
+            CandInput::Const(*cs.iter().next().unwrap())
+        } else if is_hit_kind_in_body(p, body, def_inst, v) {
+            CandInput::HitKind
+        } else if copy_reaches_in_body(p, body, def_inst, v, inst_ptr_defs) {
+            CandInput::InstNodePtr
+        } else if copy_reaches_in_body(p, body, def_inst, v, tri_ptr_defs) {
+            CandInput::TriNodePtr
+        } else if dep_ch(v, 2) {
+            CandInput::BaryU
+        } else if dep_ch(v, 3) {
+            CandInput::BaryV
+        } else if dep_ch(v, 0) {
+            CandInput::HitT
+        } else {
+            let desc = match def_inst.get(&v) {
+                Some(&(db, Some(i))) => p.blocks[db].insts[i].name().to_string(),
+                Some(&(db, None)) => format!("phi(b{db})"),
+                None => "unknown".into(),
+            };
+            return Err(format!("ahs_unclassified_in({desc})"));
+        };
+        inputs.push((v, kind));
+    }
+
+    Ok(InlineAhsRegion {
+        entry,
+        merge,
+        blocks: ahs_blocks,
+        inputs,
+        probe_incoming,
+        sentinel,
+    })
+}
+
+/// Scans `p` for RT traversal loops that can be lifted to DXIL `RayQuery`.
 pub(crate) fn detect(p: &Program) -> LiftedLoops {
     let mut out = LiftedLoops::default();
     if !hw_bvh() {
@@ -631,18 +1766,23 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
 
         // Collect all BVH intersect sites and check for alpha-test / escaping stores.
         let mut bvh_sites: Vec<([Value; 10], [Value; 4])> = Vec::new();
+        let mut bvh_blocks: HashSet<usize> = HashSet::new();
+        let mut alpha_blocks: HashSet<usize> = HashSet::new();
         let mut alpha_vals: Vec<Value> = Vec::new();
         let mut mem_vals: Vec<Value> = Vec::new();
         let mut skip_op: Option<&'static str> = None;
         for &b in &body {
             for inst in &p.blocks[b].insts {
                 if is_alpha_sample(inst) {
+                    alpha_blocks.insert(b);
                     for &(_, w) in &inst.writes {
                         alpha_vals.push(w);
                     }
-                    skip_op = Some("alpha_sample");
-                    if !hw_bvh_diag() {
-                        break;
+                    if !hw_bvh_alpha() {
+                        skip_op = Some("alpha_sample");
+                        if !hw_bvh_diag() {
+                            break;
+                        }
                     }
                 }
                 if inst.name().starts_with("buffer_load") || inst.name().starts_with("global_load") {
@@ -673,6 +1813,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         skip_op = Some("malformed_bvh");
                         break;
                     }
+                    bvh_blocks.insert(b);
                     bvh_sites.push((ray_ops, res));
                 }
             }
@@ -786,27 +1927,81 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         };
 
         // Collect every SSA value defined in `body` that is read outside `body`.
+        // Track whether each value is actually read as a real operand (`real_live`)
+        // vs only referenced by dead post-loop phis or implicit `(dst_reg, old_dst)`
+        // lane-preservation reads on pure-overwrite ops (`!real_live` -> `Const(0)`).
         let mut live_out: Vec<Value> = Vec::new();
         let mut live_seen: HashSet<Value> = HashSet::new();
+        let mut outside_phis: HashMap<Value, &[Value]> = HashMap::new();
+        let mut live_work: Vec<(Value, &'static str)> = Vec::new();
+        let mut live_visited: HashSet<Value> = HashSet::new();
         for (b, block) in p.blocks.iter().enumerate() {
             if body.contains(&b) {
                 continue;
             }
             for phi in &block.phis {
+                outside_phis.insert(phi.value, &phi.args);
                 for &arg in &phi.args {
-                    if def_block.get(&arg).is_some_and(|db| body.contains(db)) && live_seen.insert(arg) {
+                    if def_block.get(&arg).is_some_and(|db| body.contains(db))
+                        && live_seen.insert(arg)
+                    {
                         live_out.push(arg);
                     }
                 }
             }
             for inst in &block.insts {
-                for &(_, r) in &inst.reads {
-                    if def_block.get(&r).is_some_and(|db| body.contains(db)) && live_seen.insert(r) {
+                for &(reg, r) in &inst.reads {
+                    let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
+                    let is_implicit_overwrite = is_dst
+                        && match &inst.fields {
+                            Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                                (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                    rr >= sr && rr < sr + dwords
+                                }
+                                (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                    rr >= code && rr < code + dwords
+                                }
+                                _ => false,
+                            }),
+                            // Global/buffer/image/ds/smem loads & samples overwrite their
+                            // destination registers; `(dst_reg, old_dst)` is only for inactive lanes.
+                            Fields::Image { .. } => {
+                                !inst.name().contains("_store") && !inst.name().contains("_atomic")
+                            }
+                            _ if inst.name().contains("_load")
+                                || inst.name().starts_with("ds_read")
+                                || inst.name().starts_with("s_load")
+                                || inst.name().starts_with("s_buffer_load") =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                    if !is_implicit_overwrite && live_visited.insert(r) {
+                        live_work.push((r, inst.name()));
+                    }
+                    if def_block.get(&r).is_some_and(|db| body.contains(db))
+                        && live_seen.insert(r)
+                    {
                         live_out.push(r);
                     }
                 }
             }
         }
+        let mut real_live: HashMap<Value, &'static str> = HashMap::new();
+        while let Some((v, user)) = live_work.pop() {
+            if def_block.get(&v).is_some_and(|db| body.contains(db)) {
+                real_live.entry(v).or_insert(user);
+            } else if let Some(&args) = outside_phis.get(&v) {
+                for &a in args {
+                    if live_visited.insert(a) {
+                        live_work.push((a, user));
+                    }
+                }
+            }
+        }
+
+        let (inst_ptr_defs, tri_ptr_defs) = find_node_ptr_trackers(p, &body, &def_inst);
 
         // Helper: checks if `v` depends on channel `ch` (0=t_num, 1=det, 2=u_num, 3=v_num)
         // of ANY BVH intersect site in the loop.
@@ -829,7 +2024,31 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             }
 
             let is_extent = bvh_sites.iter().any(|&(ops, _)| v == ops[0]);
-            let kind = if is_extent || dep_ch(v, 0) {
+            let const_leaves = const_leaves_in_body(p, &body, &def_inst, v);
+            let is_const_status = const_leaves
+                .as_ref()
+                .is_some_and(|cs| cs.contains(&1) && cs.iter().all(|&c| c == 0 || c == 1 || c == 2));
+            let is_const_status_mask = const_leaves.as_ref().is_some_and(|cs| {
+                cs.contains(&0xFFFF_FFFF) && cs.iter().all(|&c| c == 0 || c == 0xFFFF_FFFF)
+            });
+            let is_const_hit_kind = const_leaves
+                .as_ref()
+                .is_some_and(|cs| (cs.contains(&254) || cs.contains(&255)) && cs.iter().all(|&c| c == 0 || c == 254 || c == 255));
+            let kind = if !real_live.contains_key(&v) {
+                OutputKind::Const(0)
+            } else if let Some(pre) = unchanged_passthrough(p, &body, &def_inst, v) {
+                OutputKind::PassThrough(pre)
+            } else if is_const_status || is_min3_status_cndmask(p, &body, &def_inst, v) {
+                OutputKind::Status
+            } else if is_const_status_mask {
+                OutputKind::StatusMask
+            } else if is_const_hit_kind || is_hit_kind_in_body(p, &body, &def_inst, v) {
+                OutputKind::HitKind
+            } else if copy_reaches_in_body(p, &body, &def_inst, v, &inst_ptr_defs) {
+                OutputKind::InstNodePtr
+            } else if copy_reaches_in_body(p, &body, &def_inst, v, &tri_ptr_defs) {
+                OutputKind::TriNodePtr
+            } else if is_extent || dep_ch(v, 0) {
                 if dep_ch(v, 2) {
                     OutputKind::BaryU
                 } else if dep_ch(v, 3) {
@@ -846,7 +2065,9 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             } else {
                 let is_status_phi = p.blocks[header].phis.iter().any(|ph| {
                     ph.value == v
-                        && ph.args.iter().enumerate().any(|(idx, &a)| idx != preheader_idx && dep_ch(a, 0))
+                        && ph.args.iter().enumerate().any(|(idx, &a)| {
+                            idx != preheader_idx && (dep_ch(a, 0) || dep_ch(a, 1))
+                        })
                 });
                 let true_passthrough = match def_inst.get(&v) {
                     Some(&(db, None)) => p.blocks[db].phis.iter().find_map(|ph| {
@@ -936,39 +2157,162 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                     OutputKind::Const(1)
                 } else {
                     let desc = match def_inst.get(&v) {
-                        Some(&(db, Some(i))) => p.blocks[db].insts[i].name().to_string(),
-                        Some(&(db, None)) => {
-                            let info = p.blocks[db]
-                                .phis
-                                .iter()
-                                .find(|ph| ph.value == v)
-                                .map(|ph| {
-                                    let back = ph
-                                        .args
-                                        .iter()
-                                        .enumerate()
-                                        .find(|&(idx, _)| db != header || idx != preheader_idx)
-                                        .and_then(|(_, a)| def_inst.get(a))
-                                        .map(|&(bb, ii)| match ii {
-                                            Some(ix) => p.blocks[bb].insts[ix].name(),
-                                            None => "phi",
-                                        })
-                                        .unwrap_or("ext");
-                                    format!("{:?},back={back}", ph.reg)
-                                })
-                                .unwrap_or_default();
-                            format!("phi({info})")
+                        Some(&(db, Some(i))) => {
+                            let inst = &p.blocks[db].insts[i];
+                            if hw_bvh_diag() && inst.name().starts_with("v_cndmask") {
+                                if let Fields::Valu(val) = &inst.fields {
+                                    let d1 = val.src.get(1).and_then(|op| match *op {
+                                        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                                        Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+                                        _ => None,
+                                    }).map(|r| {
+                                        let mut lvs: Vec<&'static str> = Vec::new();
+                                        let mut st = vec![r];
+                                        let mut vis = HashSet::new();
+                                        while let Some(c) = st.pop() {
+                                            if !vis.insert(c) || vis.len() > 64 { continue; }
+                                            let Some(&(cb, ci)) = def_inst.get(&c) else { continue; };
+                                            if !body.contains(&cb) {
+                                                let tag = match ci { Some(ix) => p.blocks[cb].insts[ix].name(), None => "out_phi" };
+                                                if !lvs.contains(&tag) && lvs.len() < 4 { lvs.push(tag); }
+                                                continue;
+                                            }
+                                            match ci {
+                                                None => {
+                                                    if let Some(ph) = p.blocks[cb].phis.iter().find(|ph| ph.value == c) {
+                                                        for &a in &ph.args { st.push(a); }
+                                                    }
+                                                }
+                                                Some(ix) => {
+                                                    let ni = &p.blocks[cb].insts[ix];
+                                                    let nm = ni.name();
+                                                    if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
+                                                        && let Fields::Valu(nv) = &ni.fields
+                                                    {
+                                                        let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                                                        for nop in nv.src.iter().take(tn).copied() {
+                                                            match nop {
+                                                                Operand::Vector { reg, .. } => if let Some(nr) = ni.read(Reg::V(reg)) { st.push(nr); },
+                                                                Operand::Scalar { code, .. } if code < 106 => if let Some(nr) = ni.read(Reg::S(code)) { st.push(nr); },
+                                                                _ => {}
+                                                            }
+                                                        }
+                                                    } else if !lvs.contains(&nm) && lvs.len() < 4 {
+                                                        lvs.push(nm);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        format!("{lvs:?}")
+                                    }).unwrap_or_else(|| format!("{:?}", val.src.get(1)));
+                                    format!("{}({:?},{d1})", inst.name(), val.src.first())
+                                } else {
+                                    inst.name().to_string()
+                                }
+                            } else {
+                                inst.name().to_string()
+                            }
+                        }
+                        Some(&(_db, None)) => {
+                            let mut leaves: Vec<&'static str> = Vec::new();
+                            let mut out_leaves: Vec<&'static str> = Vec::new();
+                            let mut c_leaves: Vec<u32> = Vec::new();
+                            let mut st = vec![v];
+                            let mut vis = HashSet::new();
+                            while let Some(c) = st.pop() {
+                                if !vis.insert(c) || vis.len() > 64 {
+                                    continue;
+                                }
+                                let Some(&(cb, ci)) = def_inst.get(&c) else {
+                                    if !out_leaves.contains(&"arg") && out_leaves.len() < 4 {
+                                        out_leaves.push("arg");
+                                    }
+                                    continue;
+                                };
+                                if !body.contains(&cb) {
+                                    let tag = match ci {
+                                        Some(ix) => p.blocks[cb].insts[ix].name(),
+                                        None => "out_phi",
+                                    };
+                                    if !out_leaves.contains(&tag) && out_leaves.len() < 4 {
+                                        out_leaves.push(tag);
+                                    }
+                                    continue;
+                                }
+                                match ci {
+                                    None => {
+                                        if let Some(ph) = p.blocks[cb].phis.iter().find(|ph| ph.value == c) {
+                                            for &a in &ph.args {
+                                                st.push(a);
+                                            }
+                                        }
+                                    }
+                                    Some(ix) => {
+                                        let inst = &p.blocks[cb].insts[ix];
+                                        let nm = inst.name();
+                                        if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
+                                            && let Fields::Valu(val) = &inst.fields
+                                        {
+                                            let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                                            for op in val.src.iter().take(tn).copied() {
+                                                match op {
+                                                    Operand::Vector { reg, .. } => {
+                                                        if let Some(r) = inst.read(Reg::V(reg)) {
+                                                            st.push(r);
+                                                        }
+                                                    }
+                                                    Operand::Scalar { code, .. } if code < 106 => {
+                                                        if let Some(r) = inst.read(Reg::S(code)) {
+                                                            st.push(r);
+                                                        }
+                                                    }
+                                                    Operand::Literal(bits) => {
+                                                        if !c_leaves.contains(&bits) && c_leaves.len() < 4 {
+                                                            c_leaves.push(bits);
+                                                        }
+                                                    }
+                                                    Operand::Const(cc) => {
+                                                        if let Some(bits) = crate::resource::inline(cc)
+                                                            && !c_leaves.contains(&bits)
+                                                            && c_leaves.len() < 4
+                                                        {
+                                                            c_leaves.push(bits);
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        } else if !leaves.contains(&nm) && leaves.len() < 4 {
+                                            leaves.push(nm);
+                                        }
+                                    }
+                                }
+                            }
+                            if leaves.is_empty() {
+                                format!("phi(out={out_leaves:?},c={c_leaves:?})")
+                            } else {
+                                format!("phi(leaves={leaves:?})")
+                            }
                         }
                         None => "unknown".into(),
                     };
-                    bad_out = Some(desc);
-                    break;
+                    let user = real_live.get(&v).copied().unwrap_or("?");
+                    bad_out = Some(format!("{desc}@{user}"));
+                    if !hw_bvh_diag() {
+                        break;
+                    }
+                    continue;
                 }
             };
             outputs.push((v, kind));
         }
 
         if let Some(desc) = bad_out {
+            if hw_bvh_diag() {
+                eprintln!(
+                    "hw_bvh_diag: unclassified header={header} exit={exit} bad={desc} classified_so_far={outputs:?}"
+                );
+            }
             skip_reasons.push(format!("unclassified_live_out({desc})"));
             continue;
         }
@@ -976,6 +2320,33 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             skip_reasons.push("no_live_outs".into());
             continue;
         }
+
+        let ahs = if !alpha_blocks.is_empty() {
+            match find_inline_ahs(
+                p,
+                header,
+                &body,
+                &alpha_blocks,
+                &bvh_blocks,
+                &bvh_sites,
+                &def_block,
+                &def_inst,
+                &inst_ptr_defs,
+                &tri_ptr_defs,
+                &outputs,
+            ) {
+                Ok(region) => Some(region),
+                Err(why) => {
+                    if hw_bvh_diag() {
+                        eprintln!("hw_bvh_diag: ahs_skip header={header} exit={exit} why={why}");
+                    }
+                    skip_reasons.push(why);
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
 
         // Ensure no overlap with already-claimed loops.
         if body.iter().any(|b| out.skipped.contains(b) || out.by_header.contains_key(b)) {
@@ -1000,6 +2371,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 tmin: None,
                 mask: None,
                 any_hit: false,
+                ahs,
                 outputs,
             },
         );
@@ -1055,7 +2427,11 @@ impl<'a> Lower<'a> {
             None => self.s.m.i32(0xFF),
         };
 
-        let mut flags = ray_flags::FORCE_OPAQUE;
+        let mut flags = if rt.ahs.is_some() {
+            ray_flags::NONE
+        } else {
+            ray_flags::FORCE_OPAQUE
+        };
         if rt.any_hit {
             flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
         }
@@ -1069,7 +2445,216 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(cur, Term::Br(loop_bb));
 
         let more = self.s.ray_query_proceed(loop_bb, rq);
-        self.s.m.terminate(loop_bb, Term::CondBr(more, loop_bb, done_bb));
+        if let Some(ahs) = &rt.ahs {
+            let cand_check_bb = self.s.m.new_block();
+            let ahs_setup_bb = self.s.m.new_block();
+            let ahs_done_bb = self.s.m.new_block();
+            let commit_bb = self.s.m.new_block();
+            self.s.m.terminate(loop_bb, Term::CondBr(more, cand_check_bb, done_bb));
+
+            let ctype = self.s.ray_query_candidate_type(cand_check_bb, rq);
+            let k0 = self.s.m.i32(0);
+            let is_tri = self.s.m.cmp(cand_check_bb, super::pred::EQ, ctype, k0);
+            self.s
+                .m
+                .terminate(cand_check_bb, Term::CondBr(is_tri, ahs_setup_bb, loop_bb));
+
+            // Materialize DXR 1.1 candidate inputs in `ahs_setup_bb`.
+            let mut cand_t: Option<V> = None;
+            let mut cand_bary: Option<[V; 2]> = None;
+            let mut cand_hk: Option<V> = None;
+            let mut cand_remap: Option<(V, V)> = None;
+            let mut cand_tri: Option<V> = None;
+            let mut ensure_cand_remap = |s: &mut super::super::shader::Shader| -> (V, V) {
+                *cand_remap.get_or_insert_with(|| {
+                    let remap = s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
+                    let i_idx = s.ray_query_candidate_instance_index(ahs_setup_bb, rq);
+                    let k3 = s.m.i32(3);
+                    let byte = s.m.bin(ahs_setup_bb, super::Bin::Shl, i_idx, k3);
+                    let iu = s.m.undef(s.t.i32);
+                    let m2 = s.m.i8(0x3);
+                    let align = s.m.i32(4);
+                    let r = s.op(
+                        ahs_setup_bb,
+                        "rawBufferLoad.i32",
+                        super::Attr::ReadOnly,
+                        s.t.res_ret,
+                        139,
+                        &[remap, byte, iu, m2, align],
+                    );
+                    (s.m.extract(ahs_setup_bb, r, 0), s.m.extract(ahs_setup_bb, r, 1))
+                })
+            };
+            for &(val, kind) in &ahs.inputs {
+                let iv = match kind {
+                    CandInput::HitT => *cand_t.get_or_insert_with(|| {
+                        let f = self.s.ray_query_candidate_t(ahs_setup_bb, rq);
+                        self.s.m.cast(ahs_setup_bb, Cast::Bitcast, f, self.s.t.i32)
+                    }),
+                    CandInput::BaryU => {
+                        let [bu, _] = *cand_bary.get_or_insert_with(|| {
+                            let [u, v] = self.s.ray_query_candidate_barycentrics(ahs_setup_bb, rq);
+                            [
+                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, u, self.s.t.i32),
+                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, v, self.s.t.i32),
+                            ]
+                        });
+                        bu
+                    }
+                    CandInput::BaryV => {
+                        let [_, bv] = *cand_bary.get_or_insert_with(|| {
+                            let [u, v] = self.s.ray_query_candidate_barycentrics(ahs_setup_bb, rq);
+                            [
+                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, u, self.s.t.i32),
+                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, v, self.s.t.i32),
+                            ]
+                        });
+                        bv
+                    }
+                    CandInput::HitKind => *cand_hk.get_or_insert_with(|| {
+                        let ff = self.s.ray_query_candidate_front_face(ahs_setup_bb, rq);
+                        let k254 = self.s.m.i32(254);
+                        let k255 = self.s.m.i32(255);
+                        self.s.m.select(ahs_setup_bb, ff, k254, k255)
+                    }),
+                    CandInput::InstNodePtr => ensure_cand_remap(&mut self.s).0,
+                    CandInput::TriNodePtr => *cand_tri.get_or_insert_with(|| {
+                        let (_, prim_base) = ensure_cand_remap(&mut self.s);
+                        let p_idx = self.s.ray_query_candidate_primitive_index(ahs_setup_bb, rq);
+                        let remap = self.s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
+                        let k2 = self.s.m.i32(2);
+                        let p_off = self.s.m.bin(ahs_setup_bb, super::Bin::Shl, p_idx, k2);
+                        let byte = self.s.m.bin(ahs_setup_bb, super::Bin::Add, prim_base, p_off);
+                        let iu = self.s.m.undef(self.s.t.i32);
+                        let m1 = self.s.m.i8(0x1);
+                        let align = self.s.m.i32(4);
+                        let r = self.s.op(
+                            ahs_setup_bb,
+                            "rawBufferLoad.i32",
+                            super::Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[remap, byte, iu, m1, align],
+                        );
+                        self.s.m.extract(ahs_setup_bb, r, 0)
+                    }),
+                    CandInput::PassThrough(src) => self
+                        .i32_of(src)
+                        .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?,
+                    CandInput::Const(bits) => self.s.m.i32(bits),
+                };
+                self.vals.insert(val, Val::I32(iv));
+            }
+
+            // Allocate DXIL blocks for each IR block in `ahs.blocks`, temporarily
+            // wire `self.block` so `self.exit(ab)` jumps to them (and `ahs.merge` -> `ahs_done_bb`).
+            let mut ahs_bbs: HashMap<usize, usize> = HashMap::with_capacity(ahs.blocks.len());
+            for &ab in &ahs.blocks {
+                let bb = self.s.m.new_block();
+                ahs_bbs.insert(ab, bb);
+                self.block[ab] = Some(bb);
+            }
+            self.block[ahs.merge] = Some(ahs_done_bb);
+            self.s.m.terminate(ahs_setup_bb, Term::Br(ahs_bbs[&ahs.entry]));
+
+            // Lower each block in `ahs.blocks` in RPO order.
+            let mut ahs_phis: Vec<(V, usize, usize)> = Vec::new();
+            let mut ahs_tails: HashMap<usize, usize> = HashMap::with_capacity(ahs.blocks.len());
+            for &ab in &ahs.blocks {
+                self.cur = ahs_bbs[&ab];
+                self.cur_ir = ab;
+                for (pi, phi) in self.x.p.blocks[ab].phis.iter().enumerate() {
+                    let val = match phi.reg {
+                        Reg::S(126 | 127) => Val::Missing("a lane mask"),
+                        Reg::Scc => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i1);
+                            ahs_phis.push((v, ab, pi));
+                            Val::Bit(v)
+                        }
+                        _ => {
+                            let v = self.s.m.phi(self.cur, self.s.t.i32);
+                            ahs_phis.push((v, ab, pi));
+                            Val::I32(v)
+                        }
+                    };
+                    self.vals.insert(phi.value, val);
+                }
+                let mut i = 0;
+                while i < self.x.p.blocks[ab].insts.len() {
+                    self.inst(ab, i)?;
+                    if let Some(end) = self
+                        .idx
+                        .sections
+                        .get(&ab)
+                        .and_then(|s| s.get(&i))
+                        .map(|s| s.end)
+                    {
+                        for j in i + 1..end {
+                            self.section_inst(ab, j, i);
+                        }
+                        i = end;
+                        continue;
+                    }
+                    i += 1;
+                }
+                ahs_tails.insert(ab, self.cur);
+                self.exit(ab)?;
+            }
+
+            // Fill internal phis of `ahs.blocks`.
+            for (phi_v, ab, pi) in ahs_phis {
+                let phi = &self.x.p.blocks[ab].phis[pi];
+                let mut incoming = Vec::new();
+                for (&pred, &arg) in self.x.p.blocks[ab].preds.iter().zip(phi.args.iter()) {
+                    if let Some(&pred_bb) = ahs_tails.get(&pred) {
+                        let v = if matches!(phi.reg, Reg::Scc) {
+                            match self.vals.get(&arg) {
+                                Some(&Val::Bit(bv)) => bv,
+                                _ => self.s.m.bool(false),
+                            }
+                        } else {
+                            self.i32_of(arg).unwrap_or_else(|_| self.s.m.i32(0))
+                        };
+                        incoming.push((v, pred_bb));
+                    }
+                }
+                self.s.m.set_phi(phi_v, incoming);
+            }
+
+            // Restore `self.block` entries for `ahs.blocks` and `ahs.merge` to `None`.
+            for &ab in &ahs.blocks {
+                self.block[ab] = None;
+            }
+            self.block[ahs.merge] = None;
+            self.cur_ir = b;
+
+            // Evaluate commit probe in `ahs_done_bb`: if `probe != sentinel`, commit!
+            let probe_val = if ahs.probe_incoming.len() == 1 {
+                let (_, pv) = ahs.probe_incoming[0];
+                self.i32_of(pv).unwrap_or_else(|_| self.s.m.i32(ahs.sentinel))
+            } else {
+                let pv_phi = self.s.m.phi(ahs_done_bb, self.s.t.i32);
+                let mut inc = Vec::with_capacity(ahs.probe_incoming.len());
+                for &(pred, arg) in &ahs.probe_incoming {
+                    if let Some(&pred_bb) = ahs_tails.get(&pred) {
+                        let av = self.i32_of(arg).unwrap_or_else(|_| self.s.m.i32(ahs.sentinel));
+                        inc.push((av, pred_bb));
+                    }
+                }
+                self.s.m.set_phi(pv_phi, inc);
+                pv_phi
+            };
+            let sent = self.s.m.i32(ahs.sentinel);
+            let accepted = self.s.m.cmp(ahs_done_bb, super::pred::NE, probe_val, sent);
+            self.s
+                .m
+                .terminate(ahs_done_bb, Term::CondBr(accepted, commit_bb, loop_bb));
+
+            self.s.ray_query_commit_non_opaque_triangle(commit_bb, rq);
+            self.s.m.terminate(commit_bb, Term::Br(loop_bb));
+        } else {
+            self.s.m.terminate(loop_bb, Term::CondBr(more, loop_bb, done_bb));
+        }
 
         // Query committed-hit state in `done_bb`.
         let status = self.s.ray_query_committed_status(done_bb, rq);
@@ -1085,13 +2670,74 @@ impl<'a> Lower<'a> {
 
         let mut inst_id: Option<V> = None;
         let mut prim_idx: Option<V> = None;
+        let mut remap_pair: Option<(V, V)> = None;
+        let mut ensure_remap = |s: &mut super::super::shader::Shader| -> (V, V) {
+            *remap_pair.get_or_insert_with(|| {
+                let remap = s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
+                let i_idx = s.ray_query_committed_instance_index(done_bb, rq);
+                let k3 = s.m.i32(3);
+                let byte = s.m.bin(done_bb, super::Bin::Shl, i_idx, k3);
+                let iu = s.m.undef(s.t.i32);
+                let m2 = s.m.i8(0x3);
+                let align = s.m.i32(4);
+                let r = s.op(
+                    done_bb,
+                    "rawBufferLoad.i32",
+                    super::Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[remap, byte, iu, m2, align],
+                );
+                let inst_ptr = s.m.extract(done_bb, r, 0);
+                let prim_base = s.m.extract(done_bb, r, 1);
+                (inst_ptr, prim_base)
+            })
+        };
 
         for (val, kind) in &rt.outputs {
             let i32_val = match kind {
                 OutputKind::Status => status,
+                OutputKind::StatusMask => {
+                    let neg1 = self.s.m.i32(0xFFFF_FFFF);
+                    self.s.m.select(done_bb, hit_bool, neg1, zero)
+                }
                 OutputKind::HitT => self.s.m.cast(done_bb, Cast::Bitcast, hit_t, self.s.t.i32),
                 OutputKind::BaryU => self.s.m.cast(done_bb, Cast::Bitcast, bary_u, self.s.t.i32),
                 OutputKind::BaryV => self.s.m.cast(done_bb, Cast::Bitcast, bary_v, self.s.t.i32),
+                OutputKind::HitKind => {
+                    let ff = self.s.ray_query_committed_front_face(done_bb, rq);
+                    let k254 = self.s.m.i32(254);
+                    let k255 = self.s.m.i32(255);
+                    let hk = self.s.m.select(done_bb, ff, k254, k255);
+                    self.s.m.select(done_bb, hit_bool, hk, zero)
+                }
+                OutputKind::InstNodePtr => {
+                    let (inst_ptr, _) = ensure_remap(&mut self.s);
+                    self.s.m.select(done_bb, hit_bool, inst_ptr, zero)
+                }
+                OutputKind::TriNodePtr => {
+                    let (_, prim_base) = ensure_remap(&mut self.s);
+                    let p_idx = *prim_idx.get_or_insert_with(|| {
+                        self.s.ray_query_committed_primitive_index(done_bb, rq)
+                    });
+                    let remap = self.s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
+                    let k2 = self.s.m.i32(2);
+                    let p_off = self.s.m.bin(done_bb, super::Bin::Shl, p_idx, k2);
+                    let byte = self.s.m.bin(done_bb, super::Bin::Add, prim_base, p_off);
+                    let iu = self.s.m.undef(self.s.t.i32);
+                    let m1 = self.s.m.i8(0x1);
+                    let align = self.s.m.i32(4);
+                    let r = self.s.op(
+                        done_bb,
+                        "rawBufferLoad.i32",
+                        super::Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[remap, byte, iu, m1, align],
+                    );
+                    let tri_ptr = self.s.m.extract(done_bb, r, 0);
+                    self.s.m.select(done_bb, hit_bool, tri_ptr, zero)
+                }
                 OutputKind::InstanceId => *inst_id.get_or_insert_with(|| {
                     let raw = self.s.ray_query_committed_instance_id(done_bb, rq);
                     self.s.m.select(done_bb, hit_bool, raw, zero)
@@ -1248,7 +2894,7 @@ mod tests {
             dummy_inst(
                 "v_cndmask_b32",
                 nop_fields(),
-                vec![(Reg::V(12), Value(15)), (Reg::V(21), Value(19))],
+                vec![(Reg::V(12), Value(15)), (Reg::V(24), Value(22))],
                 vec![(Reg::V(12), Value(27))],
             ),
             dummy_inst(
@@ -1410,6 +3056,8 @@ mod tests {
                 for (h, rt) in &lifted.by_header {
                     eprintln!("  header={h} exit={} outputs={:?}", rt.exit, rt.outputs);
                 }
+                let translated = crate::emit::translate(&bytes).expect("emit::translate lifted shader");
+                eprintln!("prog[{i}]: translated DXIL len={} bytes", translated.dxil.len());
             });
         }
     }

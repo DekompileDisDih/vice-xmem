@@ -363,29 +363,32 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// appends any uncached `blas_addr_256` into `miss_out` (`u1`) so the CPU never
 /// reads WC-VRAM TLAS instance nodes.
 const TLAS_EXTRACT_INSTANCES_DIRECT: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Params : register(b0) {
     uint inst_count;
     uint table_mask;
     uint miss_cap;
-    uint _pad1;
+    uint elem_offset;
+    uint slot_bias;
+    uint _pad2;
 };
 ByteAddressBuffer tlas_src : register(t0);
 ByteAddressBuffer blas_table : register(t1);
 RWByteAddressBuffer out_descs : register(u0);
 RWByteAddressBuffer miss_out : register(u1);
+RWByteAddressBuffer remap_out : register(u2);
 
-uint2 lookup_blas_va(uint addr_256) {
-    if (addr_256 == 0u) return uint2(0u, 0u);
+uint3 lookup_blas(uint addr_256) {
+    if (addr_256 == 0u) return uint3(0u, 0u, 0u);
     uint h = (addr_256 * 2654435761u) & table_mask;
     [loop]
     for (uint probe = 0u; probe < 16u; ++probe) {
         uint slot = (h + probe) & table_mask;
         uint4 entry = blas_table.Load4(slot * 16u);
-        if (entry.x == addr_256) return uint2(entry.z, entry.w);
-        if (entry.x == 0u) return uint2(0u, 0u);
+        if (entry.x == addr_256) return uint3(entry.z, entry.w, entry.y);
+        if (entry.x == 0u) return uint3(0u, 0u, 0u);
     }
-    return uint2(0u, 0u);
+    return uint3(0u, 0u, 0u);
 }
 
 [RootSignature(RS)]
@@ -403,7 +406,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint id_mask = (tlas_src.Load(src + 48u) & 0x00FFFFFFu) | 0xFF000000u;
     uint contrib_flags = tlas_src.Load(src + 52u) & 0x00FFFFFFu;
     uint blas_addr_256 = tlas_src.Load(src + 60u);
-    uint2 blas_va = lookup_blas_va(blas_addr_256);
+    uint3 blas_info = lookup_blas(blas_addr_256);
+    uint2 blas_va = blas_info.xy;
     if (blas_addr_256 != 0u && blas_va.x == 0u && blas_va.y == 0u && miss_cap > 0u) {
         uint slot_idx;
         miss_out.InterlockedAdd(0u, 1u, slot_idx);
@@ -412,6 +416,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     }
     out_descs.Store4(dst + 48u, uint4(id_mask, contrib_flags, blas_va.x, blas_va.y));
+    uint xbox_inst_ptr = ((elem_offset + src) >> 3u) | 6u;
+    uint prim_rel_off = (blas_info.z >= slot_bias) ? (blas_info.z - slot_bias) : 0u;
+    remap_out.Store2(tid * 8u, uint2(xbox_inst_ptr, prim_rel_off));
 }
 "#;
 
@@ -595,6 +602,8 @@ pub(crate) struct HwBlas {
     pub(crate) blas_buffer: ID3D12Resource,
     /// Native `prim_idx -> xbox_node_ptr` (`(byte_off >> 3) | k`) SRV buffer.
     pub(crate) prim_remap: ID3D12Resource,
+    /// Byte offset of this BLAS's `prim_remap` slice inside `remap_pool` (`0` if not in pool).
+    pub(crate) prim_remap_off: u32,
     /// GPU virtual address of `blas_buffer`.
     pub(crate) gpu_va: u64,
     /// Total triangle slots (`node_count * 4`, inactive slots are `NaN`).
@@ -615,7 +624,16 @@ pub(crate) struct HwTlas {
     pub(crate) capacity: u64,
     /// Number of instances in the last build.
     pub(crate) instance_count: u32,
+    /// Slot index (`0..REMAP_TLAS_SLOTS`) in `remap_pool` for this TLAS's instance remap table.
+    pub(crate) remap_slot: u32,
+    /// GPU virtual address of this TLAS's `SLOT_HW_REMAP` table (`0` if not built).
+    pub(crate) remap_va: u64,
 }
+
+const REMAP_TLAS_SLOTS: u32 = 8;
+const REMAP_SLOT_BYTES: u32 = 512 << 10; // 65536 instances * 8 bytes
+const REMAP_PRIM_START: u32 = REMAP_TLAS_SLOTS * REMAP_SLOT_BYTES; // 4 MiB
+const REMAP_POOL_BYTES: u64 = 64 << 20; // 64 MiB (60 MiB prim remap = 15.7M triangles)
 
 /// Reusable grow-only scratch buffer with tracked state.
 struct ScratchBuf {
@@ -721,6 +739,11 @@ pub(crate) struct HwBvhManager {
     tlas_frame: HashMap<u64, u64>,
     /// Shared 64 MiB VRAM slabs for sub-allocating native HW BLASes at 256-byte alignment.
     blas_slabs: Vec<BlasSlab>,
+    /// Shared 64 MiB VRAM buffer for `SLOT_HW_REMAP` (8 TLAS slots + packed BLAS `prim_remap`).
+    remap_pool: Option<ScratchBuf>,
+    remap_pool_va: u64,
+    remap_next: u32,
+    next_tlas_slot: u32,
     extract_verts: Option<ScratchBuf>,
     extract_remap: Option<ScratchBuf>,
     instance_descs: Option<ScratchBuf>,
@@ -760,6 +783,10 @@ impl HwBvhManager {
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
             blas_slabs: Vec::new(),
+            remap_pool: None,
+            remap_pool_va: 0,
+            remap_next: REMAP_PRIM_START,
+            next_tlas_slot: 0,
             extract_verts: None,
             extract_remap: None,
             instance_descs: None,
@@ -805,6 +832,10 @@ impl HwBvhManager {
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
             blas_slabs: Vec::new(),
+            remap_pool: None,
+            remap_pool_va: 0,
+            remap_next: REMAP_PRIM_START,
+            next_tlas_slot: 0,
             extract_verts: None,
             extract_remap: None,
             instance_descs: None,
@@ -978,7 +1009,11 @@ impl HwBvhManager {
         // Step 2: Query DXR 1.1 BLAS prebuild sizes.
         let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Flags: if victory_shader::emit::hw_bvh_alpha() {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+            } else {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            },
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     Transform3x4: 0,
@@ -1047,6 +1082,7 @@ impl HwBvhManager {
             HwBlas {
                 blas_buffer,
                 prim_remap,
+                prim_remap_off: 0,
                 gpu_va: blas_va,
                 tri_count,
                 generation,
@@ -1146,6 +1182,8 @@ impl HwBvhManager {
                 gpu_va,
                 capacity: cap,
                 instance_count: inst_count,
+                remap_slot: 0,
+                remap_va: 0,
             }) {
                 crate::host::retire_resource(old.tlas_buffer);
             }
@@ -1268,7 +1306,11 @@ impl HwBvhManager {
 
         let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Flags: if victory_shader::emit::hw_bvh_alpha() {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+            } else {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            },
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     Transform3x4: 0,
@@ -1339,6 +1381,7 @@ impl HwBvhManager {
             HwBlas {
                 blas_buffer,
                 prim_remap,
+                prim_remap_off: 0,
                 gpu_va: blas_va,
                 tri_count,
                 generation,
@@ -1418,7 +1461,12 @@ impl HwBvhManager {
                 for probe in 0..16u32 {
                     let idx = ((h + probe) & mask) as usize;
                     if entries[idx][0] == 0 || entries[idx][0] == key {
-                        entries[idx] = [key, 0, blas.gpu_va as u32, (blas.gpu_va >> 32) as u32];
+                        entries[idx] = [
+                            key,
+                            blas.prim_remap_off,
+                            blas.gpu_va as u32,
+                            (blas.gpu_va >> 32) as u32,
+                        ];
                         break;
                     }
                 }
@@ -1541,6 +1589,8 @@ impl HwBvhManager {
                     gpu_va,
                     capacity: cap,
                     instance_count: inst_count,
+                    remap_slot: 0,
+                    remap_va: 0,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -1621,23 +1671,37 @@ impl HwBvhManager {
         // SAFETY: valid D3D12 buffer VA.
         let verts_va = unsafe { verts_buf.res.GetGPUVirtualAddress() };
 
-        let remap_buf = Self::ensure_scratch(
+        // Allocate a slice in the shared 64 MiB `remap_pool` so `extract_tris`
+        // writes `prim_remap` directly into `SLOT_HW_REMAP` with zero extra copies.
+        let pool_buf = Self::ensure_scratch(
             &self.device,
-            &mut self.extract_remap,
-            remap_bytes,
-            "victory: hw_bvh extract remap",
+            &mut self.remap_pool,
+            REMAP_POOL_BYTES,
+            "victory: hw_bvh remap pool",
         )?;
-        host_list.keep(&remap_buf.res);
+        // SAFETY: valid D3D12 buffer VA.
+        let pool_va = unsafe { pool_buf.res.GetGPUVirtualAddress() };
+        self.remap_pool_va = pool_va;
+        host_list.keep(&pool_buf.res);
         transition_barrier(
             list,
-            &remap_buf.res,
-            remap_buf.state,
+            &pool_buf.res,
+            pool_buf.state,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
-        remap_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let prim_remap = remap_buf.res.clone();
-        // SAFETY: valid D3D12 buffer VA.
-        let remap_va = unsafe { prim_remap.GetGPUVirtualAddress() };
+        pool_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let aligned_remap = align_up(remap_bytes, 16) as u32;
+        let prim_remap_off = if u64::from(self.remap_next) + u64::from(aligned_remap) <= REMAP_POOL_BYTES {
+            let off = self.remap_next;
+            self.remap_next += aligned_remap;
+            off
+        } else {
+            // Pool full: wrap around to start of prim pool.
+            self.remap_next = REMAP_PRIM_START + aligned_remap;
+            REMAP_PRIM_START
+        };
+        let prim_remap = pool_buf.res.clone();
+        let remap_va = pool_va + u64::from(prim_remap_off);
 
         let constants = [0u32, node_count, node_base_offset, 0u32];
         // SAFETY: valid root signature, PSO, and root descriptors.
@@ -1661,7 +1725,11 @@ impl HwBvhManager {
 
         let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Flags: if victory_shader::emit::hw_bvh_alpha() {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+            } else {
+                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            },
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     Transform3x4: 0,
@@ -1725,6 +1793,7 @@ impl HwBvhManager {
                 blas_buffer,
                 gpu_va: blas_va,
                 prim_remap,
+                prim_remap_off,
                 tri_count,
                 src_len,
                 generation,
@@ -1822,10 +1891,11 @@ impl HwBvhManager {
         tlas_addr: u64,
         tlas_buf: &ID3D12Resource,
         tlas_offset: u64,
+        tlas_elem_offset: u32,
         inst_count: u32,
         blas_table_va: u64,
         miss_uav_va: u64,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         if inst_count == 0 {
             return None;
         }
@@ -1847,18 +1917,63 @@ impl HwBvhManager {
         // SAFETY: valid D3D12 buffer VA.
         let descs_va = unsafe { descs_buf.res.GetGPUVirtualAddress() };
 
-        let constants = [inst_count, (BLAS_TABLE_SLOTS - 1) as u32, MISS_CAP, 0u32];
+        // Ensure shared `remap_pool` exists and assign a stable slot for this `tlas_addr`.
+        let remap_slot = if let Some(existing) = self.tlases.get(&tlas_addr) {
+            existing.remap_slot
+        } else {
+            let s = self.next_tlas_slot % REMAP_TLAS_SLOTS;
+            self.next_tlas_slot = self.next_tlas_slot.wrapping_add(1);
+            s
+        };
+        let slot_bias = remap_slot * REMAP_SLOT_BYTES;
+        let pool_buf = Self::ensure_scratch(
+            &self.device,
+            &mut self.remap_pool,
+            REMAP_POOL_BYTES,
+            "victory: hw_bvh remap pool",
+        )?;
+        host_list.keep(&pool_buf.res);
+        transition_barrier(
+            list,
+            &pool_buf.res,
+            pool_buf.state,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        pool_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        // SAFETY: valid D3D12 buffer VA.
+        // SAFETY: valid D3D12 buffer VA.
+        let pool_va = unsafe { pool_buf.res.GetGPUVirtualAddress() };
+        self.remap_pool_va = pool_va;
+        let remap_va = pool_va + u64::from(slot_bias);
+
+        let constants = [
+            inst_count,
+            (BLAS_TABLE_SLOTS - 1) as u32,
+            MISS_CAP,
+            tlas_elem_offset,
+            slot_bias,
+            0u32,
+        ];
         // SAFETY: valid root signature, PSO, and root descriptors.
         unsafe {
             list.SetComputeRootSignature(&passes.extract_insts_direct.root);
             list.SetPipelineState(&passes.extract_insts_direct.pso);
-            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             list.SetComputeRootShaderResourceView(1, tlas_src_va);
             list.SetComputeRootShaderResourceView(2, blas_table_va);
             list.SetComputeRootUnorderedAccessView(3, descs_va);
             list.SetComputeRootUnorderedAccessView(4, miss_uav_va);
+            list.SetComputeRootUnorderedAccessView(5, remap_va);
             list.Dispatch(inst_count.div_ceil(64), 1, 1);
         }
+
+        transition_barrier(
+            list,
+            &pool_buf.res,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        pool_buf.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
         transition_barrier(
             list,
@@ -1905,6 +2020,8 @@ impl HwBvhManager {
                     gpu_va,
                     capacity: cap,
                     instance_count: inst_count,
+                    remap_slot,
+                    remap_va,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -1912,6 +2029,8 @@ impl HwBvhManager {
         }
         let tlas = self.tlases.get_mut(&tlas_addr)?;
         tlas.instance_count = inst_count;
+        tlas.remap_slot = remap_slot;
+        tlas.remap_va = remap_va;
         let tlas_va = tlas.gpu_va;
         host_list.keep(&tlas.tlas_buffer);
 
@@ -1938,7 +2057,7 @@ impl HwBvhManager {
         let tlas_res = &self.tlases.get(&tlas_addr)?.tlas_buffer;
         uav_barrier(list, tlas_res);
         uav_barrier(list, &scratch.res);
-        Some(tlas_va)
+        Some((tlas_va, remap_va))
     }
 
     /// Ensures a valid (empty, 0-instance) native DXR 1.1 TLAS exists so
@@ -1996,6 +2115,8 @@ impl HwBvhManager {
             gpu_va,
             capacity: cap,
             instance_count: 0,
+            remap_slot: 0,
+            remap_va: 0,
         });
         Some(gpu_va)
     }
@@ -2008,6 +2129,32 @@ static MANAGER: Mutex<Option<HwBvhManager>> = Mutex::new(None);
 /// `VICTORY_HW_BVH=1` is enabled and DXR 1.1 is supported. Lazily initializes
 /// the manager and ensures a valid TLAS exists on `list` so `SLOT_TLAS` is
 /// never null.
+/// Returns the GPU virtual address of the shared `SLOT_HW_REMAP` pool (or
+/// allocates an empty zeroed pool if none exists yet so `SLOT_HW_REMAP` is
+/// never bound to a null GPU VA).
+pub(crate) fn current_remap_va(host: &Host, host_list: &crate::host::HostList) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let mgr = HwBvhManager::new(host)?;
+        *guard = Some(mgr);
+    }
+    let mgr = guard.as_mut()?;
+    let pool = HwBvhManager::ensure_scratch(
+        &mgr.device,
+        &mut mgr.remap_pool,
+        REMAP_POOL_BYTES,
+        "victory: hw_bvh remap pool",
+    )?;
+    host_list.keep(&pool.res);
+    // SAFETY: valid D3D12 buffer VA.
+    let va = unsafe { pool.res.GetGPUVirtualAddress() };
+    mgr.remap_pool_va = va;
+    Some(va)
+}
+
 pub(crate) fn current_tlas_va(host: &Host, host_list: &crate::host::HostList) -> Option<u64> {
     if !enabled() {
         return None;
@@ -2258,23 +2405,23 @@ pub(crate) fn sync_frame_in_place(
     host_list: &crate::host::HostList,
     addresses: &[u64],
     frame: u64,
-) -> (u64, bool) {
+) -> (u64, u64, bool) {
     if !enabled() || !host.dxr11_supported() {
-        return (0, false);
+        return (0, 0, false);
     }
     let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         let Some(mgr) = HwBvhManager::new(host) else {
-            return (0, false);
+            return (0, 0, false);
         };
         tracing::info!("hw_bvh: DXR 1.1 hardware BLAS/TLAS manager initialized (VICTORY_HW_BVH=1)");
         *guard = Some(mgr);
     }
     let Some(mgr) = guard.as_mut() else {
-        return (0, false);
+        return (0, 0, false);
     };
     let Ok(list4) = host_list.list.cast::<ID3D12GraphicsCommandList4>() else {
-        return (0, false);
+        return (0, 0, false);
     };
 
     // Step 1: Discover the live TLAS for THIS dispatch from `addresses`.
@@ -2306,7 +2453,10 @@ pub(crate) fn sync_frame_in_place(
             && let Some(t) = mgr.tlases.get(&addr)
         {
             host_list.keep(&t.tlas_buffer);
-            return (t.gpu_va, false);
+            if let Some(pool) = &mgr.remap_pool {
+                host_list.keep(&pool.res);
+            }
+            return (t.gpu_va, t.remap_va, false);
         }
     }
     for &addr in addresses {
@@ -2316,7 +2466,7 @@ pub(crate) fn sync_frame_in_place(
         }
     }
     let Some((tlas_addr, inst_count, tlas_elem_offset)) = found_tlas else {
-        return (0, false);
+        return (0, 0, false);
     };
     let slot = (mgr.frame_tick % 3) as usize;
     mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
@@ -2338,7 +2488,7 @@ pub(crate) fn sync_frame_in_place(
     const MAX_BLASES_PER_FRAME: usize = 256;
     let mut missed_addrs: Vec<u32> = Vec::new();
     let Some((miss_ring, miss_zero)) = mgr.ensure_miss_ring() else {
-        return (0, false);
+        return (0, 0, false);
     };
     let miss_uav = miss_ring[slot].uav.clone();
     let miss_rb = miss_ring[slot].readback.clone();
@@ -2445,12 +2595,13 @@ pub(crate) fn sync_frame_in_place(
         );
         // SAFETY: valid D3D12 buffer VA.
         let miss_uav_va = unsafe { miss_uav.GetGPUVirtualAddress() };
-        if let Some(tlas_va) = mgr.build_tlas_direct(
+        if let Some((tlas_va, remap_va)) = mgr.build_tlas_direct(
             host_list,
             &list4,
             tlas_addr,
             &tlas_buf,
             tlas_off,
+            tlas_elem_offset,
             inst_count,
             blas_table_va,
             miss_uav_va,
@@ -2488,10 +2639,10 @@ pub(crate) fn sync_frame_in_place(
                     "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
                 );
             }
-            return (tlas_va, true);
+            return (tlas_va, remap_va, true);
         }
     }
-    (0, false)
+    (0, 0, false)
 }
 
 /// Invalidates a cached HW BLAS when `memory.rs` marks a packed structure gone.

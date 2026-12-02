@@ -355,6 +355,8 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
     /// Native DXR 1.1 TLAS GPU VA for this dispatch's TLAS (`0` if not built).
     pub(crate) tlas_va: u64,
+    /// Native DXR 1.1 `SLOT_HW_REMAP` GPU VA for this dispatch's TLAS (`0` if not built).
+    pub(crate) remap_va: u64,
     /// True if `hw_bvh::sync_frame*` recorded compute work on `list` (caller
     /// must restore compute root signature and PSO).
     pub(crate) hw_bvh_ran: bool,
@@ -1710,12 +1712,14 @@ pub(crate) fn ready(
     let directory_va = directory.gpu(directory.span().0);
     let mut hw_bvh_ran = false;
     let mut tlas_va = 0u64;
+    let mut remap_va = 0u64;
     if use_ == Use::Reads
         && crate::hw_bvh::enabled()
         && let Some(host) = crate::host::host()
     {
         if in_place() {
-            (tlas_va, hw_bvh_ran) = crate::hw_bvh::sync_frame_in_place(host, list, addresses, frame);
+            (tlas_va, remap_va, hw_bvh_ran) =
+                crate::hw_bvh::sync_frame_in_place(host, list, addresses, frame);
         } else if !m.arenas.is_empty() {
             static LAST_FRAME: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1740,6 +1744,7 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
         tlas_va,
+        remap_va,
         hw_bvh_ran,
     })
 }

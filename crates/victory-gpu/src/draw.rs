@@ -1972,6 +1972,28 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_HW_REMAP {
+                        // Ours: native DXR 1.1 instance/primitive remap buffer (`VICTORY_HW_BVH=1`).
+                        let va = memory
+                            .as_ref()
+                            .map(|m| m.remap_va)
+                            .filter(|&va| va != 0)
+                            .or_else(|| {
+                                crate::host::host()
+                                    .and_then(|host| crate::hw_bvh::current_remap_va(host, list))
+                            });
+                        if let Some(va) = va {
+                            // SAFETY: an open list; the remap pool lives in `hw_bvh::MANAGER`.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, va);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, va);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_TLAS {
                         // Ours: native DXR 1.1 hardware TLAS (`VICTORY_HW_BVH=1`),
                         // preferring the exact TLAS built for this dispatch's `tlas_addr`.
