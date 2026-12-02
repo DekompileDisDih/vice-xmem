@@ -25,9 +25,19 @@
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
 //! box node, 16 for a 16-bit one, 10 for a triangle.
 
+use std::sync::OnceLock;
+
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
 use crate::resource::BvhNodes;
+
+/// Use fused multiply-add (`dx.op.tertiary.f32` / `v_fma_f32`) with precomputed
+/// `-origin * inv_dir` for SW-BVH box slabs and triangle shear/dot products
+/// (`VICTORY_RT_FAST_MATH=1`, off by default; cuts box-slab VALU ops by ~44%).
+pub fn rt_fast_math() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FAST_MATH").is_some_and(|v| v == "1"))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -379,26 +389,76 @@ impl<'a> Lower<'a> {
         (handle, byte, mapped)
     }
 
-    /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
-    /// their own maybe. Goes on in another block.
-    fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
+    /// Read `count` dwords from the second 64 bytes of a 128-byte node, plus
+    /// whether that second half is mapped (for title memory). The second half
+    /// only crosses into the next 64 KiB page when the node starts at byte
+    /// `0xFFC0` (~0.1% of nodes); for the other 99.9%, we reuse the first
+    /// half's resource handle directly and skip the second page-directory
+    /// lookup. Loads happen inside each branch because DXIL forbids `phi` of
+    /// `%dx.types.Handle`.
+    fn bvh_second_half_words(&mut self, at: NodeAt, count: u32) -> (Vec<V>, Option<V>) {
         match at {
             NodeAt::Buffer { handle, byte } => {
-                let size = self.s.m.i32(64);
-                let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
+                let words = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 64, count);
+                (words, None)
             }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
-                // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
+            NodeAt::Memory {
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            } => {
+                let head = self.cur;
+                let (mask, edge) = (self.s.m.i32(0xffff), self.s.m.i32(0xffc0));
+                let page_off = self.s.m.bin(head, Bin::And, low, mask);
+                let crosses = self.s.m.cmp(head, pred::EQ, page_off, edge);
+                let (fast_bb, slow_bb, join_bb) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(head, Term::CondBr(crosses, slow_bb, fast_bb));
+
+                self.cur = fast_bb;
+                let fast_words =
+                    self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 64, count);
+                self.s.m.terminate(fast_bb, Term::Br(join_bb));
+
+                self.cur = slow_bb;
+                let (slow_low, slow_high) = self.address_plus(low, high, 64);
+                let (slow_handle, slow_byte, slow_mapped) =
+                    self.bvh_memory(slow_low, slow_high, None);
+                let slow_words = self.bvh_node_words(
+                    NodeAt::Buffer {
+                        handle: slow_handle,
+                        byte: slow_byte,
+                    },
+                    None,
+                    0,
+                    count,
+                );
+                let slow_end = self.cur;
+                self.s.m.terminate(slow_end, Term::Br(join_bb));
+
+                self.cur = join_bb;
+                let mut words = Vec::with_capacity(count as usize);
+                for i in 0..count as usize {
+                    let phi = self.s.m.phi(join_bb, self.s.t.i32);
+                    self.s.m.set_phi(
+                        phi,
+                        vec![(fast_words[i], fast_bb), (slow_words[i], slow_end)],
+                    );
+                    words.push(phi);
                 }
+                let i1t = self.s.m.type_of(mapped);
+                let out_mapped = self.s.m.phi(join_bb, i1t);
+                self.s
+                    .m
+                    .set_phi(out_mapped, vec![(mapped, fast_bb), (slow_mapped, slow_end)]);
+                (words, Some(out_mapped))
             }
         }
     }
@@ -462,7 +522,10 @@ impl<'a> Lower<'a> {
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
         let head = self.cur;
+        // Coalesce all 64 bytes of the first half (4 child ptrs + 12 coord dwords)
+        // in `head` before branching on 32-bit vs 16-bit box encoding.
         let children = self.bvh_node_words(at, None, 0, 4);
+        let first_half = self.bvh_node_words(at, None, 16, 12);
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -470,20 +533,20 @@ impl<'a> Lower<'a> {
         self.s
             .m
             .terminate(head, Term::CondBr(wide, wide_block, half_block));
-        // 32-bit floats: 24 dwords from byte 16.
+        // 32-bit floats: 12 dwords from first half + 12 dwords from second half.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let mut words = first_half.clone();
+        let (second_words, second_mapped) = self.bvh_second_half_words(at, 12);
+        words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
         self.s.m.terminate(wide_block, Term::Br(join));
-        // 16-bit floats: 24 halves in 12 dwords from byte 16, the low half
+        // 16-bit floats: 24 halves in 12 dwords from first half, the low half
         // of a dword first.
         self.cur = half_block;
-        let words = self.bvh_node_words(at, None, 16, 12);
+        let words = first_half;
         let f32t = self.s.t.f32;
         let mut halves = Vec::with_capacity(24);
         for n in 0..24 {
@@ -506,8 +569,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -541,16 +604,34 @@ impl<'a> Lower<'a> {
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        let fast_math = rt_fast_math();
+        let neg_orig_inv: Option<[V; 3]> = if fast_math {
+            let neg_zero = self.s.m.f32(0x8000_0000);
+            Some(std::array::from_fn(|a| {
+                let oi = self.s.m.bin(c, Bin::Mul, ray.origin[a], inverse[a]);
+                self.s.m.bin(c, Bin::Sub, neg_zero, oi)
+            }))
+        } else {
+            None
+        };
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                let (low, high) = if let Some(noi) = neg_orig_inv {
+                    (
+                        self.fmad(bx[a], inverse[a], noi[a]),
+                        self.fmad(bx[3 + a], inverse[a], noi[a]),
+                    )
+                } else {
+                    let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+                    let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+                    let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+                    let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                    (low, high)
+                };
                 near[a] = self.binary(36, low, high);
                 far[a] = self.binary(35, low, high);
             }
@@ -666,13 +747,28 @@ impl<'a> Lower<'a> {
         let sz = pick(self, ray.inverse, 0);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
+        let fast_math = rt_fast_math();
+        let neg_zero = self.s.m.f32(0x8000_0000);
+        let (neg_sx, neg_sy) = if fast_math {
+            (
+                self.s.m.bin(c, Bin::Sub, neg_zero, sx),
+                self.s.m.bin(c, Bin::Sub, neg_zero, sy),
+            )
+        } else {
+            (sx, sy)
+        };
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
-            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+            let (x, y) = if fast_math {
+                (self.fmad(neg_sx, r[2], r[0]), self.fmad(neg_sy, r[2], r[1]))
+            } else {
+                let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+                let x = self.s.m.bin(c, Bin::Sub, r[0], x);
+                let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+                let y = self.s.m.bin(c, Bin::Sub, r[1], y);
+                (x, y)
+            };
             let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
             sheared.push((x, y, z));
         }
@@ -701,11 +797,17 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = self.s.m.bin(c, Bin::Mul, u, az);
-        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
-        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-        let t = self.s.m.bin(c, Bin::Add, t, t2);
+        let t = if fast_math {
+            let t0 = self.s.m.bin(c, Bin::Mul, u, az);
+            let t1 = self.fmad(v, bz, t0);
+            self.fmad(w, cz, t1)
+        } else {
+            let t = self.s.m.bin(c, Bin::Mul, u, az);
+            let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
+            let t = self.s.m.bin(c, Bin::Add, t, t2);
+            let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
+            self.s.m.bin(c, Bin::Add, t, t2)
+        };
         // The distance is not negative: the numerator has the
         // denominator's sign (or is 0). Ordered compares: a denominator
         // of 0 or a NaN is a miss.

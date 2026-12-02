@@ -112,6 +112,10 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        bytes.extend_from_slice(b"intersect_fast_v1\0");
+        if victory_shader::emit::rt_fast_math() {
+            bytes.extend_from_slice(b"rt_fast_math_v1\0");
+        }
         if victory_shader::emit::hw_bvh() {
             bytes.extend_from_slice(b"hw_bvh_lift_v13\0");
         }
