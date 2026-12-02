@@ -1,0 +1,52 @@
+# PERF_LOG.md — Valhalla-xmem Performance & Visuals Log
+
+**Hardware:** AMD Ryzen 7 5800X3D (8C/16T) · AMD Radeon RX 9060 XT (`gfx1200`, RDNA 4, 16 GB VRAM, 32 CUs, ReBAR/HVV, DXR 1.1)  
+**Stack:** Linux (CachyOS) · Patched RADV (Mesa 26.3.1) · Patched `vkd3d-proton` · Proton-CachyOS (`ntsync`)  
+**Standard Benchmark:** `1920×1080`, Series X profile, `RT_PRESET=performance`, `FSR=1` (FSR 4 Quality), **NO Frame Generation (`FG=0`)**, **NO FSR Performance (`0.5`)** — strictly **real rendered FPS**.
+
+---
+
+## Summary Table (Chronological)
+
+| Date | Commit | Config / Key Change | Draws | Real FPS | `frame_ms` | `preparing_ms` | `refresh all_ms` | `sender busy_ms` | GPU Busy % | Visuals / Verdict |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 2026-11-30 | `SlaktarnVI` base | Split-memory baseline (RT ON) | ~9k | `5.2` | `191.0` | `~114.0` | — | — | `~65%` | Baseline before `Valhalla-xmem` unified memory |
+| 2026-12-01 | `90e30fb` | `Valhalla-xmem` + `BVH_IN_PLACE=1` (SW-BVH baseline) | ~9–11k | `14.9–15.6` (heavy) / `18.5–20.9` (med) | `47.8–67.0` | `19.8–23.6` | `17.44` | `59.1–63.3` | `80.5%` | **HUGE WIN** (`3×` over split-memory); baseline ~10% upstream texture flicker |
+| 2026-12-01 | `0552d92` | **Stage 1 + Stage 2:** Indirect batch clamp, `VICTORY_TITLE_AFFINITY=spread`, `VICTORY_WRITTEN_RANGE=1`, AES-NI texture digest, O(1) `TextureQueue`, `VICTORY_PLACED_SHARDS=1` (SW-BVH) | `11.2k` / `5.8k` | **`17.6–18.5`** (`11.2k`) / **`24.6`** (`5.8k`) | `40.6–56.8` | `13.66` | `5.57–7.71` | `46.4–50.6` | **`94.4%`** | **HUGE CPU WIN:** `victory-list` `-32%` (`213→138 ms`), `refresh` `-60%`, GPU busy `80.5% → 94.4%` |
+| 2026-12-01 | `ff47eb3` | `HW_BVH=1` + `VICTORY_HW_BVH_OPAQUE_ALPHA=1` (naive) | ~9k | `~16` | `~62` | — | — | — | — | **REVERTED (`3fccd95`):** `dep_ch(v, 2)` misclassified `image_sample` as `BaryU`, causing black textures |
+| 2026-12-02 | `bb4aec9`–`3897a23` | `HW_BVH=1` + GPU `miss_ring` + multi-TLAS (`3` TLASes, 99.9% BLAS coverage) + 64 MiB `BlasSlab` + `VICTORY_ROOM_PERCENT=94` | `~9–11k` | `15.8–16.2` | `61.5–63.3` | `~14` | `~6` | `~50` | `~92%` | **NET SLOWER (`-2 FPS` vs SW-BVH) + MORE FLICKER:** Only 23/64 opaque RT shaders lifted; all 41 heaviest 24/36-loop `alpha_sample` shaders still ran SW-BVH while paying TLAS rebuild cost. `ROOM_PERCENT=94` cut placed-texture evictions `1,026 → 144`. |
+| 2026-12-02 | **`8aaf6be`** | **SW-BVH RDNA 4 DXIL + Fast `Layout::walk`:** coalesced 64B box load, 99.9% same-page `bvh_second_half_words`, `VICTORY_RT_FAST_MATH=1` (FMA), fast `Layout::walk`, `ROOM_PERCENT=94` | `9.4k` / `7.2k` | **`19.4–19.8`** (`9.4k`) / **`23.2`** (`7.2k`) | `43.2–51.5` | `8.4–11.0` | `2.9–4.3` (steady) / `15–31` (stream) | `40.0–49.4` (steady) / `65–73.7` (stream) | **`95.1–96.0%`** (steady) / `60–78%` (stream) | **CLEAN GPU + DETILE WIN (`+1.5–2.0 FPS`, `~4–5 ms` GPU):** `texture_ms = 0.03 ms`, `placed texture views = 0 writes`. Little texture flickering / occasional black textures still present (upstream `Valhalla-xmem` known issue). |
+
+---
+
+## Detailed Findings: What Worked vs. What Didn't
+
+### What Worked (Keep Enabled)
+1. **Unified Memory (`Valhalla-xmem` + `VICTORY_BVH_IN_PLACE=1`):** Eliminated `~67 ms` staging copies and `~20 ms` BVH readback/upload (`0.00 ms` `memory.rs` CPU cost, `149,323` pages in-place).
+2. **Stage 1 + Stage 2 CPU Suite (`9257fad`, `0552d92`):**
+   - `VICTORY_TITLE_AFFINITY=spread`: spreads title threads across all 8 physical cores of 5800X3D instead of 4 cores × 2 SMT.
+   - `VICTORY_PLACED_SHARDS=1`: 64-shard `RwLock` for `PLACED_TEXTURES` cut `victory-list` by 32% (`213 → 138 ms`).
+   - AES-NI 8-lane texture digest + `BTreeSet` due-frame `TextureQueue`: cut steady-state `refresh all_ms` by 60% (`17.4 → 3.5 ms`).
+3. **VRAM Headroom (`VICTORY_ROOM_PERCENT=94`, `3897a23`):** Eliminated placed-texture view thrashing (`1,026 → 144 → 0 writes`).
+4. **RDNA 4 SW-BVH DXIL + Fast `Layout::walk` (`8aaf6be`):**
+   - Coalesced 64-byte first-half box load + 99.9% same-page `bvh_second_half_words` (verified 100% bit-exact across all 311 RX 9060 XT test cases).
+   - `VICTORY_RT_FAST_MATH=1` (precomputed `-origin * inv_dir` + `v_fma_f32` box slabs & triangle dot): `+1.5–2.0 FPS` (`~4–5 ms` GPU saved), `texture_ms = 0.03 ms`.
+
+### What Didn't Work / Known Pitfalls
+1. **`VICTORY_HW_BVH_OPAQUE_ALPHA=1` (naive alpha bypass):** Misclassified texture-sampled live-outs as barycentric coordinates → black textures. Reverted in `3fccd95`. Proper `RayQuery::Proceed()` candidate-triangle lifting is required.
+2. **Partial `HW_BVH=1` (opaque-only, 23/64 shaders):** Net `-2 FPS` vs SW-BVH because TLAS rebuilds (`3` TLASes, `5,911` instances) cost `~4–5 ms` GPU while the 41 heaviest 24/36-loop `alpha_sample` RTGI/reflection shaders still ran in SW-BVH.
+3. **DXIL `phi %dx.types.Handle`:** Rejected by DXIL validator (`Resource handle should returned by createHandle`). Always emit buffer loads inside each branch and `phi` the loaded scalar words.
+4. **`RADV_LAZY_L2_WRITEBACK=0` (Valhalla-xmem PR #6):** Did not resolve texture flickering.
+5. **`VICTORY_RECORD` on `Valhalla-xmem`:** Dumping unified memory wrote 11 GB `deltas.bin` (~30s), tripping the game's watchdog (`exit 5`). Use RX 9060 XT GPU unit tests (`emit::intersect_tests`, `emit::rayquery_tests`, `hw_bvh::tests`) + live `play.log` A/B benchmarks instead.
+
+---
+
+## Active Bottlenecks as of `8aaf6be`
+1. **Steady-state GPU (`~48 ms`, 95–96% busy):**
+   - `memory.rs` has **182 × 128 MiB stretches**; every BVH node fetch in all 14 RT read + 332 BVH build dispatches executes `SLOT_MEMORY` directory load + `NonUniformResourceIndex` Wave64 waterfall loops.
+   - All 41 heaviest RT shaders run in SW-BVH VALU instead of RDNA 4 hardware RT cores.
+   - All 332 BVH build + 14 RT compute dispatches run serially on the single graphics queue (no Async Compute).
+2. **Streaming CPU spikes (`15–31 ms` `refresh all_ms`):**
+   - When loading new areas (`13–15 MB/frame` textures), `refresh` + `preparing_ms` (`23–33 ms`) drops GPU busy from `96% → 60–78%`.
+3. **Visuals (Random Black / Flickering Textures):**
+   - Upstream `Valhalla-xmem` known issue; `play.log` also shows `WARN victory_gpu::resource: a placed texture lies where a texture the host writes does, and is not like it` during streaming.
