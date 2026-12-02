@@ -488,3 +488,428 @@ fn rayquery_dxil_validates_and_traces_on_hardware_rt_cores() {
         rb_buf.Unmap(0, None);
     }
 }
+
+/// Emits a 4-lane compute shader using `RAY_FLAG_NONE` + `Proceed()` candidate-triangle
+/// filtering: rejects `InstanceID == 0x1111 && PrimitiveIndex == 0` (simulating an
+/// alpha-cutout hole) and commits all other non-opaque triangle hits via
+/// `CommitNonOpaqueTriangleHit()`.
+fn build_non_opaque_proceed_test_shader() -> Vec<u8> {
+    let mut s = Shader::new(false);
+    s.threads = Some([4, 1, 1]);
+    let entry = s.entry;
+
+    let tlas = s.root_rtas_handle(SLOT_TLAS);
+    let out = s.root_uav_handle(0);
+
+    let zero = s.m.i32(0);
+    let tid = s.op(entry, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[zero]);
+
+    let k1 = s.m.i32(1);
+    let k2 = s.m.i32(2);
+    let k3 = s.m.i32(3);
+    let is1 = s.m.cmp(entry, super::bitcode::pred::EQ, tid, k1);
+    let is2 = s.m.cmp(entry, super::bitcode::pred::EQ, tid, k2);
+    let is3 = s.m.cmp(entry, super::bitcode::pred::EQ, tid, k3);
+
+    let f0 = s.m.f32(0.0f32.to_bits());
+    let f1 = s.m.f32(1.0f32.to_bits());
+    let f025 = s.m.f32(0.25f32.to_bits());
+    let f075 = s.m.f32(0.75f32.to_bits());
+    let f1025 = s.m.f32(10.25f32.to_bits());
+    let fm5 = s.m.f32((-5.0f32).to_bits());
+    let f001 = s.m.f32(0.01f32.to_bits());
+    let f100 = s.m.f32(100.0f32.to_bits());
+
+    let ox = s.m.select(entry, is1, f1025, f025);
+    let ox = s.m.select(entry, is2, f075, ox);
+    let ox = s.m.select(entry, is3, fm5, ox);
+
+    let oy = s.m.select(entry, is2, f075, f025);
+    let oy = s.m.select(entry, is3, fm5, oy);
+
+    let rq = s.allocate_ray_query(entry, ray_flags::NONE);
+    let rf = s.m.i32(ray_flags::NONE);
+    let mask = s.m.i32(0xFF);
+    s.ray_query_trace_inline(entry, rq, tlas, rf, mask, [ox, oy, f0], f001, [f0, f0, f1], f100);
+
+    let loop_bb = s.m.new_block();
+    let cand_bb = s.m.new_block();
+    let commit_bb = s.m.new_block();
+    let done_bb = s.m.new_block();
+    s.m.terminate(entry, Term::Br(loop_bb));
+
+    let more = s.ray_query_proceed(loop_bb, rq);
+    s.m.terminate(loop_bb, Term::CondBr(more, cand_bb, done_bb));
+
+    // Candidate triangle filter: reject (InstanceID == 0x1111 && PrimitiveIndex == 0).
+    let ctype = s.ray_query_candidate_type(cand_bb, rq);
+    let is_tri = s.m.cmp(cand_bb, super::bitcode::pred::EQ, ctype, zero);
+    let c_inst = s.ray_query_candidate_instance_id(cand_bb, rq);
+    let c_prim = s.ray_query_candidate_primitive_index(cand_bb, rq);
+    let k1111 = s.m.i32(0x1111);
+    let is_1111 = s.m.cmp(cand_bb, super::bitcode::pred::EQ, c_inst, k1111);
+    let is_prim0 = s.m.cmp(cand_bb, super::bitcode::pred::EQ, c_prim, zero);
+    let is_hole = s.m.bin(cand_bb, Bin::And, is_1111, is_prim0);
+    let true_v = s.m.bool(true);
+    let keep = s.m.bin(cand_bb, Bin::Xor, is_hole, true_v);
+    let do_commit = s.m.bin(cand_bb, Bin::And, is_tri, keep);
+    s.m.terminate(cand_bb, Term::CondBr(do_commit, commit_bb, loop_bb));
+
+    s.ray_query_commit_non_opaque_triangle(commit_bb, rq);
+    s.m.terminate(commit_bb, Term::Br(loop_bb));
+
+    let status = s.ray_query_committed_status(done_bb, rq);
+    let t_val = s.ray_query_committed_t(done_bb, rq);
+    let [u_val, v_val] = s.ray_query_committed_barycentrics(done_bb, rq);
+    let inst_id = s.ray_query_committed_instance_id(done_bb, rq);
+    let prim_idx = s.ray_query_committed_primitive_index(done_bb, rq);
+    let ff_i1 = s.ray_query_committed_front_face(done_bb, rq);
+    let ff = s.m.cast(done_bb, Cast::ZExt, ff_i1, s.t.i32);
+
+    let t_bits = s.m.cast(done_bb, Cast::Bitcast, t_val, s.t.i32);
+    let u_bits = s.m.cast(done_bb, Cast::Bitcast, u_val, s.t.i32);
+    let v_bits = s.m.cast(done_bb, Cast::Bitcast, v_val, s.t.i32);
+
+    let k28 = s.m.i32(28);
+    let k16 = s.m.i32(16);
+    let base = s.m.bin(done_bb, Bin::Mul, tid, k28);
+    let base2 = s.m.bin(done_bb, Bin::Add, base, k16);
+    let iu = s.m.undef(s.t.i32);
+    let align = s.m.i32(4);
+    let m4 = s.m.i8(0xF);
+    let m3 = s.m.i8(0x7);
+
+    s.op(
+        done_bb,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[out, base, iu, status, t_bits, u_bits, v_bits, m4, align],
+    );
+    s.op(
+        done_bb,
+        "rawBufferStore.i32",
+        Attr::NoUnwind,
+        s.t.void,
+        140,
+        &[out, base2, iu, inst_id, prim_idx, ff, iu, m3, align],
+    );
+
+    s.m.terminate(done_bb, Term::Ret);
+    s.finish()
+}
+
+#[test]
+fn rayquery_non_opaque_proceed_commits_through_alpha_hole() {
+    let mut dxil = build_non_opaque_proceed_test_shader();
+    if let Ok(mut v) = validator::Validator::load(None) {
+        if let Err(e) = v.validate(&mut dxil) {
+            panic!("dxil.dll rejected non-opaque RayQuery::Proceed() DXIL: {e}");
+        }
+    }
+
+    let host = match Host::new(false) {
+        Ok(h) => h,
+        Err(why) => {
+            eprintln!("skipping live DXR 1.1 GPU execution: {why}");
+            return;
+        }
+    };
+    let mut opts5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: plain feature query on a live device.
+    let ok = unsafe {
+        host.device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut opts5).cast(), size_of_val(&opts5) as u32)
+            .is_ok()
+    };
+    if !ok || opts5.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
+        return;
+    }
+    let dev5: ID3D12Device5 = host.device.cast().expect("ID3D12Device5");
+
+    let verts: [[f32; 3]; 6] = [
+        [0.0, 0.0, 2.0],
+        [1.0, 0.0, 2.0],
+        [0.0, 1.0, 2.0],
+        [0.0, 0.0, 4.0],
+        [2.0, 0.0, 4.0],
+        [0.0, 2.0, 4.0],
+    ];
+    let vb = make_buffer(
+        &host.device,
+        size_of_val(&verts) as u64,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    // SAFETY: mapped upload buffer.
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        vb.Map(0, None, Some(&mut ptr)).expect("map vb");
+        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), ptr.cast::<u8>(), size_of_val(&verts));
+        vb.Unmap(0, None);
+    }
+
+    // Non-opaque geometry so `Proceed()` yields CANDIDATE_NON_OPAQUE_TRIANGLE.
+    let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 6,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    // SAFETY: live buffer.
+                    StartAddress: unsafe { vb.GetGPUVirtualAddress() },
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    };
+    let blas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 1,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: &geom,
+        },
+    };
+    let mut blas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: valid prebuild query.
+    unsafe { dev5.GetRaytracingAccelerationStructurePrebuildInfo(&blas_inputs, &mut blas_info) };
+
+    let blas_buf = make_buffer(
+        &host.device,
+        blas_info.ResultDataMaxSizeInBytes,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    );
+    let blas_scratch = make_buffer(
+        &host.device,
+        blas_info.ScratchDataSizeInBytes,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    // SAFETY: live BLAS buffer.
+    let blas_gpu = unsafe { blas_buf.GetGPUVirtualAddress() };
+    let instances: [D3D12_RAYTRACING_INSTANCE_DESC; 2] = [
+        D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            _bitfield1: 0x1111 | (0xFF << 24),
+            _bitfield2: 0,
+            AccelerationStructure: blas_gpu,
+        },
+        D3D12_RAYTRACING_INSTANCE_DESC {
+            Transform: [1.0, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            _bitfield1: 0x2222 | (0xFF << 24),
+            _bitfield2: 0,
+            AccelerationStructure: blas_gpu,
+        },
+    ];
+    let inst_buf = make_buffer(
+        &host.device,
+        size_of_val(&instances) as u64,
+        D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    // SAFETY: mapped upload buffer.
+    unsafe {
+        let mut ptr = std::ptr::null_mut();
+        inst_buf.Map(0, None, Some(&mut ptr)).expect("map inst");
+        std::ptr::copy_nonoverlapping(instances.as_ptr().cast::<u8>(), ptr.cast::<u8>(), size_of_val(&instances));
+        inst_buf.Unmap(0, None);
+    }
+
+    let tlas_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+        NumDescs: 2,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            // SAFETY: live instance buffer.
+            InstanceDescs: unsafe { inst_buf.GetGPUVirtualAddress() },
+        },
+    };
+    let mut tlas_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    // SAFETY: valid prebuild query.
+    unsafe { dev5.GetRaytracingAccelerationStructurePrebuildInfo(&tlas_inputs, &mut tlas_info) };
+
+    let tlas_buf = make_buffer(
+        &host.device,
+        tlas_info.ResultDataMaxSizeInBytes,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    );
+    let tlas_scratch = make_buffer(
+        &host.device,
+        tlas_info.ScratchDataSizeInBytes,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let out_buf = make_buffer(
+        &host.device,
+        112,
+        D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let rb_buf = make_buffer(
+        &host.device,
+        112,
+        D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: u32::from(SLOT_TLAS),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                },
+            },
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: ROOT_CBV_SPACE,
+                },
+            },
+        },
+    ];
+    let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut rs_blob = None;
+    let mut rs_err = None;
+    // SAFETY: valid root signature serialization and D3D12 dispatch on live test device.
+    unsafe {
+        D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, Some(&mut rs_err))
+            .expect("serialize rs");
+        let rs_blob = rs_blob.unwrap();
+        let rs_bytes = std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize());
+        let root_sig: ID3D12RootSignature = host.device.CreateRootSignature(0, rs_bytes).expect("CreateRootSignature");
+        let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root_sig.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            },
+            ..Default::default()
+        };
+        let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&pso_desc).expect("CreateComputePipelineState");
+        let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        }).expect("CreateCommandQueue");
+        let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("alloc");
+        let list: ID3D12GraphicsCommandList4 = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso)).expect("list");
+        let uav_barrier = |res: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::transmute_copy(res),
+                }),
+            },
+        };
+        let blas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: blas_buf.GetGPUVirtualAddress(),
+            Inputs: blas_inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: blas_scratch.GetGPUVirtualAddress(),
+        };
+        list.BuildRaytracingAccelerationStructure(&blas_desc, None);
+        list.ResourceBarrier(&[uav_barrier(&blas_buf)]);
+        let tlas_desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+            DestAccelerationStructureData: tlas_buf.GetGPUVirtualAddress(),
+            Inputs: tlas_inputs,
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: tlas_scratch.GetGPUVirtualAddress(),
+        };
+        list.BuildRaytracingAccelerationStructure(&tlas_desc, None);
+        list.ResourceBarrier(&[uav_barrier(&tlas_buf)]);
+
+        list.SetComputeRootSignature(&root_sig);
+        list.SetComputeRootShaderResourceView(0, tlas_buf.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(1, out_buf.GetGPUVirtualAddress());
+        list.Dispatch(1, 1, 1);
+
+        let to_src = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&out_buf),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                }),
+            },
+        };
+        list.ResourceBarrier(&[to_src]);
+        list.CopyBufferRegion(&rb_buf, 0, &out_buf, 0, 112);
+        list.Close().expect("close");
+
+        let cl: ID3D12CommandList = list.cast().expect("cast");
+        queue.ExecuteCommandLists(&[Some(cl)]);
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+        queue.Signal(&fence, 1).expect("signal");
+        if fence.GetCompletedValue() < 1 {
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("wait");
+        }
+
+        let mut ptr = std::ptr::null_mut();
+        rb_buf.Map(0, None, Some(&mut ptr)).expect("map rb");
+        let words = std::slice::from_raw_parts(ptr.cast::<u32>(), 28);
+        let lane = |i: usize| -> (u32, f32, f32, f32, u32, u32, u32) {
+            let b = i * 7;
+            (
+                words[b],
+                f32::from_bits(words[b + 1]),
+                f32::from_bits(words[b + 2]),
+                f32::from_bits(words[b + 3]),
+                words[b + 4],
+                words[b + 5],
+                words[b + 6],
+            )
+        };
+
+        // Lane 0: Prim 0 (z=2.0) was rejected as an alpha-hole -> MUST pass through and commit Prim 1 (z=4.0)!
+        let l0 = lane(0);
+        assert_eq!(l0.0, 1, "lane 0 must hit Prim 1 behind rejected Prim 0: {l0:?}");
+        assert!((l0.1 - 4.0).abs() < 1e-4, "lane 0 t must be 4.0 (passed through Prim 0): {l0:?}");
+        assert_eq!((l0.4, l0.5), (0x1111, 1), "lane 0 inst/prim must be (0x1111, 1): {l0:?}");
+
+        // Lane 1: Instance 0x2222 Prim 0 is NOT a hole -> commits Prim 0 at z=2.0!
+        let l1 = lane(1);
+        assert_eq!(l1.0, 1, "lane 1 must hit Prim 0: {l1:?}");
+        assert!((l1.1 - 2.0).abs() < 1e-4, "lane 1 t: {l1:?}");
+        assert_eq!((l1.4, l1.5), (0x2222, 0), "lane 1 inst/prim: {l1:?}");
+
+        // Lane 3: Miss
+        let l3 = lane(3);
+        assert_eq!(l3.0, 0, "lane 3 must miss: {l3:?}");
+
+        rb_buf.Unmap(0, None);
+    }
+}

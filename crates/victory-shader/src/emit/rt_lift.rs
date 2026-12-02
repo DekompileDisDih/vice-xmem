@@ -222,6 +222,13 @@ fn bvh_ray_operands(inst: &Inst) -> Option<[Value; 10]> {
     Some(vals)
 }
 
+/// Print per-loop alpha-sample structural counts during `rt_lift::detect`
+/// (`VICTORY_HW_BVH_DIAG=1`, off by default).
+fn hw_bvh_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_DIAG").is_some_and(|v| v == "1"))
+}
+
 /// Returns true if an instruction samples/loads a texture (alpha-test foliage).
 fn is_alpha_sample(inst: &Inst) -> bool {
     let name = inst.name();
@@ -624,12 +631,24 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
 
         // Collect all BVH intersect sites and check for alpha-test / escaping stores.
         let mut bvh_sites: Vec<([Value; 10], [Value; 4])> = Vec::new();
+        let mut alpha_vals: Vec<Value> = Vec::new();
+        let mut mem_vals: Vec<Value> = Vec::new();
         let mut skip_op: Option<&'static str> = None;
         for &b in &body {
             for inst in &p.blocks[b].insts {
                 if is_alpha_sample(inst) {
+                    for &(_, w) in &inst.writes {
+                        alpha_vals.push(w);
+                    }
                     skip_op = Some("alpha_sample");
-                    break;
+                    if !hw_bvh_diag() {
+                        break;
+                    }
+                }
+                if inst.name().starts_with("buffer_load") || inst.name().starts_with("global_load") {
+                    for &(_, w) in &inst.writes {
+                        mem_vals.push(w);
+                    }
                 }
                 if is_escaping_store(inst) {
                     skip_op = Some("escaping_store");
@@ -657,11 +676,59 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                     bvh_sites.push((ray_ops, res));
                 }
             }
-            if skip_op.is_some() {
+            if skip_op.is_some() && !(hw_bvh_diag() && skip_op == Some("alpha_sample")) {
                 break;
             }
         }
         if let Some(reason) = skip_op {
+            if hw_bvh_diag() && reason == "alpha_sample" && !bvh_sites.is_empty() {
+                let mut live_outs = Vec::new();
+                let mut seen = HashSet::new();
+                for (b, block) in p.blocks.iter().enumerate() {
+                    if body.contains(&b) {
+                        continue;
+                    }
+                    for phi in &block.phis {
+                        for &arg in &phi.args {
+                            if def_block.get(&arg).is_some_and(|db| body.contains(db)) && seen.insert(arg) {
+                                live_outs.push(arg);
+                            }
+                        }
+                    }
+                    for inst in &block.insts {
+                        for &(_, r) in &inst.reads {
+                            if def_block.get(&r).is_some_and(|db| body.contains(db)) && seen.insert(r) {
+                                live_outs.push(r);
+                            }
+                        }
+                    }
+                }
+                let alpha_dep = live_outs
+                    .iter()
+                    .filter(|&&v| alpha_vals.iter().any(|&a| depends_on_in_body(p, &body, &def_inst, v, a)))
+                    .count();
+                let mem_dep = live_outs
+                    .iter()
+                    .filter(|&&v| mem_vals.iter().any(|&m| depends_on_in_body(p, &body, &def_inst, v, m)))
+                    .count();
+                let inv_ray = bvh_sites.iter().any(|&(ray_ops, _)| {
+                    resolve_outside(p, header, preheader_idx, &body, &def_block, &def_inst, ray_ops[0], true).is_some()
+                        && (0..3).all(|k| {
+                            resolve_outside(p, header, preheader_idx, &body, &def_block, &def_inst, ray_ops[1 + k], false).is_some()
+                                && resolve_outside(p, header, preheader_idx, &body, &def_block, &def_inst, ray_ops[4 + k], false).is_some()
+                        })
+                });
+                eprintln!(
+                    "hw_bvh_diag: alpha_loop blocks={} bvh_sites={} alpha_writes={} inv_ray={} live_outs={} alpha_dep={} mem_dep={}",
+                    body.len(),
+                    bvh_sites.len(),
+                    alpha_vals.len(),
+                    inv_ray,
+                    live_outs.len(),
+                    alpha_dep,
+                    mem_dep,
+                );
+            }
             skip_reasons.push(reason.into());
             continue;
         }
@@ -1320,5 +1387,30 @@ mod tests {
             let lifted = detect(&p);
             assert!(lifted.by_header.is_empty(), "non-counter v_add_nc_u32 must be rejected");
         });
+    }
+
+    #[test]
+    fn inspect_scarlett_bin_if_env_set() {
+        let Some(path) = std::env::var_os("VICTORY_TEST_SCARLETT_BIN") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read scarlett bin");
+        let container = crate::Container::parse(&bytes).expect("parse dxbc");
+        let dxil = container
+            .part(crate::FourCC::DXIL)
+            .or(container.part(crate::FourCC::ACCC))
+            .expect("DXIL part");
+        let progs = crate::native_programs(dxil.data).expect("native_programs");
+        for (i, np) in progs.iter().enumerate() {
+            let ir = crate::spill::build(np).expect("spill::build");
+            eprintln!("prog[{i}]: blocks={} vgprs={} wave64={}", ir.blocks.len(), ir.vgprs, ir.wave64);
+            with_hw_bvh(true, || {
+                let lifted = detect(&ir);
+                eprintln!("prog[{i}]: lifted={} skipped_blocks={}", lifted.by_header.len(), lifted.skipped.len());
+                for (h, rt) in &lifted.by_header {
+                    eprintln!("  header={h} exit={} outputs={:?}", rt.exit, rt.outputs);
+                }
+            });
+        }
     }
 }

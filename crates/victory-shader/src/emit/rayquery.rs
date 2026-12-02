@@ -20,9 +20,16 @@ pub(crate) mod op {
     pub const COMMIT_NON_OPAQUE_TRIANGLE_HIT: u32 = 182;
     pub const COMMITTED_STATUS: u32 = 184;
     pub const CANDIDATE_TYPE: u32 = 185;
+    pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
     pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
     pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
     pub const COMMITTED_RAY_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_INSTANCE_ID: u32 = 202;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
     pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
     pub const COMMITTED_INSTANCE_ID: u32 = 208;
     pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
@@ -193,9 +200,19 @@ impl Shader {
         ]
     }
 
+    /// Committed hit `InstanceIndex` (`i32`).
+    pub(crate) fn ray_query_committed_instance_index(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::COMMITTED_INSTANCE_INDEX, rq)
+    }
+
     /// Committed hit `InstanceID` (`i32`).
     pub(crate) fn ray_query_committed_instance_id(&mut self, block: usize, rq: V) -> V {
         self.ray_query_state_i32(block, op::COMMITTED_INSTANCE_ID, rq)
+    }
+
+    /// Committed hit `GeometryIndex` (`i32`).
+    pub(crate) fn ray_query_committed_geometry_index(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::COMMITTED_GEOMETRY_INDEX, rq)
     }
 
     /// Committed hit `PrimitiveIndex` (`i32`).
@@ -206,6 +223,49 @@ impl Shader {
     /// Committed hit `FrontFace` (`i1`).
     pub(crate) fn ray_query_committed_front_face(&mut self, block: usize, rq: V) -> V {
         self.ray_query_state_i1(block, op::COMMITTED_TRIANGLE_FRONT_FACE, rq)
+    }
+
+    /// Candidate type (`0 = NON_OPAQUE_TRIANGLE`, `1 = PROCEDURAL_PRIMITIVE`).
+    pub(crate) fn ray_query_candidate_type(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::CANDIDATE_TYPE, rq)
+    }
+
+    /// Candidate triangle ray distance `t` (`f32`).
+    pub(crate) fn ray_query_candidate_t(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_f32(block, op::CANDIDATE_TRIANGLE_RAY_T, rq)
+    }
+
+    /// Candidate triangle barycentrics `(u, v)` (`[f32; 2]`).
+    pub(crate) fn ray_query_candidate_barycentrics(&mut self, block: usize, rq: V) -> [V; 2] {
+        [
+            self.ray_query_state_vec_f32(block, op::CANDIDATE_TRIANGLE_BARYCENTRICS, rq, 0),
+            self.ray_query_state_vec_f32(block, op::CANDIDATE_TRIANGLE_BARYCENTRICS, rq, 1),
+        ]
+    }
+
+    /// Candidate triangle `InstanceIndex` (`i32`).
+    pub(crate) fn ray_query_candidate_instance_index(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::CANDIDATE_INSTANCE_INDEX, rq)
+    }
+
+    /// Candidate triangle `InstanceID` (`i32`).
+    pub(crate) fn ray_query_candidate_instance_id(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::CANDIDATE_INSTANCE_ID, rq)
+    }
+
+    /// Candidate triangle `GeometryIndex` (`i32`).
+    pub(crate) fn ray_query_candidate_geometry_index(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::CANDIDATE_GEOMETRY_INDEX, rq)
+    }
+
+    /// Candidate triangle `PrimitiveIndex` (`i32`).
+    pub(crate) fn ray_query_candidate_primitive_index(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i32(block, op::CANDIDATE_PRIMITIVE_INDEX, rq)
+    }
+
+    /// Candidate triangle `FrontFace` (`i1`).
+    pub(crate) fn ray_query_candidate_front_face(&mut self, block: usize, rq: V) -> V {
+        self.ray_query_state_i1(block, op::CANDIDATE_TRIANGLE_FRONT_FACE, rq)
     }
 }
 
