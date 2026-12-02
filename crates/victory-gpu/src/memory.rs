@@ -149,10 +149,31 @@ fn faults_all() -> usize {
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
-const STRETCH: u64 = 128 << 20;
+const STRETCH_DEFAULT: u64 = 128 << 20;
 const STRETCHES: usize = 1 << 10;
 const STRETCH_TOP: usize = COPIES as usize - 1 - card::LIMIT;
 const CELL: u64 = crate::um::CELL as u64 / PAGE;
+
+/// Size in bytes of each in-place unified-memory stretch (`VICTORY_STRETCH_MB`,
+/// power of two in `128..=1024`, default `128` MiB). Larger stretches (up to
+/// `1024` MiB, safely within `um::CHUNK = 3.75 GiB`) reduce the number of
+/// distinct descriptor slots (`182 -> ~23`) so Wave64 BVH reads stay uniform
+/// across lanes.
+fn stretch_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let Some(mb) = std::env::var("VICTORY_STRETCH_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        else {
+            return STRETCH_DEFAULT;
+        };
+        let clamped = mb.clamp(128, 1024);
+        // Round down to power of two in {128, 256, 512, 1024}.
+        let pow2 = 1u64 << (63 - clamped.leading_zeros());
+        pow2 << 20
+    })
+}
 
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -200,11 +221,12 @@ pub(crate) fn whole(at: usize, len: usize) {
 
 /// The byte of `page` in its stretch's view.
 fn within(page: u64) -> u64 {
+    let s = stretch_bytes();
     let at = page * PAGE;
-    if at < STRETCH {
+    if at < s {
         at - crate::um::CELL as u64
     } else {
-        at % STRETCH
+        at % s
     }
 }
 
@@ -477,8 +499,9 @@ impl Memory {
             return Some(n);
         }
         // (The first stretch starts where unified memory does.)
-        let start = (k as u64 * STRETCH).max(crate::um::CELL as u64);
-        let (buffer, offset) = crate::um::mirror_over(start, STRETCH)?;
+        let s = stretch_bytes();
+        let start = (k as u64 * s).max(crate::um::CELL as u64);
+        let (buffer, offset) = crate::um::mirror_over(start, s)?;
         self.stretches.push((n, buffer, offset));
         self.stretch_made[k] = true;
         Some(n)
@@ -503,7 +526,7 @@ impl Memory {
         if !self.direct(page) {
             return false;
         }
-        let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+        let Some(n) = self.stretch((page * PAGE / stretch_bytes()) as usize) else {
             return false;
         };
         let first = page / CELL * CELL;
@@ -528,7 +551,7 @@ impl Memory {
             if unsafe { self.entry(page).read() } != 0 || !self.direct(page) {
                 continue;
             }
-            let Some(n) = self.stretch((page * PAGE / STRETCH) as usize) else {
+            let Some(n) = self.stretch((page * PAGE / stretch_bytes()) as usize) else {
                 return false;
             };
             fill(self.entry(page), n, within(page));
@@ -1553,9 +1576,10 @@ pub(crate) fn ready(
             && crate::shadow::in_buffer(at, 1).is_none()
             && (in_place() && m.put_in_place(at / PAGE) || m.possible(at / PAGE))
         {
-            let next = (at / STRETCH + 1) * STRETCH;
+            let s = stretch_bytes();
+            let next = (at / s + 1) * s;
             if in_place() && next < at + PACKED && crate::um::covers(next, PAGE) {
-                m.stretch((next / STRETCH) as usize);
+                m.stretch((next / s) as usize);
             }
             // What it needs, as far as it is known now; the rest when the
             // list is submitted ([`Memory::land`]).
@@ -1646,8 +1670,9 @@ pub(crate) fn ready(
     for (i, (_, buffer)) in m.card_pages.iter().enumerate().skip(card_made) {
         heap.raw_uav_at(base + COPIES - i as u32, buffer, 0, PAGE);
     }
+    let s = stretch_bytes();
     for (n, buffer, offset) in m.stretches.iter().skip(stretch_made) {
-        heap.raw_uav_at(base + 1 + *n as u32, buffer, *offset, STRETCH);
+        heap.raw_uav_at(base + 1 + *n as u32, buffer, *offset, s);
     }
     if !m.card_pages.is_empty() {
         list.arena_uses

@@ -39,6 +39,16 @@ pub fn rt_fast_math() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_FAST_MATH").is_some_and(|v| v == "1"))
 }
 
+/// Wave64 uniform-handle fast path for SW-BVH title-memory reads
+/// (`VICTORY_RT_WAVE_UNIFORM=1`, off by default): when every active lane in a
+/// wave resolves to the same descriptor slot (`waveAllTrue(slot == first)`),
+/// loads via a uniform `createHandleFromHeap(..., nonUniform=false)` to bypass
+/// RDNA 4 `NonUniformResourceIndex` waterfall serialization loops.
+pub fn rt_wave_uniform() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_WAVE_UNIFORM").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -64,6 +74,7 @@ enum NodeAt {
         low: V,
         high: V,
         mapped: V,
+        uniform: Option<(V, V)>,
     },
 }
 
@@ -180,13 +191,14 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped, uniform) = self.bvh_memory(low, high, guard);
                 NodeAt::Memory {
                     handle,
                     byte,
                     low,
                     high,
                     mapped,
+                    uniform,
                 }
             }
         };
@@ -365,7 +377,7 @@ impl<'a> Lower<'a> {
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V, Option<(V, V)>) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -382,11 +394,28 @@ impl<'a> Lower<'a> {
             let inside = self.s.m.bin(c, Bin::And, in_low, in_high);
             let outside = self.s.m.i32(0xffff_ff00);
             let at = self.s.m.select(c, inside, at, outside);
-            return (handle, at, inside);
+            return (handle, at, inside, None);
         }
         let (handle, byte) = self.memory(low, high, guard, false);
         let mapped = self.page_there.expect("memory says");
-        (handle, byte, mapped)
+        let uniform = if rt_wave_uniform() {
+            self.last_memory_slot.map(|slot| {
+                let c = self.cur;
+                self.s.flags |= flags::WAVE_OPS;
+                let first_slot =
+                    self.s
+                        .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[slot]);
+                let same = self.s.m.cmp(c, pred::EQ, slot, first_slot);
+                let i1t = self.s.m.type_of(same);
+                let all_same = self
+                    .s
+                    .op(c, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[same]);
+                (all_same, first_slot)
+            })
+        } else {
+            None
+        };
+        (handle, byte, mapped, uniform)
     }
 
     /// Read `count` dwords from the second 64 bytes of a 128-byte node, plus
@@ -403,11 +432,10 @@ impl<'a> Lower<'a> {
                 (words, None)
             }
             NodeAt::Memory {
-                handle,
-                byte,
                 low,
                 high,
                 mapped,
+                ..
             } => {
                 let head = self.cur;
                 let (mask, edge) = (self.s.m.i32(0xffff), self.s.m.i32(0xffc0));
@@ -423,13 +451,13 @@ impl<'a> Lower<'a> {
                     .terminate(head, Term::CondBr(crosses, slow_bb, fast_bb));
 
                 self.cur = fast_bb;
-                let fast_words =
-                    self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 64, count);
-                self.s.m.terminate(fast_bb, Term::Br(join_bb));
+                let fast_words = self.bvh_node_words(at, None, 64, count);
+                let fast_end = self.cur;
+                self.s.m.terminate(fast_end, Term::Br(join_bb));
 
                 self.cur = slow_bb;
                 let (slow_low, slow_high) = self.address_plus(low, high, 64);
-                let (slow_handle, slow_byte, slow_mapped) =
+                let (slow_handle, slow_byte, slow_mapped, _) =
                     self.bvh_memory(slow_low, slow_high, None);
                 let slow_words = self.bvh_node_words(
                     NodeAt::Buffer {
@@ -449,7 +477,7 @@ impl<'a> Lower<'a> {
                     let phi = self.s.m.phi(join_bb, self.s.t.i32);
                     self.s.m.set_phi(
                         phi,
-                        vec![(fast_words[i], fast_bb), (slow_words[i], slow_end)],
+                        vec![(fast_words[i], fast_end), (slow_words[i], slow_end)],
                     );
                     words.push(phi);
                 }
@@ -457,19 +485,22 @@ impl<'a> Lower<'a> {
                 let out_mapped = self.s.m.phi(join_bb, i1t);
                 self.s
                     .m
-                    .set_phi(out_mapped, vec![(mapped, fast_bb), (slow_mapped, slow_end)]);
+                    .set_phi(out_mapped, vec![(mapped, fast_end), (slow_mapped, slow_end)]);
                 (words, Some(out_mapped))
             }
         }
     }
 
-    /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
-    /// (`base` computed, `offset` fixed), read four at a time.
-    fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
+    /// Emit `rawBufferLoad.f32` loads of `count` dwords from `(handle, start_byte + base + offset)`.
+    fn bvh_load_words(
+        &mut self,
+        handle: V,
+        start_byte: V,
+        base: Option<V>,
+        offset: u32,
+        count: u32,
+    ) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let (handle, start_byte) = match at {
-            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
-        };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
             let n = (count - start).min(4);
@@ -498,6 +529,62 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// `count` dwords of 64 bytes of a node from their byte `base` + `offset`
+    /// (`base` computed, `offset` fixed), read four at a time. When
+    /// `VICTORY_RT_WAVE_UNIFORM=1` and every active lane hits the same stretch
+    /// slot, loads through a uniform handle (`nonUniform=false`) to avoid RDNA 4
+    /// waterfall loops. May advance `self.cur`.
+    fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
+        match at {
+            NodeAt::Memory {
+                handle,
+                byte,
+                uniform: Some((all_same, first_slot)),
+                ..
+            } => {
+                let head = self.cur;
+                let (uni_bb, div_bb, join_bb) = (
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                    self.s.m.new_block(),
+                );
+                self.s
+                    .m
+                    .terminate(head, Term::CondBr(all_same, uni_bb, div_bb));
+
+                self.cur = uni_bb;
+                let coherent = if crate::spill::is_spilled(self.x.native) {
+                    0x4000
+                } else {
+                    0
+                };
+                let uni_handle =
+                    self.s
+                        .heap_handle(uni_bb, first_slot, false, (11 | 0x1000 | coherent, 0));
+                let uni_words = self.bvh_load_words(uni_handle, byte, base, offset, count);
+                self.s.m.terminate(uni_bb, Term::Br(join_bb));
+
+                self.cur = div_bb;
+                let div_words = self.bvh_load_words(handle, byte, base, offset, count);
+                self.s.m.terminate(div_bb, Term::Br(join_bb));
+
+                self.cur = join_bb;
+                let mut out = Vec::with_capacity(count as usize);
+                for i in 0..count as usize {
+                    let phi = self.s.m.phi(join_bb, self.s.t.i32);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(uni_words[i], uni_bb), (div_words[i], div_bb)]);
+                    out.push(phi);
+                }
+                out
+            }
+            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => {
+                self.bvh_load_words(handle, byte, base, offset, count)
+            }
+        }
+    }
+
     /// The node's title address, [`bvh::node_address`]: the descriptor's
     /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
     /// `(pointer >> 3) << 6`.
@@ -521,11 +608,12 @@ impl<'a> Lower<'a> {
     /// The box test ([`bvh::boxes`]): four result dwords. Starts in the
     /// current block and leaves `self.cur` at the block it ends in.
     fn bvh_boxes(&mut self, at: NodeAt, kind: V, ray: &Ray, sort: bool) -> [V; 4] {
-        let head = self.cur;
         // Coalesce all 64 bytes of the first half (4 child ptrs + 12 coord dwords)
-        // in `head` before branching on 32-bit vs 16-bit box encoding.
-        let children = self.bvh_node_words(at, None, 0, 4);
-        let first_half = self.bvh_node_words(at, None, 16, 12);
+        // in one `bvh_node_words` call before branching on 32-bit vs 16-bit box encoding.
+        let first_all = self.bvh_node_words(at, None, 0, 16);
+        let children = &first_all[0..4];
+        let first_half = &first_all[4..16];
+        let head = self.cur;
         let k5 = self.s.m.i32(5);
         let wide = self.s.m.cmp(head, pred::EQ, kind, k5);
         let (wide_block, half_block) = (self.s.m.new_block(), self.s.m.new_block());
@@ -536,7 +624,7 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 12 dwords from first half + 12 dwords from second half.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let mut words = first_half.clone();
+        let mut words = first_half.to_vec();
         let (second_words, second_mapped) = self.bvh_second_half_words(at, 12);
         words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
@@ -674,11 +762,11 @@ impl<'a> Lower<'a> {
     /// The triangle test ([`bvh::triangle`] of [`bvh::triangle_vertices`]):
     /// four result dwords, made in the current block.
     fn bvh_triangle(&mut self, at: NodeAt, kind: V, ray: &Ray) -> [V; 4] {
-        let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         // The triangle's byte of the dword at byte 60: which of its
         // vertices barycentric I and J weigh.
         let id = self.bvh_node_words(at, None, 60, 1)[0];
+        let c = self.cur;
         let (k2, k3, k12, k15) = (k(self, 2), k(self, 3), k(self, 12), k(self, 15));
         let shift = self.s.m.bin(c, Bin::Shl, kind, k3);
         let id = self.s.m.bin(c, Bin::LShr, id, shift);
@@ -701,11 +789,13 @@ impl<'a> Lower<'a> {
         let map = self.s.m.select(c, is0, maps[0], map);
         let mut p = Vec::with_capacity(3);
         for n in [first, i, j] {
+            let c = self.cur;
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
             let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
             let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let c = self.cur;
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {
@@ -715,6 +805,7 @@ impl<'a> Lower<'a> {
                 .collect();
             p.push([r[0], r[1], r[2]]);
         }
+        let c = self.cur;
         // The ray's largest axis z, and x and y after it in an order that
         // keeps the winding.
         let fzero = self.s.m.f32(0);
