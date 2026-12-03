@@ -5,8 +5,10 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 
+pub mod bench;
 pub mod config;
 pub mod logging;
+pub mod menu;
 pub mod policy;
 
 pub use config::Config;

@@ -34,6 +34,7 @@ pub mod look;
 mod merge;
 pub mod pixel;
 mod upcopies;
+pub mod visual;
 
 /// The name of the argument clamp's pipeline, by which its passes are
 /// recognised.
@@ -611,6 +612,15 @@ impl Player {
         let folder = find(folder)?;
         let began = Instant::now();
         let frame = Frame::read(&folder.join("frame.bin"))?;
+        Self::from_frame(folder, frame, options, began)
+    }
+
+    fn from_frame(
+        folder: PathBuf,
+        frame: Frame,
+        options: &Options,
+        began: Instant,
+    ) -> Result<Player> {
         let (device, info) = make_device(&frame, options.debug, options.breadcrumbs)?;
         // SAFETY: plain creation and queries.
         let (queue, frequency) = unsafe {

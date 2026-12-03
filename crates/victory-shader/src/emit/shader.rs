@@ -112,6 +112,18 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of four user-data dwords the host computes, for
+/// the ray-tracing node test run by the card's own instruction
+/// (`lower::set_host_bvh`): where the card holds title memory. Dwords 0 and
+/// 1: the card's address of the first title byte it holds, in 256-byte units
+/// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
+/// Dword 3: how many nodes the card holds from that one on (0: none yet).
+pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// The DXIL operation of ours the node test is written as on such a host:
+/// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
+/// extent, origin, direction and inverse direction (ten floats); four
+/// dwords back. The host's shader compiler makes the instruction of it.
+pub const OP_BVH64_INTERSECT_RAY: u32 = 0x5642_4836;
 
 pub const USER_RECORDS: u32 = 0x107;
 pub const RECORDS_SPACE: u32 = 0x40_0000;
@@ -120,7 +132,7 @@ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
 pub const RECORDS_ENTRIES: u32 = 1 << 20;
 pub const RECORDS_SHAPES: u32 = 1 << 22;
-pub const RECORDS_REVISION: u32 = 9;
+pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;

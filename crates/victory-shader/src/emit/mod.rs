@@ -93,6 +93,7 @@ mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 mod lower;
+mod node_probe;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -109,6 +110,8 @@ mod rayquery_tests;
 mod sampler;
 mod shader;
 pub mod shadow_mask;
+pub mod glass_dirt;
+pub mod glass_dither;
 pub mod sick;
 #[cfg(all(test, windows))]
 mod size_tests;
@@ -130,7 +133,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, quad_guard_on, set_host_bvh,
+    set_host_max_wave, set_host_rdna, set_thread_max_wave,
+};
+pub use node_probe::{
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, node_probe,
+    node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use lower::intersect::{rt_fast_math, rt_wave_uniform};
@@ -139,8 +147,9 @@ pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HW_REMAP, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, SLOT_TLAS, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RECORDS,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HW_REMAP, SLOT_MEMORY, SLOT_STRIDES,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
@@ -149,6 +158,30 @@ pub use shader::{
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+
+/// Whether a pixel lane the console kills keeps running (`VICTORY_KILL_CONTINUE=1`; off unless
+/// set). A lane branch whose one side ends the program with no export (a kill: the console clears
+/// the lane's EXEC bit and jumps to `s_endpgm`) becomes a discard of the lanes that take it and a
+/// branch of every lane to the other side. On the console those lanes stay in their quad's
+/// whole-quad mode as helpers, so the quad reads after the kill see values they computed; leaving
+/// the program instead (discard, then return) left their registers to the leftovers of earlier
+/// waves, which the quad reads spread as speckle on glass (a 2x2 screen-door stipple, 2026-11-30).
+/// dxil-spirv lowers the discard to a demote: the lanes run on as helpers, their outputs and stores
+/// dropped. Part of the translation: the shader cache keys on it.
+pub fn kill_continue() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KILL_CONTINUE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_CONTINUE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// A test's choice for [`kill_continue`], for its thread only.
+    pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
@@ -544,6 +577,30 @@ pub(crate) fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    if native.stage == HwStage::Cs {
+        let splits = lower::lane_op_splits(p, st).unwrap_or_default();
+        if !splits.is_empty() {
+            let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+            let halves = native.wave64 && lower::host_max_wave() == 32;
+            match widen(c, native, p, &splits, why) {
+                Ok((shader, wave)) if !(halves && wave == Some(64)) => {
+                    if why {
+                        eprintln!("LANE-OPS {} branches taken wave-wide", splits.len());
+                    }
+                    return Ok(shader);
+                }
+                other => eprintln!(
+                    "victory-shader: lane writes/reads by number kept per lane ({} branches, blocks {splits:?}): {}; lanes the branches leave out lose those writes",
+                    splits.len(),
+                    match &other {
+                        Ok((_, w)) => format!("needs wave {w:?}"),
+                        Err(e) => e.to_string(),
+                    }
+                ),
+            }
+            lower::take_needs();
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -698,7 +755,7 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(c, native, p, &[], crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -734,6 +791,7 @@ fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
+    seed: &[usize],
     why: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
@@ -752,9 +810,20 @@ fn widen(
         }
         _ => return Err(NOT),
     }
-    let mut wide = std::collections::HashSet::new();
+    let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if !seed.is_empty() {
+            let more: Vec<usize> = lower::lane_op_splits(p, &st)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| !wide.contains(b))
+                .collect();
+            if !more.is_empty() {
+                wide.extend(more);
+                continue;
+            }
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
@@ -880,6 +949,8 @@ fn emit_program(
                 && db_shader_control & DEPTH_OR_COVERAGE_EXPORT == 0
     ) && !outputs.iter().any(|out| matches!(out.kind, 14 | 17..=20))
         && blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS;
+    glass_dither::set(glass_dither::applies_to(c.bytes));
+    glass_dirt::set(glass_dirt::applies_to(c.bytes));
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,
@@ -1237,7 +1308,11 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(
+            parse_shader_opt(Some("191")),
+            usual | super::bitcode::opt::DOM_LOADS
+        );
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1856,17 +1931,23 @@ mod tests {
         host.pipeline(&vs, &ps).unwrap();
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
-        // value; ours works with older ones too.)
+        // value; ours works with older ones too.) vkd3d ignores the checksum,
+        // so a wrong digest accepted means the runtime checks neither.
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
-        for digest in [&[0u8; 16][..], &wrong] {
-            let mut other = ps.clone();
-            other.dxil[4..20].copy_from_slice(digest);
-            assert!(
-                host.pipeline(&vs, &other).is_err(),
-                "digest {digest:02x?} accepted"
-            );
+        let mut other = ps.clone();
+        other.dxil[4..20].copy_from_slice(&wrong);
+        if host.pipeline(&vs, &other).is_ok() {
+            eprintln!("the runtime ignores the container hash; checksum check skipped");
+            return;
         }
+        let none = [0u8; 16];
+        let mut other = ps.clone();
+        other.dxil[4..20].copy_from_slice(&none);
+        assert!(
+            host.pipeline(&vs, &other).is_err(),
+            "digest {none:02x?} accepted"
+        );
     }
 
     #[test]
@@ -2028,6 +2109,149 @@ mod tests {
                 lit.len(),
                 bad[0]
             );
+        }
+    }
+
+    /// A pixel the console kills stays in its quad as a helper (`VICTORY_KILL_CONTINUE=1`): the
+    /// glass programs' screen-door kill (`v_cmpx`, `s_andn2` of the live mask, `s_cbranch_scc0` to a
+    /// null export, `s_wqm`), then quad reads of a value made after it. Pixels at x < 1 are
+    /// killed; their right-hand neighbours read their 2x through the quad swizzle, which is there
+    /// only if the killed lanes ran on. (Before the switch they returned and the reads took
+    /// leftover registers, the glass's speckle of 2026-11-30; in a program this small those
+    /// registers happen to hold the right values, so this checks the switch's form, not that bug:
+    /// the replayed kitchen frame did that.)
+    #[test]
+    #[cfg(windows)]
+    fn a_killed_pixel_stays_in_its_quad() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let swizzle = |dst: u32, src: u32, pattern: u32| {
+            [
+                0xD800_0000 | 0x35 << 18 | 0x8000 | pattern,
+                dst << 24 | src,
+            ]
+        };
+        let mut words = vec![
+            // (wave32: the glass programs' wave64 sequence in its 32-bit forms)
+            0xBE92_037E, // s_mov_b32 s18, exec_lo (the live mask)
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo (whole-quad mode, as the console's programs)
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7C28_04F2, // v_cmpx_gt_f32 exec_lo, 1.0, v2 (x < 1: killed)
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0010, // s_cbranch_scc0 kill (no lane left)
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0xBEFC_0380, // s_mov_b32 m0, 0
+            // A value made after the kill: a lane that left never had it.
+            0x060E_0502, // v_add_f32 v7, v2, v2
+        ];
+        words.extend(swizzle(4, 7, 0xB1)); // lanes 1 0 3 2
+        words.extend(swizzle(5, 3, 0x4E)); // lanes 2 3 0 1
+        words.extend(swizzle(6, 2, 0xA0)); // lanes 0 0 2 2
+        words.extend([
+            0x0808_0F04, // v_sub_f32 v4, v4, v7
+            0x080A_0705, // v_sub_f32 v5, v5, v3
+            0x080C_0506, // v_sub_f32 v6, v6, v2
+            0xF800_180F,
+            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0x877E_127E, // s_and_b32 exec_lo, exec_lo, s18
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 8;
+        let out = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let position = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 3,
+            half: false,
+        };
+        let isg1 = container::signature(&[position], true);
+        let osg1 = container::signature(&[out], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        TEST_KILL_CONTINUE.set(Some(true));
+        let ps = emit(&c, &native, &p, &st, &io, &res);
+        TEST_KILL_CONTINUE.set(None);
+        let ps = ps.unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        let ms = triangle_mesh_to(TRIANGLE, 4.0).unwrap();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 1,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            // Column 0 killed: nothing written there; every other texel lit.
+            let lit: Vec<(usize, &[f32; 4])> = texels.iter().enumerate().filter(|t| t.1[2] != 0.0).collect();
+            assert!(lit.iter().all(|(n, _)| n % 16 != 0), "{label}: a killed texel was written");
+            assert_eq!(lit.len(), 16 * 15, "{label}: texels lit");
+            let bad: Vec<_> = lit
+                .iter()
+                .filter(|(n, t)| {
+                    let x = if n % 2 == 0 { 2.0 } else { -2.0 };
+                    let y = if n / 16 % 2 == 0 { 1.0 } else { -1.0 };
+                    (t[0], t[1]) != (x, y)
+                })
+                .collect();
+            assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
         }
     }
 

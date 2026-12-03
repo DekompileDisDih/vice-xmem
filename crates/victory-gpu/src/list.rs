@@ -990,10 +990,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        crate::resource::want_level(src, 0);
         if let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
+            crate::resource::copy_target(dst),
             crate::resource::host_resource(src),
         ) {
+            let to = &to.texture;
             if unlike(dst, src) {
                 return;
             }
@@ -1017,7 +1019,6 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // Depth textures shaders also write: what they wrote, first.
             list.twin_use(dst, false, true);
             list.twin_use(src, false, false);
-            crate::texture::host_written(dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1030,12 +1031,16 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
+            list.note_gpu_written(dst, None);
+            crate::texture::host_written(dst);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // As for a region copy: every level.
+            twin_copies(list, dst, None);
             #[cfg(feature = "diagnostics")]
             crate::capture::trace(list, &[dst as usize], &[], "after-copy");
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -1088,7 +1093,7 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(to) = crate::resource::copy_target(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels into a
             // host buffer of ours; once it has run they go to the title's
             // buffer (`HostList::defer_read_back`). The title reads two tiny
@@ -1124,6 +1129,15 @@ extern "system" fn copy_texture_region(
             }
             return;
         };
+        if dst.kind == FOOTPRINT {
+            return;
+        }
+        let Some(dst_sub) =
+            crate::resource::host_subresource(dst.resource, &to, dst.footprint.offset as u32)
+        else {
+            return;
+        };
+        let to = &to.texture;
         if unlike(dst.resource, src.resource) {
             return;
         }
@@ -1163,17 +1177,17 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
+            let Some((texture, src_sub)) =
+                source_subresource(src.resource, src.footprint.offset as u32)
+            else {
                 return;
             };
+            let texture = &texture.texture;
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            same = texture.as_raw() == to.as_raw() && src_sub == dst_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1182,6 +1196,11 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            from.footprint.offset = u64::from(src_sub);
+        }
+        if same {
+            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1216,14 +1235,12 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, dst.resource, COPY_SOURCE);
             }
         }
+        list.note_gpu_written(dst.resource, Some(dst_sub));
         crate::texture::host_written(dst.resource);
-        if same {
-            SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1261,11 +1278,61 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // The views placed over the destination have textures of their own:
+        // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
+        twin_copies(list, dst.resource, Some(dst_sub));
         #[cfg(feature = "diagnostics")]
         crate::capture::trace(list, &[dst.resource as usize], &[], "after-copy");
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+#[cfg(windows)]
+fn source_subresource(
+    this: This,
+    sub: u32,
+) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
+    let copy = crate::resource::host_copy(this)?;
+    if let Some(index) = crate::resource::host_subresource(this, &copy, sub) {
+        return Some((copy, index));
+    }
+    crate::resource::want_level(this, 0);
+    let copy = crate::resource::host_copy(this)?;
+    let index = crate::resource::host_subresource(this, &copy, sub)?;
+    Some((copy, index))
+}
+
+/// After `list` copied into title texture `dst` (subresource `sub` of its
+/// host copy, or every one): the same goes into the textures of the views
+/// placed over it ([`crate::resource::placed_twins`],
+/// `VICTORY_PLACED_COPIED`; nothing without the switch). The first ones are
+/// said.
+#[cfg(windows)]
+fn twin_copies(list: &crate::host::HostList, dst: This, sub: Option<u32>) {
+    // (As a draw's read of the view leaves it: `crate::draw` `readable`.)
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    for (twin, levels) in crate::resource::placed_twins(dst) {
+        let copied = crate::texture::twin_copy(list, twin.this(), levels, dst, sub);
+        if copied {
+            ensure_state(list, twin.this(), SHADER_RESOURCE);
+        }
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            let shape = crate::resource::texture_memory(dst).map(|(_, d)| d.shape());
+            tracing::info!(
+                texture = ?dst,
+                view = ?twin.this(),
+                subresource = ?sub,
+                shape = ?shape,
+                view_levels = levels,
+                copied,
+                copies = n,
+                "a copy into a title texture goes into the view placed over it too (VICTORY_PLACED_COPIED)"
+            );
+        }
+    }
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1297,7 +1364,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
         .ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (texture, src_sub) = source_subresource(src.resource, src.footprint.offset as u32)
+        .ok_or("no host texture subresource")?;
+    let texture = &texture.texture;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1308,6 +1377,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1360,10 +1430,11 @@ extern "system" fn resolve(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+        && let (Some(to), Some((from, src_sub))) = (
+            crate::resource::copy_target(dst),
+            source_subresource(src, src_sub),
         )
+        && let Some(dst_sub) = crate::resource::host_subresource(dst, &to, dst_sub)
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
@@ -1373,35 +1444,46 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src) || (to.texture.as_raw() == from.texture.as_raw() && dst_sub == src_sub)
+        {
             return;
         }
+        let (to, from) = (&to.texture, &from.texture);
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
-        crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
+        let resolved = unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) {
                 a.Format
             } else {
                 DXGI_FORMAT(format as i32)
             };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            let dimensions = |d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+                              sub: u32| {
+                let mip = sub % u32::from(d.MipLevels.max(1));
+                (
+                    d.Width.checked_shr(mip).unwrap_or(0).max(1),
+                    d.Height.checked_shr(mip).unwrap_or(0).max(1),
+                )
+            };
+            let (a, b) = (dimensions(&a, dst_sub), dimensions(&b, src_sub));
+            if a == b {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                true
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: a.0.min(b.0) as i32,
+                    bottom: a.1.min(b.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
@@ -1414,7 +1496,15 @@ extern "system" fn resolve(
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
+                true
+            } else {
+                false
             }
+        };
+        if resolved {
+            list.note_gpu_written(dst, Some(dst_sub));
+            crate::texture::host_written(dst);
+            twin_copies(list, dst, Some(dst_sub));
         }
     }
     #[cfg(not(windows))]
@@ -1458,7 +1548,12 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("clear target {:?} to {color:?} rects {count}", record.resource));
+        list.note_op(|| {
+            format!(
+                "clear target {:?} to {color:?} rects {count}",
+                record.resource
+            )
+        });
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -1472,6 +1567,10 @@ extern "system" fn clear_rtv(
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
+        // A clear writes the target too: the phone camera's photo may only be
+        // cleared before a copy or a draw, and its pixels must reach title
+        // memory all the same.
+        list.render_target_written(record.resource);
         #[cfg(feature = "diagnostics")]
         crate::capture::trace(list, &[record.resource as usize], &[], "after-clear");
     }

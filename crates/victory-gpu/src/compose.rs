@@ -31,11 +31,18 @@ float4 ps(V v) : SV_Target {
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
+// The interface plane alone, scaled, its premultiplied alpha kept: for frame
+// generation, which composes it over every frame itself.
+[RootSignature(RS)]
+float4 plane(V v) : SV_Target {
+    return over.SampleLevel(smooth_, v.uv, 0);
+}
 "#;
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    plane: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -68,9 +75,10 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (vs, ps) = (
+        let (vs, ps, plane) = (
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
+            compile(s!("plane"), s!("ps_5_1"))?,
         );
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
@@ -105,9 +113,12 @@ impl Composer {
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
             let pso = device.CreateGraphicsPipelineState(&desc)?;
+            desc.PS = code(&plane);
+            let plane = device.CreateGraphicsPipelineState(&desc)?;
             Ok(Composer {
                 root,
                 pso,
+                plane,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -118,6 +129,11 @@ impl Composer {
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
     /// chain may have several outstanding presents; the slot is selected by
     /// the completion fence, and its descriptors are only overwritten on reuse.
+    ///
+    /// The planes go into `rect` (left, top, width, height) of `back`, a
+    /// render target of `back_size`; outside it is black (the bars of
+    /// [`crate::pillarbox`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -125,7 +141,44 @@ impl Composer {
         list: &ID3D12GraphicsCommandList,
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
-        (width, height): (u32, u32),
+        back_size: (u32, u32),
+        rect: (u32, u32, u32, u32),
+    ) -> windows::core::Result<()> {
+        let pso = self.pso.clone();
+        let black = [0.0, 0.0, 0.0, 1.0];
+        self.draw(host, slot, list, &pso, planes, (back, back_size), rect, black)
+    }
+
+    /// `plane` (pixel-shader readable) scaled into `rect` of `target` (a
+    /// render target of `size`), alpha and all, transparent around it. Uses
+    /// `slot`'s views like [`record`](Self::record).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resample(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        plane: (&ID3D12Resource, DXGI_FORMAT),
+        target: &ID3D12Resource,
+        size: (u32, u32),
+        rect: (u32, u32, u32, u32),
+    ) -> windows::core::Result<()> {
+        let pso = self.plane.clone();
+        let clear = [0.0; 4];
+        self.draw(host, slot, list, &pso, [plane, plane], (target, size), rect, clear)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        host: &Host,
+        slot: usize,
+        list: &ID3D12GraphicsCommandList,
+        pso: &ID3D12PipelineState,
+        planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
+        (back, (back_width, back_height)): (&ID3D12Resource, (u32, u32)),
+        (left, top, width, height): (u32, u32, u32, u32),
+        around: [f32; 4],
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -166,25 +219,30 @@ impl Composer {
                     .CreateShaderResourceView(Some(plane.0), Some(&desc), at);
             }
             let rtv = host.rtv(Some(back), None);
+            if (left, top, width, height) != (0, 0, back_width, back_height) {
+                list.ClearRenderTargetView(rtv, &around, None);
+            }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            list.SetPipelineState(pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
             list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: left as f32,
+                TopLeftY: top as f32,
                 Width: width as f32,
                 Height: height as f32,
+                MinDepth: 0.0,
                 MaxDepth: 1.0,
-                ..Default::default()
             }]);
             list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
-                left: 0,
-                top: 0,
-                right: width as i32,
-                bottom: height as i32,
+                left: left as i32,
+                top: top as i32,
+                right: (left + width) as i32,
+                bottom: (top + height) as i32,
             }]);
             list.DrawInstanced(3, 1, 0, 0);
         }
@@ -295,6 +353,7 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
+                    (0, 0, 3, 1),
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(

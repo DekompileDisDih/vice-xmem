@@ -1098,6 +1098,8 @@ fn fspx_records(
 // located by data. Only what was checked over the dump is read; the rest is refused.
 // ---------------------------------------------------------------------------------------------
 
+mod triangle;
+
 /// FSPX version 2 (ours): one stage of a 0x1c8 pipeline, entries kinds 6 (code), 7 (metadata of
 /// the 0x1c8 form, [`GRAPHICS_META_RECORDS`]) and [`FSPX_GRAPHICS_REGS`].
 pub const FSPX_GRAPHICS_VERSION: u32 = 2;
@@ -1168,7 +1170,7 @@ pub mod header {
 /// The same for a primitive shader (NGG) + pixel shader pipeline, located over the dump's 7,132
 /// (`p4_gfx.rs --fields --primitive`): the pixel shader's registers lie 0x54 bytes later than in
 /// [`header`] (but its `RSRC1`, at the same place), the primitive shader's in place of the VS's.
-/// Not read by [`graphics_stages`] yet, which refuses a primitive shader.
+/// Also used when lowering the fixed procedural triangle family.
 pub mod primitive_header {
     /// The primitive shader's `SPI_SHADER_PGM_RSRC1` (VGPRS against its code: never fewer).
     pub const RSRC1: usize = 0x060;
@@ -1220,9 +1222,8 @@ fn refused(what: &'static str) -> ShaderError {
 /// has them; with them the stages' heaps are placed as 0x218's ([`fspx_program`]), without them
 /// a stage that reads a heap is refused by the translator.
 ///
-/// Refused: a primitive shader (NGG, the merged ES/GS stage: the translator takes no merged stage
-/// yet); a VS whose code does not show its wave size (the header's bit for it is not located: every
-/// VS that shows it is wave64, so none can be told apart); a VS exporting `pos3`, or distances
+/// Primitive stages are restricted to direct procedural triangle draws. A VS must show its wave
+/// size in code (the corresponding header bit is unknown). Also refused: a VS exporting `pos3`, or distances
 /// other than clip distances 0 to c - 1 then cull distances c to m - 1 (`PA_CL_VS_OUT_CNTL`), or the
 /// misc vector (point size, layer, viewport: none of the dump's).
 pub fn graphics_stages(
@@ -1232,10 +1233,24 @@ pub fn graphics_stages(
     vs: Option<GraphicsPieces>,
     primitive: Option<GraphicsPieces>,
 ) -> Result<(GraphicsStage, Option<GraphicsStage>), ShaderError> {
-    if primitive.is_some() {
-        return Err(refused("a 0x1c8 primitive shader (NGG: a merged stage)"));
-    }
-    let vs = vs.ok_or(refused("a 0x1c8 pipeline without a vertex shader"))?;
+    let vertex = match (vs, primitive) {
+        (None, Some(p)) => triangle::triangle_primitive(header, p)?,
+        (Some(v), None) => vertex_stage(header, root_flags, v)?,
+        _ => {
+            return Err(refused(
+                "a 0x1c8 pipeline without a single vertex or primitive stage",
+            ));
+        }
+    };
+    let pixel = pixel_stage(header, root_flags, ps, primitive.is_some())?;
+    Ok((vertex, pixel))
+}
+
+fn vertex_stage(
+    header: &[u8],
+    root_flags: Option<u32>,
+    vs: GraphicsPieces,
+) -> Result<GraphicsStage, ShaderError> {
     let h = |at: usize| u32_at(header, at);
     // VS: its code, cut to the length its metadata gives, and its wave as its code shows it.
     let (vs_code, vs_meta) = graphics_code(vs)?;
@@ -1278,9 +1293,28 @@ pub fn graphics_stages(
         h(header::VS_RSRC2)?,
         clip,
     ];
-    let vertex = GraphicsStage {
+    Ok(GraphicsStage {
         stage: HwStage::Vs,
         fspx: graphics_fspx(vs_code, vs_meta, &regs, root_flags),
+    })
+}
+
+fn pixel_stage(
+    header: &[u8],
+    root_flags: Option<u32>,
+    ps: Option<GraphicsPieces>,
+    primitive: bool,
+) -> Result<Option<GraphicsStage>, ShaderError> {
+    let h = |at| {
+        let shifted = primitive && at != header::PS_RSRC1 && at != header::PS_RSRC2;
+        u32_at(
+            header,
+            if shifted {
+                at + primitive_header::STATE_SHIFT
+            } else {
+                at
+            },
+        )
     };
     let pixel = match ps {
         None => None,
@@ -1342,7 +1376,7 @@ pub fn graphics_stages(
             })
         }
     };
-    Ok((vertex, pixel))
+    Ok(pixel)
 }
 
 /// The render state of a 0x1c8 pipeline, as its header holds it ([`header`]; 0x54 later in a
@@ -2590,6 +2624,44 @@ mod graphics_tests {
             h[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         h
+    }
+
+    #[test]
+    fn procedural_triangle_requires_known_allocation_connectivity_and_inputs() {
+        let base: [u32; 14] = [
+            0xbefc03ff, 0x1003, 0xbf900009, // fixed allocation
+            0x7e1202ff, 0x00200400, // v9 = (0,1,2)
+            0xf8000941, 9, // exp prim v9
+            0x7e020280, 0x7e040280, 0x7e060280, 0x7e0802f2, 0xf80008cf, 0x04030201, 0xbf810000,
+        ];
+        let header = header(&[
+            (primitive_header::POS_FORMAT, 4),
+            (primitive_header::VS_OUT_CONFIG, 128),
+        ]);
+        let meta = meta(base.len() as u32);
+        for (change, valid) in [
+            (None, true),
+            (Some((1, 0x1004)), false),     // four vertices
+            (Some((4, 0x80200400)), false), // primitive cull
+            (Some((6, 8)), false),          // export of another register
+            (Some((7, 0x7e020301)), false), // read of undefined v1
+            (Some((7, 0xbf820000)), false), // control flow
+        ] {
+            let mut words = base;
+            if let Some((at, word)) = change {
+                words[at] = word;
+            }
+            let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let prim = GraphicsPieces {
+                code: &code,
+                meta: &meta,
+            };
+            assert_eq!(
+                graphics_stages(&header, None, None, None, Some(prim)).is_ok(),
+                valid,
+                "{change:?}"
+            );
+        }
     }
 
     #[test]

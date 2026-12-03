@@ -33,6 +33,12 @@
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
+//!
+//! Transparent surfaces and particles take their light from a volume the
+//! title's rays fill (`CS_SpatialFilterAlpha`, 32x16x64): without them it
+//! holds the sky's light everywhere, and the dust and smoke of a room show
+//! as white specks and a pale veil. `VICTORY_AMBIENT_ALPHA` bounds that
+//! volume as the air's, right after the program that writes it.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -51,6 +57,10 @@ pub(crate) enum Role {
     /// Adds the lamps' light to what the air scatters (the last program
     /// that writes that volume before it is summed up along the view).
     Air,
+    /// Filters the light transparent surfaces and particles get, a volume
+    /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
+    /// it; `VICTORY_AMBIENT_ALPHA`).
+    Alpha,
     Miss,
     ScreenHits,
     /// Clamps opaque temporal reflection history (`CS_UpdateHistory`).
@@ -111,6 +121,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
         Some(Role::ReflectedAlpha)
     } else if has(b"CS_UpdateHistory") {
@@ -130,6 +142,9 @@ pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
+/// Where `CS_SpatialFilterAlpha` writes the light of transparent surfaces and
+/// particles (a volume of R11G11B10).
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const HIT_LIGHT: (u8, u32) = (1, 128);
 pub(crate) const HIT_DEPTH: (u8, u32) = (0, 448);
@@ -185,15 +200,15 @@ pub(crate) struct Band {
     level: f32,
 }
 
+fn rt_band_from(asked: Option<&str>) -> Option<Band> {
+    parse_band(asked?)
+}
+
 pub(crate) fn rt_band() -> Option<Band> {
     static SET: OnceLock<Option<Band>> = OnceLock::new();
     *SET.get_or_init(|| {
-        let asked = std::env::var("VICTORY_AMBIENT_RT").ok().or_else(|| {
-            std::env::var_os("VICTORY_BVH_BUILDER")
-                .is_some_and(|v| v == "1")
-                .then(|| "0.7,1.5".to_owned())
-        });
-        let band = parse_band(&asked?)?;
+        let asked = std::env::var("VICTORY_AMBIENT_RT").ok();
+        let band = rt_band_from(asked.as_deref())?;
         tracing::info!(
             least = band.least,
             most = band.most,
@@ -258,6 +273,35 @@ fn air() -> f32 {
             .filter(|v: &f32| v.is_finite() && *v > 0.0)
             .unwrap_or(0.0)
     })
+}
+
+/// The most light transparent surfaces and particles get from their volume,
+/// as a multiple of the light around (`VICTORY_AMBIENT_ALPHA=<multiple>`;
+/// unset: 1, on; 0: what the title has; [`Role::Alpha`]).
+///
+/// The title keeps that light in a volume before the eye (32x16 cells, 64
+/// deep) from rays of its own (`CS_GatherAlphaVBuffer`, `CS_ShadeAlpha`, then
+/// a variance and a spatial filter). Without the structures its rays find the
+/// sky from everywhere, and the dust and smoke in a room's air are lit as
+/// under the open sky: white specks and a pale veil over the picture (the
+/// bar interiors, RX 6800 XT, Series X; gone with the bound at 1 and at 4).
+/// Under the sky the light around is of the sky's order and the bound changes
+/// nothing seen.
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
+        alpha_from(&set)
+    })
+}
+
+/// [`alpha`] from its setting: a finite multiple over 0, else 0 (off).
+fn alpha_from(set: &str) -> f32 {
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 fn reflect_cap() -> f32 {
@@ -910,6 +954,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     if matches!(role, Role::Reflected | Role::ReflectedIn)
         && (constant > 0.0 || reflect_cap() == 0.0)
     {
@@ -955,6 +1002,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[15] = least.to_bits();
     let cap_val = match role {
         Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => reflect_cap(),
+        Role::Alpha => alpha(),
         _ => air(),
     };
     words[10] = cap_val.to_bits();
@@ -998,7 +1046,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 );
             }
             Role::ScreenHits => unreachable!(),
-            Role::Air => run(
+            Role::Air | Role::Alpha => run(
                 &pass.air,
                 views.size[0].div_ceil(8),
                 views.size[1].div_ceil(8),
@@ -1077,7 +1125,30 @@ mod tests {
             })
         );
         assert_eq!(parse_band(""), None);
+        assert_eq!(parse_band("0"), None);
         assert_eq!(parse_band("x,1"), None);
+        assert_eq!(rt_band_from(None), None);
+        assert_eq!(rt_band_from(Some("0")), None);
+        assert_eq!(
+            rt_band_from(Some("0.7,1.5")),
+            Some(Band {
+                least: 0.7,
+                most: 1.5,
+                level: 0.8
+            })
+        );
+    }
+
+    #[test]
+    fn alpha_setting() {
+        assert_eq!(alpha_from(""), 0.0);
+        assert_eq!(alpha_from("0"), 0.0);
+        assert_eq!(alpha_from("-1"), 0.0);
+        assert_eq!(alpha_from("nan"), 0.0);
+        assert_eq!(alpha_from("inf"), 0.0);
+        assert_eq!(alpha_from("off"), 0.0);
+        assert_eq!(alpha_from(" 1 "), 1.0);
+        assert_eq!(alpha_from("0.75"), 0.75);
     }
 
     #[test]
@@ -1094,6 +1165,11 @@ mod tests {
             role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"),
             Some(Role::Air)
         );
+        assert_eq!(
+            role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."),
+            Some(Role::Alpha)
+        );
+        assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
 

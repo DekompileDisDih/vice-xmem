@@ -255,14 +255,27 @@ impl Player {
 
     /// Says which commands change the texels under points of the picture.
     pub fn pixel(&mut self, o: &Options, p: &Pixels, say: &mut dyn FnMut(String)) -> Result<()> {
+        self.pixel_events(o, p, say, None)
+    }
+
+    pub(super) fn pixel_events(
+        &mut self,
+        o: &Options,
+        p: &Pixels,
+        say: &mut dyn FnMut(String),
+        mut change: Option<&mut dyn FnMut((u32, u32), &str)>,
+    ) -> Result<()> {
         let picture = self.picture_size().context("no picture was presented")?;
         self.set_merging(o.merge)?;
         let mut report = Report::default();
         let submits = self.edited(o, &mut report, &[]);
         let counts = self.counts_of(o, p, &submits)?;
         let mut samples: Vec<Sample> = Vec::new();
-        let made = self.sampled(p, &submits, picture, &counts, &mut samples)?;
+        let made = self.sampled(p, &submits, picture, &counts, &mut samples, change.is_some())?;
         let bytes = self.probed(o, &made, samples.len() as u64 * ROOM)?;
+        if samples.len() >= MOST {
+            say("Pixel sample limit reached; command history may be incomplete.".into());
+        }
         say(format!(
             "{} texels taken; picture {}x{}; points {:?}",
             samples.len(),
@@ -273,6 +286,8 @@ impl Player {
         report.notes.drain(..).for_each(&mut *say);
         let mut last: HashMap<(u32, u32, (u32, u32), usize), Vec<u8>> = HashMap::new();
         let mut said = None;
+        let mut command = String::new();
+        let mut changes = 0;
         for (i, s) in samples.iter().enumerate() {
             let t = &s.spot;
             let n = texel_bytes(t.format).max(1);
@@ -311,10 +326,18 @@ impl Player {
                     NONE => String::new(),
                     pso => format!(" of {pso} {}", self.pipeline_name(pso)),
                 };
-                say(format!("{}:{}{part} {}{of}", s.list, s.command, s.what));
+                command = format!("{}:{}{part} {}{of}", s.list, s.command, s.what);
+                say(command.clone());
             }
             let was = was.map_or("?".to_owned(), |w| texel_text(t.format, &w));
             say(format!("{spot} {was} -> {now}"));
+            if let Some(notify) = change.as_mut() {
+                notify((t.x, t.y), &command);
+            }
+            changes += 1;
+        }
+        if change.is_some() {
+            say(format!("{changes} observed texel changes across the sampled commands."));
         }
         Ok(())
     }
@@ -589,6 +612,7 @@ impl Player {
         picture: (u32, u32),
         counts: &HashMap<(u32, u32), u32>,
         samples: &mut Vec<Sample>,
+        before_each: bool,
     ) -> Result<Vec<Vec<Vec<Cmd>>>> {
         let strides: HashMap<u32, u32> = self
             .frame
@@ -740,10 +764,10 @@ impl Player {
                             what,
                         }));
                     };
-                    // What was not seen before this command, as it is now.
+                    // For exact attribution also sample known spots before each command.
                     let new: Vec<Spot> = spots
                         .iter()
-                        .filter(|s| known.insert(**s))
+                        .filter(|s| before_each || known.insert(**s))
                         .copied()
                         .collect();
                     if !new.is_empty() {

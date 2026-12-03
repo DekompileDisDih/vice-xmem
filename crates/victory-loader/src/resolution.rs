@@ -37,8 +37,19 @@
 //!   the title divided by it (+0x28f03e8) 49 s in.
 //! - **Upscaler.** `VICTORY_UPSCALER=<kind>` makes the picker return
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
+//! - **Interface plane.** The title lays its interface out one to one on a
+//!   3840x2160 canvas: at a 2560x1440 output it is half again too large and
+//!   overlaps itself, at 1920x1080 twice. `VICTORY_UI_PLANE=3840x2160` gives
+//!   it the plane of its own it has on Series S: drawn at that size, presented
+//!   as a second plane and composed over the scene (`victory_gpu::compose`),
+//!   while the scene stays at the output size. See [`DEFAULTS`].
 
 use crate::frame_rate::Patched;
+
+#[cfg(any(windows, test))]
+mod ui_plane;
+#[cfg(any(windows, test))]
+mod viewbox;
 
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub(crate) const MODES: [(u32, u32); 5] = [
@@ -65,7 +76,9 @@ pub(crate) fn asked_output() -> Option<(u32, u32)> {
     size
 }
 
-pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
+/// `<w>x<h>` if it is one of the title's modes (1280x720, 1664x936,
+/// 1920x1080, 2560x1440, 3840x2160).
+pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
     let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
     MODES.contains(&size).then_some(size)
@@ -171,6 +184,60 @@ pub(crate) fn pool_check_code() -> Vec<u8> {
     c
 }
 
+fn output_patches(w: u32, h: u32) -> impl Iterator<Item = (&'static Site, Vec<u8>)> {
+    std::iter::once((&OUTPUT, output_code(w, h)))
+        .chain(((w, h) != (3840, 2160)).then(|| (&POOL_CHECK, pool_check_code())))
+}
+
+/// The interface plane's patches, when the switches ask for it and the size
+/// has a code: the scene stays at `w x h`, the interface goes to 3840x2160.
+fn ui_plane_patches(w: u32, h: u32) -> Option<Vec<(&'static Site, Vec<u8>)>> {
+    if !ui_plane::requested(
+        (w, h),
+        std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+        std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+        std::env::var_os("VICTORY_PLANES").as_deref(),
+    ) {
+        return None;
+    }
+    let code = ui_plane::output_code(w, h)?;
+    Some(vec![
+        (&POOL_CHECK, pool_check_code()),
+        (&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec()),
+        (&OUTPUT, code),
+    ])
+}
+
+/// Applies the output patches to a prepared image before it is mapped.
+pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    anyhow::ensure!(
+        MODES.contains(&(w, h)),
+        "Unsupported title output size {w}x{h}"
+    );
+    // The FSR path takes this one instead of `apply_asked`; the interface
+    // plane has to come with it, or the HUD keeps its 4K proportions.
+    let patches: Vec<(&'static Site, Vec<u8>)> = match ui_plane_patches(w, h) {
+        Some(ui) => ui,
+        None => output_patches(w, h).collect(),
+    };
+    for (site, code) in patches {
+        let start = image
+            .info
+            .rva_to_file_offset(site.at as u32)
+            .with_context(|| format!("Missing patch site for {}", site.what))?
+            as usize;
+        let bytes = image
+            .bytes
+            .get_mut(start..start + site.bytes.len())
+            .with_context(|| format!("Incomplete patch site for {}", site.what))?;
+        anyhow::ensure!(bytes == site.bytes, "Unexpected bytes for {}", site.what);
+        bytes[..code.len()].copy_from_slice(&code);
+    }
+    Ok(())
+}
+
 /// The title's own upscaler, its method +0x28f1e70: `mov dword [rcx+90h],
 /// 2/3` (the scale +0x7e9440 renders at).
 pub(crate) const OWN_SCALE: Site = Site {
@@ -208,6 +275,124 @@ pub(crate) const PICKER: Site = Site {
         0x28, 0xc3,
     ],
 };
+
+/// The settings' defaults, +0x5b37a20 (only from +0x5b37870, which builds
+/// the live settings before the device is made): `mov rax, 1080 << 32 |
+/// 1920 ; mov [rcx+204h], rax ; ret`.
+///
+/// The title's interface is laid out one to one on a 3840x2160 canvas: drawn
+/// on the screen at 2560x1440 it is half again too large, at 1920x1080 twice
+/// (at 3840x2160 it is right). Its settings have an
+/// interface plane of its own (`video/uiOverlay`, `video/uiResolution` at
+/// +0x1e8/+0x1ec/+0x1f0; the device's copy at +0xa9438ec..+0xa9438f4 by
+/// +0x1e0fb30, the interface size cache +0x92d7924 by +0x1de4030), made
+/// beside the back buffers by +0x5eb2590 and presented as a second plane
+/// (as on Series S, whose back buffer pool is sized for a 4K one). Its
+/// settings file does not set them for the device: they are its defaults'.
+pub(crate) const DEFAULTS: Site = Site {
+    at: 0x5b37a20,
+    what: "the settings' defaults (interface plane)",
+    bytes: &[
+        0x48, 0xb8, 0x80, 0x07, 0x00, 0x00, 0x38, 0x04, 0x00,
+        0x00, // mov rax, 1080 << 32 | 1920
+        0x48, 0x89, 0x81, 0x04, 0x02, 0x00, 0x00, // mov [rcx+204h], rax
+        0xc3, // ret
+    ],
+};
+
+/// +0x247ad45 in +0x247ad10: the back buffers' pool, `mov eax, 82 MB ; mov
+/// ecx, 64 MB` (and `cmovne rcx, rax` on Series S). The interface planes
+/// are made in it too (+0x5eb2590, first).
+pub(crate) const POOL_SIZE: Site = Site {
+    at: 0x247ad4a,
+    what: "the back buffers' pool size",
+    bytes: &[0xb9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 4000000h
+};
+
+/// `VICTORY_UI_PLANE=<w>x<h>`: the title draws its interface on a plane of
+/// that size (3840x2160 is what it is laid out for), composed over the scene.
+/// `None` if unset or not one of the title's modes (said why).
+pub(crate) fn asked_ui_plane() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_UI_PLANE").ok()?;
+    let size = parse_output(&spec);
+    if size.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_UI_PLANE={spec}: expected one of the title's modes, e.g. 3840x2160"
+        );
+    }
+    size
+}
+
+/// A plane of `width` x `height` four-byte texels, in whole 64 KiB pages.
+fn plane_bytes(width: u32, height: u32) -> u64 {
+    (u64::from(width) * u64::from(height) * 4).div_ceil(0x10000) * 0x10000
+}
+
+/// The pool for two back buffers of `output` and two interface planes of
+/// `plane` (triple buffering off, as the settings have it), 16 MiB to spare,
+/// in 16 MiB steps; never below the title's own 64 MiB.
+pub(crate) fn pool_size(output: (u32, u32), plane: (u32, u32)) -> u32 {
+    let need = 2 * plane_bytes(output.0, output.1) + 2 * plane_bytes(plane.0, plane.1) + (16 << 20);
+    (need.div_ceil(16 << 20) * (16 << 20)).max(64 << 20) as u32
+}
+
+/// What goes at [`POOL_SIZE`]: `mov ecx, size`.
+pub(crate) fn pool_size_code(size: u32) -> Vec<u8> {
+    let mut c = vec![0xb9];
+    c.extend(size.to_le_bytes());
+    c
+}
+
+/// The defaults with an interface plane: the title's two stores, then
+/// `uiResolution` and `uiOverlay` (rcx: the settings). Run from a page of
+/// our own ([`defaults_code`] jumps to it).
+pub(crate) fn defaults_stub(width: u32, height: u32) -> Vec<u8> {
+    let mut c = DEFAULTS.bytes[..17].to_vec(); // the title's default size stored
+    c.extend([0x48, 0xb8]); // mov rax, height << 32 | width
+    c.extend((u64::from(height) << 32 | u64::from(width)).to_le_bytes());
+    c.extend([0x48, 0x89, 0x81, 0xec, 0x01, 0x00, 0x00]); // mov [rcx+1ech], rax
+    c.extend([0xc6, 0x81, 0xe8, 0x01, 0x00, 0x00, 0x01]); // mov byte [rcx+1e8h], 1
+    c.push(0xc3);
+    c
+}
+
+/// What goes at [`DEFAULTS`]: `mov rax, stub ; jmp rax`, the rest `int3`.
+pub(crate) fn defaults_code(stub: u64) -> Vec<u8> {
+    let mut c = vec![0x48, 0xb8];
+    c.extend(stub.to_le_bytes());
+    c.extend([0xff, 0xe0]);
+    c.resize(DEFAULTS.bytes.len(), 0xcc);
+    c
+}
+
+/// A page of our own, read and run only, holding `code`; kept for the run.
+#[cfg(windows)]
+fn code_page(code: &[u8]) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: a fresh page of our own; written, then made read-and-run.
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        if page.is_null() || code.len() > 0x1000 {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+        let mut old = 0;
+        if VirtualProtect(page, 0x1000, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return None;
+        }
+        FlushInstructionCache(GetCurrentProcess(), page, 0x1000);
+        Some(page as u64)
+    }
+}
 
 /// `rel32` from the end of an instruction at image offset `next` to `to`.
 fn rel(to: usize, next: usize) -> [u8; 4] {
@@ -295,7 +480,7 @@ pub(crate) unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 #[cfg(windows)]
 pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if code.len() > site.bytes.len() {
         return Patched::Failed("replacement longer than the bytes compared");
@@ -330,9 +515,37 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
+        // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
+        // its own 3840x2160 plane over the scene, as Series S draws it, so the
+        // HUD keeps its 4K proportions instead of growing with fewer lines.
+        let split_code = ui_plane::requested(
+            (w, h),
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        )
+        .then(|| ui_plane::output_code(w, h))
+        .flatten()
+        .filter(|_| unsafe {
+            [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
+                .iter()
+                .all(|site| matches(base, size, site) == Patched::Done)
+        });
+        if let Some(code) = split_code {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((
+                &ui_plane::POOL,
+                ui_plane::SPLIT_POOL.to_vec(),
+                value.clone(),
+            ));
+            asked.push((&OUTPUT, code, value));
+        } else {
+            asked.extend(output_patches(w, h).map(|(site, code)| (site, code, format!("{w}x{h}"))));
+            if viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref()) {
+                asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
+            }
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -344,6 +557,77 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    if let Some(plane) = asked_ui_plane() {
+        let output = asked_output().unwrap_or((3840, 2160));
+        // SAFETY: the caller's promise.
+        unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
+    }
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// The interface plane alone, for a title whose output is set elsewhere
+/// (the FSR 4K path, `output` 3840x2160).
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_ui_plane(base: usize, size: usize, output: (u32, u32)) {
+    let Some(plane) = asked_ui_plane() else {
+        return;
+    };
+    let mut asked = Vec::new();
+    // SAFETY: the caller's promise.
+    unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
+    // SAFETY: the caller's promise.
+    unsafe { write_all(base, size, asked) };
+}
+
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn push_ui_plane(
+    base: usize,
+    size: usize,
+    output: (u32, u32),
+    (w, h): (u32, u32),
+    asked: &mut Vec<(&'static Site, Vec<u8>, String)>,
+) {
+    // The pool check must not stop a pool left larger than the title's.
+    if !asked.iter().any(|(site, ..)| site.at == POOL_CHECK.at) {
+        asked.push((
+            &POOL_CHECK,
+            pool_check_code(),
+            format!("interface plane {w}x{h}"),
+        ));
+    }
+    let pool = pool_size(output, (w, h));
+    asked.push((
+        &POOL_SIZE,
+        pool_size_code(pool),
+        format!("{} MiB", pool >> 20),
+    ));
+    // SAFETY: the defaults' site is checked byte for byte before it is
+    // written; the page is ours and outlives the title.
+    let found = unsafe { matches(base, size, &DEFAULTS) };
+    match (found, code_page(&defaults_stub(w, h))) {
+        (Patched::Done, Some(stub)) => asked.push((
+            &DEFAULTS,
+            defaults_code(stub),
+            format!("interface plane {w}x{h}"),
+        )),
+        (found, stub) => tracing::warn!(
+            ?found,
+            stub = stub.is_some(),
+            "resolution: no interface plane, the defaults are not the expected ones"
+        ),
+    }
+}
+
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String)>) {
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -435,6 +719,43 @@ mod tests {
     }
 
     #[test]
+    fn the_interface_plane_codes() {
+        // The defaults are the title's: 1920x1080 stored at +204h, then ret.
+        assert_eq!(DEFAULTS.bytes[2..10], (1080u64 << 32 | 1920).to_le_bytes());
+        assert_eq!(
+            DEFAULTS.bytes[10..17],
+            [0x48, 0x89, 0x81, 0x04, 0x02, 0x00, 0x00]
+        );
+        let stub = defaults_stub(3840, 2160);
+        assert_eq!(
+            stub[..17],
+            DEFAULTS.bytes[..17],
+            "the title's own store first"
+        );
+        assert_eq!(stub[17..19], [0x48, 0xb8]);
+        assert_eq!(stub[19..27], (2160u64 << 32 | 3840).to_le_bytes());
+        assert_eq!(stub[27..34], [0x48, 0x89, 0x81, 0xec, 0x01, 0x00, 0x00]);
+        assert_eq!(stub[34..41], [0xc6, 0x81, 0xe8, 0x01, 0x00, 0x00, 0x01]);
+        assert_eq!(stub[41..], [0xc3]);
+        let jump = defaults_code(0x1122_3344_5566_7788);
+        assert_eq!(jump.len(), DEFAULTS.bytes.len());
+        assert_eq!(jump[..2], [0x48, 0xb8]);
+        assert_eq!(jump[2..10], 0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(jump[10..12], [0xff, 0xe0], "jmp rax");
+        assert!(jump[12..].iter().all(|&b| b == 0xcc));
+        // The pool: the title's own 64 MiB is what is replaced.
+        assert_eq!(POOL_SIZE.bytes, pool_size_code(64 << 20));
+        assert_eq!(
+            pool_size((3840, 2160), (0, 0)) >> 20,
+            80,
+            "never below the scene's need"
+        );
+        // 1440p scene, 4K interface: 2 x 14.06 MiB + 2 x 31.69 MiB + 16 MiB -> 112 MiB.
+        assert_eq!(pool_size((2560, 1440), (3840, 2160)), 112 << 20);
+        assert_eq!(pool_size((1280, 720), (1280, 720)), 64 << 20);
+    }
+
+    #[test]
     fn the_scale_codes() {
         let own = own_scale_code(0.5);
         assert_eq!(own[..6], OWN_SCALE.bytes[..6]);
@@ -470,7 +791,7 @@ mod tests {
     #[test]
     fn a_site_is_written_only_over_its_bytes() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ,
         };
         // SAFETY: fresh memory of our own, read-only to code as the image's is.
         unsafe {

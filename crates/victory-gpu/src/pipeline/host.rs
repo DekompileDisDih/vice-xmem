@@ -91,7 +91,7 @@ impl Default for GraphicsState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub(crate) targets: Vec<DXGI_FORMAT>,
     pub(crate) depth: DXGI_FORMAT,

@@ -107,6 +107,15 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    fn units(&self) -> usize {
+        0
+    }
+    /// Right after a submission, before anything else in the line goes.
+    fn submitted(_units: usize) {}
+    /// After each look at the line; true asks for another call within a millisecond.
+    fn idle() -> bool {
+        false
+    }
 }
 
 struct Entry<W> {
@@ -280,11 +289,12 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut idling = false;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
-                    if state.items.is_empty() {
+                    if state.items.is_empty() && !idling {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
@@ -306,6 +316,7 @@ impl<W: Work> Lane<W> {
             state.served = state.served.max(asked);
             drop(state);
             self.moved.notify_all();
+            idling = W::idle();
         }
     }
 
@@ -395,6 +406,7 @@ impl<W: Work> Lane<W> {
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        let mut units = 0;
         // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
@@ -477,6 +489,7 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+            units = entry.what.units();
         }
         entry.what.go(forced);
         {
@@ -486,6 +499,9 @@ impl<W: Work> Lane<W> {
             state.runs -= runs;
         }
         self.moved.notify_all();
+        if runs > 0 {
+            W::submitted(units);
+        }
         true
     }
 }
@@ -593,9 +609,29 @@ impl Work for Job {
         crate::port_journal::set_mark(mark);
     }
 
+    fn units(&self) -> usize {
+        match self {
+            Job::Run(_, _, order) | Job::Joined(_, _, order, ..) => order.len(),
+            _ => 0,
+        }
+    }
+
+    fn submitted(units: usize) {
+        if crate::framegen::direct() {
+            crate::framegen::after_submit(units);
+        }
+    }
+
+    fn idle() -> bool {
+        crate::framegen::direct() && crate::framegen::idle()
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => {
+                crate::fence::completed(fence as This) >= value
+                    || crate::host::late_fence_met(fence, value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -634,6 +670,7 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value
+                    && !crate::host::late_fence_met(fence, value)
                     && !signals.iter().any(|&(f, v)| f == fence && v >= value)
                 {
                     return Err(next);
@@ -1107,6 +1144,20 @@ mod tests {
             };
             MARKS.with(|m| m.borrow_mut().push((name, mark)));
         }
+        fn units(&self) -> usize {
+            match self {
+                T::Run(..) | T::Slow(..) => 1,
+                T::Group(names, ..) => names.len(),
+                _ => 0,
+            }
+        }
+        fn submitted(units: usize) {
+            HOOKED.with(|h| {
+                if let Some(log) = &*h.borrow() {
+                    log.lock().unwrap().push(format!("after {units}"));
+                }
+            });
+        }
     }
 
     thread_local! {
@@ -1116,6 +1167,92 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// Where [`Work::submitted`] is told, if anywhere.
+        static HOOKED: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn the_hook_after_a_submission_comes_before_what_follows_it() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        HOOKED.set(Some(log.clone()));
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(1, [run("a")]);
+        lane.push(2, [T::Wait(f, 1), run("held")]);
+        lane.push(1, [part("x"), T::Signal(f, 1, log.clone()), part("y")]);
+        lane.push(1, [T::Present("present", log.clone()), run("next frame")]);
+        look(&lane);
+        HOOKED.set(None);
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "a",
+                "after 1",
+                "x+y",
+                "after 2",
+                "held",
+                "after 1",
+                "present",
+                "next frame",
+                "after 1"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_idle_hook_is_called_while_it_asks_to_be() {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static WANTED: AtomicU64 = AtomicU64::new(0);
+        struct I(Log);
+        impl Work for I {
+            type Ask = ();
+            fn ask(&self) -> Option<()> {
+                None
+            }
+            fn met(_: &()) -> bool {
+                true
+            }
+            fn shows(&self) -> bool {
+                false
+            }
+            fn runs(&self) -> bool {
+                true
+            }
+            fn go(self, _: bool) {
+                self.0.lock().unwrap().push("run".into());
+            }
+            fn idle() -> bool {
+                CALLS.fetch_add(1, Relaxed);
+                WANTED.load(Relaxed) > 0 && WANTED.fetch_sub(1, Relaxed) > 1
+            }
+        }
+        let lane: &'static Lane<I> = Box::leak(Box::new(Lane::new()));
+        std::thread::spawn(|| lane.serve());
+        let log: Log = Default::default();
+        lane.push(1, [I(log.clone())]);
+        lane.drain();
+        while CALLS.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(*log.lock().unwrap(), ["run"]);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(CALLS.load(Relaxed), 1, "not asked again: it sleeps");
+        // Asked for 4 more calls after the look: they come by the timer alone.
+        WANTED.store(5, Relaxed);
+        lane.push(1, [I(log.clone())]);
+        let began = std::time::Instant::now();
+        while CALLS.load(Relaxed) < 6 {
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "{}",
+                CALLS.load(Relaxed)
+            );
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(CALLS.load(Relaxed), 6);
     }
 
     /// Renderer port #7: a submission is done with the mark taken when it

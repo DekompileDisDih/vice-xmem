@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use victory_hle::replay::play::{self, Options};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -24,9 +24,13 @@ enum Buffers {
 }
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 pub(crate) struct Replay {
+    #[command(subcommand)]
+    action: Option<ReplayAction>,
     /// The folder given as VICTORY_RECORD (its last capture) or a capture.
-    folder: PathBuf,
+    #[arg(required = true)]
+    folder: Option<PathBuf>,
     /// How often the frame is run.
     #[arg(long, default_value_t = 5)]
     loops: u32,
@@ -219,6 +223,30 @@ pub(crate) struct Replay {
     debug_layer: bool,
 }
 
+#[derive(Subcommand)]
+enum ReplayAction {
+    /// Compare recorded presents with aligned Xbox SDR PNGs and trace changed pixels.
+    CompareXbox {
+        /// A Victory capture or its recording folder.
+        capture: PathBuf,
+        /// One reference PNG, or a folder of frame-1.png, frame-2.png, ... in present order.
+        reference: PathBuf,
+        /// New directory for the HTML report, images and GPU command logs.
+        #[arg(long)]
+        out: PathBuf,
+        /// Highlight pixels whose largest absolute RGB channel difference exceeds this value.
+        #[arg(long, default_value_t = 0)]
+        threshold: u8,
+        /// Trace this output pixel (x,y, top-left origin). Repeatable; defaults to regional peaks.
+        #[arg(long, value_parser = pixel_point)]
+        pixel: Vec<(u32, u32)>,
+    },
+}
+
+fn pixel_point(text: &str) -> Result<(u32, u32), String> {
+    pair(text, ',').ok_or_else(|| format!("expected x,y, got {text}"))
+}
+
 /// `3..7` (both included) or `5`.
 fn range(text: &str) -> Option<(u32, u32)> {
     match text.split_once("..") {
@@ -234,24 +262,37 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    if let Some(ReplayAction::CompareXbox {
+        capture,
+        reference,
+        out,
+        threshold,
+        pixel,
+    }) = r.action
+    {
+        play::visual::compare(&capture, &reference, &out, threshold, &pixel)?;
+        println!("{}", out.join("index.html").display());
+        return Ok(());
+    }
+    let folder = r.folder.context("a capture folder is required")?;
     if let Some(text) = &r.dump {
-        for line in play::dump(&r.folder, text)? {
+        for line in play::dump(&folder, text)? {
             println!("{line}");
         }
         return Ok(());
     }
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
-        return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
+        return play::listing(&folder, lists, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| {
+        return play::look::flow(&folder, lists, r.flow_draws, r.flow_slots, &mut |line| {
             println!("{line}")
         });
     }
     if let Some(into) = &r.retranslate {
-        return retranslate(&r.folder, into, r.view_limit, r.raw_views);
+        return retranslate(&folder, into, r.view_limit, r.raw_views);
     }
     let until = match &r.until {
         Some(text) => Some(
@@ -305,10 +346,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             .split_once(':')
             .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
             .with_context(|| format!("--slots {text}: not <list>:<command>"))?;
-        let player = play::Player::load(&r.folder, &options)?;
+        let player = play::Player::load(&folder, &options)?;
         return player.slots(list, command, &mut |line| println!("{line}"));
     }
-    if let Some(folder) = &r.images {
+    if let Some(image_dir) = &r.images {
         let mut which = Vec::new();
         for text in &r.texture {
             let (id, sub) = text.split_once('.').unwrap_or((text, "0"));
@@ -321,15 +362,15 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         let images = play::look::Images {
             which,
             least: r.least,
-            folder: folder.clone(),
+            folder: image_dir.clone(),
             width: r.width,
             raw: r.raw,
         };
-        let mut player = play::Player::load(&r.folder, &options)?;
+        let mut player = play::Player::load(&folder, &options)?;
         return player.images(&options, &images, &mut |line| println!("{line}"));
     }
     if !r.pixel.is_empty() {
-        let mut player = play::Player::load(&r.folder, &options)?;
+        let mut player = play::Player::load(&folder, &options)?;
         let mut pixels = play::pixel::Pixels {
             depth: r.depth,
             written: !r.targets_only,
@@ -370,11 +411,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         return player.pixel(&options, &pixels, &mut |line| println!("{line}"));
     }
     if r.check_written {
-        let mut player = play::Player::load(&r.folder, &options)?;
+        let mut player = play::Player::load(&folder, &options)?;
         return player.check_written(&mut |line| println!("{line}"));
     }
     if r.upcopies {
-        let mut player = play::Player::load(&r.folder, &options)?;
+        let mut player = play::Player::load(&folder, &options)?;
         return player.upcopies(&options, &mut |line| println!("{line}"));
     }
     let mut watched = Vec::new();
@@ -411,7 +452,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             wait_all: options.wait_all,
             options: options.clone(),
         };
-        let mut player = play::Player::load(&r.folder, &options)?;
+        let mut player = play::Player::load(&folder, &options)?;
         if !watched.is_empty() {
             return player.watch(&search, &watched, &mut |line| println!("{line}"));
         }
@@ -428,7 +469,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         }
         return player.diverge(&search, &mut |line| println!("{line}"));
     }
-    let reports = play::replay(&r.folder, &options)?;
+    let reports = play::replay(&folder, &options)?;
     for (what, report) in &reports {
         println!("{}", report.text(what));
     }
@@ -526,6 +567,55 @@ fn retranslate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xbox_comparison_and_legacy_pixel_replay_have_distinct_arguments() {
+        use clap::Parser;
+        let parse = |args: &[&str]| {
+            crate::Cli::try_parse_from(
+                ["victory", "replay"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        let Ok(crate::Cli {
+            command: crate::Command::Replay(r),
+        }) = parse(&[
+            "compare-xbox",
+            "capture",
+            "reference",
+            "--out",
+            "report",
+            "--pixel",
+            "3,4",
+        ])
+        else {
+            panic!("comparison command");
+        };
+        assert!(
+            matches!(r.action, Some(super::ReplayAction::CompareXbox { pixel, .. }) if pixel == [(3,4)])
+        );
+        let Ok(crate::Cli {
+            command: crate::Command::Replay(r),
+        }) = parse(&["capture", "--pixel", "3,4"])
+        else {
+            panic!("legacy command");
+        };
+        assert!(r.action.is_none() && r.pixel == ["3,4"]);
+        assert!(parse(&["compare-xbox", "capture", "ref"]).is_err());
+        assert!(
+            parse(&[
+                "compare-xbox",
+                "capture",
+                "ref",
+                "--out",
+                "out",
+                "--pixel",
+                "bad"
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn ranges() {
         assert_eq!(super::range("3..7"), Some((3, 7)));

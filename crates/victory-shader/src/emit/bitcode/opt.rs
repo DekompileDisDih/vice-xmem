@@ -26,6 +26,8 @@
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
 //!   cannot tell which).
+//! - [`DOM_LOADS`] extends this to raw SRV loads across dominated blocks when
+//!   every path from the first load is free of writes and barriers.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -60,14 +62,15 @@ pub(crate) const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub(crate) const WIDE: u32 = 64;
+/// Reuse raw SRV loads across blocks dominated by the original load, while
+/// every path preserves its memory. Opt in until replay timings are available.
+pub(crate) const DOM_LOADS: u32 = 128;
 /// The passes over the module.
-pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub(crate) const DEFAULT: u32 = ALL & !WIDE;
+/// The established passes. WIDE and DOM_LOADS can be compared separately.
+pub(crate) const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -92,6 +95,7 @@ pub(crate) struct Usage {
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
+    BufferRead(usize, u32, Vec<V>),
     Bin(u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -229,7 +233,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | DOM_LOADS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -730,7 +734,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.pure_loads.contains(&i) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -767,6 +777,65 @@ impl Module {
         })
     }
 
+    // A block inherits its predecessors' last memory definition only when
+    // they all agree. An unvisited back edge starts a new region at the
+    // header. A write anywhere on a branch (including a barrier or atomic)
+    // therefore cuts reuse through the join. Block and instruction IDs use
+    // disjoint ranges.
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    fn raw_srv_key(&self, i: u32, region: usize) -> Option<Key> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+        {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags. Handle, offset, mask
+        // and alignment must all be identical to the dominating operation.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then(|| Key::BufferRead(region, *f, args.clone()))
+    }
+
     /// [`FOLD`], [`REUSE`], [`FACTS`] and [`LOADS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
@@ -775,6 +844,7 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
+        let regions = (passes & DOM_LOADS != 0).then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -857,6 +927,7 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
+            let mut region = regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -912,10 +983,14 @@ impl Module {
                     continue;
                 }
                 let class = self.class(&effects, i);
-                if passes & REUSE != 0
-                    && class == Effect::Pure
-                    && let Some(key) = self.key(i)
-                {
+                let across = if passes & REUSE != 0 && class == Effect::Pure {
+                    self.key(i)
+                } else if regions.is_some() && class == Effect::Reads {
+                    self.raw_srv_key(i, region)
+                } else {
+                    None
+                };
+                if let Some(key) = across {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -938,6 +1013,7 @@ impl Module {
                     read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                 }
                 kept.push(i);
@@ -1721,6 +1797,106 @@ mod tests {
             [vec![below, below], vec![top, top]]
         );
         m.write();
+    }
+
+    #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, back_edge, different_offset, same) in [
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (true, false, false, false, false),
+            (false, false, false, true, false),
+        ] {
+            let Diamond {
+                k: Kit {
+                    mut m, b, writes, ..
+                },
+                then,
+                other,
+                join,
+                x,
+                y,
+                c,
+            } = diamond();
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next iteration observes this store before reaching join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(
+                join,
+                load,
+                vec![op, h, if different_offset { y } else { x }],
+            );
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]]
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_marked_pure_is_reused_past_a_store_on_a_branch() {
+        // The page directory's entry (`lower.rs` `memory`): the note of a
+        // page without a copy is a store on a branch between one lookup and
+        // the next, which parts reads that are not marked.
+        for marked in [true, false] {
+            let Diamond {
+                k:
+                    Kit {
+                        mut m,
+                        b,
+                        reads,
+                        writes,
+                        ..
+                    },
+                other,
+                join,
+                x,
+                y,
+                ..
+            } = diamond();
+            let first = m.call(b, reads, vec![x, y]);
+            m.call(other, writes, vec![x, y]);
+            let second = m.call(join, reads, vec![x, y]);
+            let elsewhere = m.call(join, reads, vec![y, x]);
+            if marked {
+                for v in [first, second, elsewhere] {
+                    m.mark_pure(v);
+                }
+            }
+            m.call(join, writes, vec![first, second]);
+            m.call(join, writes, vec![first, elsewhere]);
+            m.optimise(REUSE | LOADS | DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [
+                    vec![first, if marked { first } else { second }],
+                    vec![first, elsewhere]
+                ]
+            );
+            m.write();
+        }
     }
 
     #[test]

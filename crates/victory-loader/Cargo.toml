@@ -27,6 +27,14 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+# WASAPI for the DualSense haptics.
+windows = { workspace = true, features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

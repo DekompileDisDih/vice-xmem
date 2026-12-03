@@ -1,0 +1,236 @@
+# Every setting the in-game menu (F1; VICTORY_MENU=0 turns it off) lists, with
+# what it does. Add a switch here and it shows up in the menu.
+#
+# Format: comment lines above a NAME=default line are its description;
+# "# choices: a|b|c" lists the values the menu cycles through (default 0|1);
+# the value after "=" is what applies when nothing sets it, shown by the menu
+# (it is not applied from here; empty: unset).
+# Your values go in run.conf, which the menu shows and edits (or on the command
+# line, for one run).
+
+# Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
+# here apply at once). full: everything; compact: graph and a summary line;
+# fps: just the frame rate.
+# choices: full|compact|fps|off
+VICTORY_PANEL=full
+
+# How much the game logs (stderr and the run log). info: as now; warn: warnings
+# and errors only; error: errors only; off: nothing. Quieter means less work
+# formatting and writing text.
+# choices: info|warn|error|off
+VICTORY_LOG=info
+
+# PC-style keyboard and mouse controls (see Controls in the README).
+VICTORY_KBM_PC=
+
+# A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
+# (see Controls in the README).
+VICTORY_DUALSENSE=
+
+# A DualShock 4 on USB or Bluetooth: light bar colours only.
+VICTORY_DUALSHOCK=
+
+# Sony pad rumble strength, 0.5 to 8.
+VICTORY_RUMBLE_GAIN=2
+
+# 0: leave a Sony pad's rumble motors alone.
+VICTORY_DUALSENSE_RUMBLE=
+
+# DualSense haptics gain in dB.
+# choices: 0|4|8|12|14
+VICTORY_HAPTICS_GAIN_DB=8
+
+# Frame interval in ms: 33.333 is 30 fps, 16.667 is 60, 0 is no wait.
+# Unset follows the title.
+# choices: 0|16.667|20|33.333|50|100
+VICTORY_FRAME_INTERVAL_MS=
+
+# Settings preset: potato, low, medium, high or ultra. Rows below override it;
+# changing the preset resets the preset's rows. See presets/<preset>.conf.
+# choices: potato|low|medium|high|ultra
+VICTORY_PRESET=
+
+# Console profile.
+# choices: series-x|series-s
+CONSOLE=series-x
+
+# Output size. With FSR 4: 3840x2160 unless set.
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_OUTPUT=2560x1440
+
+# Borderless full screen.
+VICTORY_FULLSCREEN=
+
+# Full screen size, if not the screen's.
+# choices: 1280x720|1664x936|1920x1080|2560x1440|3840x2160
+VICTORY_FULLSCREEN_RES=
+
+# With VICTORY_FULLSCREEN=1, black bars on non-16:9 screens.
+VICTORY_PILLARBOX=
+
+# Ray tracing (0: off).
+VICTORY_BVH_BUILDER=1
+
+# Ray tracing with the card's own node test (0: without it).
+VICTORY_BVH_HARDWARE=
+
+# Dust and particles indoors: their light volume is held to this multiple of
+# the light around, so they are not lit by the open sky through the walls
+# (0: the title's own).
+# choices: 0|0.5|1|2|4
+VICTORY_AMBIENT_ALPHA=1
+
+# Title memory paging (0: memory stays where it starts, RAM or card).
+VICTORY_PAGES=
+
+# Paging interval in ms.
+# choices: 200|400|800
+VICTORY_PAGE_PASS_MS=400
+
+# Paging pass budget in MiB.
+# choices: 16|32|64|128
+VICTORY_PAGE_MOVE_MB=32
+
+# Adjust the paging budget using migration time and present intervals.
+VICTORY_PAGE_ADAPTIVE=
+
+# Drain occupied texture blocks under VRAM pressure.
+VICTORY_POOL_MOVE=
+
+# How title memory on the card is read: 0 by the CPU itself, 1 by the card's
+# copies; unset, by copies only where the CPU reads it under 1000 MB/s.
+VICTORY_CARD_PULL=
+
+# Also move to the card pages it was only shown, never read hot.
+VICTORY_PAGES_SEEN=
+
+# MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# choices: 2048|4096|8192|12288
+KEEP_FREE=8192
+
+# FSR 4 to the output size (needs ./setup.sh fsr4).
+# choices: quality|balanced|performance
+VICTORY_FSR_4K=
+
+# AMD frame generation on top of FSR 4.
+VICTORY_FIDELITYFX_FRAMEGEN=
+
+# With frame generation: without AMD's proxy swap chain, on VIctory's own
+# queue; the real frame is shown half a frame after the generated one.
+VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
+
+# Separate 4K HUD plane, including with host FSR.
+# choices: 3840x2160
+VICTORY_UI_PLANE=
+
+# FSR 4 for the title's own upscaling, any profile.
+VICTORY_FSR_HOST=
+
+# Log time spent in Present and DXGI display timestamps.
+VICTORY_PRESENT_TIMING=
+
+# Submit behind in-flight cross-queue fences instead of draining on the CPU.
+VICTORY_LATE_FENCE=
+
+# How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
+# choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75|1.0
+VICTORY_LOD_SCALE=1.0
+
+# Small object culling threshold (0.25 to 128; higher: small objects go sooner).
+# choices: 1.0|2.0|2.5|3.5|5.0|8.0|12.0|16.0
+VICTORY_SMALL_CULL=1.0
+
+# Simpler distant vehicles (-2 to 4; higher: simpler sooner).
+# choices: -1.0|0.0|0.5|1.5|2.5|4.0
+VICTORY_VEHICLE_LOD_BIAS=0.0
+
+# RAGE 9 engine detail. All optional; unset keeps the title's own setting.
+# Shadow map resolution (lower: softer shadows, fewer bytes).
+# choices: 512|768|1024|1280|1536|2048
+VICTORY_LOW_SHADOWS=
+
+# Active shadow cascades (1 to 3; fewer: less shadow work).
+# choices: 1|2|3
+VICTORY_SHADOW_CASCADES=
+
+# Shorten the extended and 4-cascade shadow distances.
+# choices: low
+VICTORY_SHADOW_DIST=
+
+# Grass shadows off.
+# choices: 0
+VICTORY_GRASS_SHADOWS=
+
+# Alpha-tinted and particle shadows off.
+# choices: 0
+VICTORY_SHADOW_EXTRAS=
+
+# Force the 128px, 7-mip volumetric/reflection map.
+# choices: 1
+VICTORY_LOW_VOLUMETRIC=
+
+# Volumetric raymarch and lighting quality (0: low, 3: ultra).
+# choices: 0|1|2|3
+VICTORY_VOLUMETRIC_QUALITY=
+
+# Tree LOD quality (0: low, 3: ultra).
+# choices: 0|1|2|3
+VICTORY_TREE_QUALITY=
+
+# Tree tessellation off.
+# choices: 0
+VICTORY_TREE_TESS=
+
+# Foliage distance tier (0: low).
+# choices: 0
+VICTORY_FOLIAGE_TIER=
+
+# Tessellation and deepsurface quality forced to low.
+# choices: 1
+VICTORY_TESS_LOW=
+
+# Subsystem iteration-count tier (0: low).
+# choices: 0
+VICTORY_ITER_TIER=
+
+# Scale the squared world LOD0/LOD1/LOD2 distances (0.05 to 1.0).
+# choices: 0.05|0.1|0.25|0.35|0.45|0.6|0.8|1.0
+VICTORY_WORLD_DIST_SCALE=
+
+# Skip the title's one-time movies; all: the looping menu backgrounds too.
+# choices: 1|all
+VICTORY_SKIP_BINK=
+
+# Skip only the intro movie, straight to the menu (the other movies play).
+VICTORY_SKIP_INTRO=
+
+# 0: open the game without preparing pipelines first (made at first use).
+VICTORY_WARM=
+
+# Processes that prepare the pipelines, 1 to 64. Unset: two thirds of the
+# logical processors, at most 16, as many as the memory takes.
+VICTORY_WARM_JOBS=
+
+# 1: sync each prepared pipeline's file to the disk as it is written (slower;
+# a file a power cut leaves short fails its hash and is made again anyway).
+VICTORY_WARM_SYNC=
+
+# Share GPU-written mips with compatible placed views.
+VICTORY_PLACED_COPIED=
+
+# Keep individual GPU-written mips through deferred uploads.
+VICTORY_KEEP_GPU_WRITTEN=
+
+# House window glass: stop the stripes that blink every other frame.
+VICTORY_GLASS_DITHER_OFF=
+
+# House window glass dirt opacity, for the grey vertical drips (0.4 keeps the
+# panes' average brightness).
+# choices: 0.2|0.3|0.4|0.5|0.6
+VICTORY_GLASS_DIRT_OPACITY=
+
+# Keep killed pixels in their quad, for the frosted-glass lines.
+VICTORY_KILL_CONTINUE=
+
+# No sound.
+MUTE=

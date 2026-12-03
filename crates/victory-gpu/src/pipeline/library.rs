@@ -494,6 +494,10 @@ fn create_native_library(
     library.ok_or_else(windows::core::Error::empty)?.cast()
 }
 
+/// Where `vkd3d_shader_interface_key` sits in vkd3d-proton's library header
+/// (`struct vkd3d_serialized_pipeline_library_toc`: six u32, `vkd3d_build`, then this u64).
+const INTERFACE_KEY: std::ops::Range<usize> = 32..40;
+
 pub(super) fn native_id() -> Option<Vec<u8>> {
     let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
     let library = create_native_library(&device, &[]).ok()?;
@@ -503,6 +507,33 @@ pub(super) fn native_id() -> Option<Vec<u8>> {
     }
     let mut buf = vec![0; size];
     unsafe { library.Serialize(&mut buf) }.ok()?;
+    // With lsfg-vk (frame generation layer) on the device, vkd3d-proton's shader interface key differs
+    // (the layer's device extensions), so the prepared pipelines' key would change and all of them be
+    // made again, by workers that run without the layer and so under the old key. The driver's cache
+    // that holds them does not depend on the layer: a run with it (`VICTORY_LSFG`, set by `run`) takes
+    // the header saved by the last run without it, if nothing else (vkd3d build, driver) changed since.
+    let saved = folder().map(|d| d.join("native-id.bin"));
+    if std::env::var_os("VICTORY_LSFG").is_some_and(|v| v == "1") {
+        let old = saved.and_then(|p| std::fs::read(p).ok());
+        let same = |old: &[u8]| {
+            old.len() == buf.len()
+                && old.len() >= INTERFACE_KEY.end
+                && old[..INTERFACE_KEY.start] == buf[..INTERFACE_KEY.start]
+                && old[INTERFACE_KEY.end..] == buf[INTERFACE_KEY.end..]
+        };
+        match old {
+            Some(old) if same(&old) => {
+                tracing::info!("native pipeline key: the one saved by the last run without lsfg-vk");
+                return Some(old);
+            }
+            _ => tracing::warn!(
+                "native pipeline key: none saved for this vkd3d-proton and driver by a run without \
+                 lsfg-vk (start once without it to save one); using the key with the layer"
+            ),
+        }
+    } else if let Some(p) = saved {
+        let _ = std::fs::write(p, &buf);
+    }
     Some(buf)
 }
 
@@ -658,7 +689,12 @@ fn writer() -> Option<&'static SyncSender<Write>> {
                         let now = Instant::now();
                         if now >= deadline {
                             write_cache(dir);
-                            deadline = Instant::now() + Duration::from_secs(12);
+                            // Every minute, not every 12 s: each save made
+                            // Wine's server wait on the disk (see
+                            // `write_atomically`), and the lists only help
+                            // the next run's start; the end of a run saves
+                            // them all (`save(true)`).
+                            deadline = Instant::now() + Duration::from_secs(60);
                         }
                         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                             Ok(Write::Store(name, pso)) => {
@@ -694,13 +730,17 @@ fn writer() -> Option<&'static SyncSender<Write>> {
 }
 
 pub(crate) fn save(now: bool) {
+    let timeout = Duration::from_secs(10);
+    if now {
+        // The native pipelines made during play are written by a thread of
+        // their own: before the process ends.
+        super::prepared::flush(timeout);
+    }
     if let Some(writer) = writer()
         && now
+        && let Err(error) = super::flush::queue(writer, Write::Flush, timeout)
     {
-        let (tx, rx) = mpsc::channel();
-        if writer.send(Write::Flush(tx)).is_ok() {
-            let _ = rx.recv();
-        }
+        tracing::warn!(%error, "pipeline library flush incomplete");
     }
 }
 
@@ -833,18 +873,62 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
+/// Skipped when the file holds `bytes` already.
+///
+/// Under Wine the opening, closing and renaming are done by the server, one
+/// thread for the whole process, and while it waits on the disk every thread
+/// that asks it anything waits too (writing a log line, presenting, the
+/// title's own files): with the cache on a rotating disk kept busy by the
+/// title's streaming, the 12-second saves of these lists took 2 to 8 s, and
+/// the whole emulator stood still for as long (log silent meanwhile; the
+/// server sampled in `blk_mq_get_tag` and `do_get_write_access`). ext4 writes out a file's
+/// unwritten data when it is renamed over another (`auto_da_alloc`), in the
+/// thread that renames: the server. So the new file is flushed first, here,
+/// by this thread, and the server's rename finds nothing left to write; and
+/// a list unchanged since the last save is not written at all.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// What each file was last written with (or read holding) by this run.
+    static WRITTEN: Mutex<Option<HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = *blake3::hash(bytes).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_default();
+        let before = written.get(path).copied().or_else(|| {
+            std::fs::read(path)
+                .ok()
+                .map(|old| *blake3::hash(&old).as_bytes())
+        });
+        if before == Some(hash) {
+            written.insert(path.to_owned(), hash);
+            return Ok(());
+        }
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
     let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let res = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            if path.exists() {
+                f.sync_data()?;
+            }
+            Ok(())
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(path.to_owned(), hash);
     }
     res
 }

@@ -38,6 +38,8 @@ pub(crate) enum C {
     TexHot,
     /// Frames presented since the last line (what the line divides by).
     Frames,
+    /// Interpolated frames reported by successful FidelityFX callbacks.
+    GeneratedFrames,
     /// Calls of list methods that record into a host list, and the
     /// nanoseconds they took, summed over the title's recording threads.
     RecordCalls,
@@ -1190,12 +1192,16 @@ fn page_faults() -> u64 {
 /// second or more: a 4 s frame after an unlogged 4 s frame showed two
 /// frames' counts as one's).
 pub(crate) fn log(frames: f64) {
-    let counted = taken(C::Frames as usize);
+    // Drain each counter once. Taking Frames separately and then again in
+    // the loop lost any presents between the two reads.
+    let counts: [u64; COUNTERS] = std::array::from_fn(taken);
+    let counted = counts[C::Frames as usize];
+    let generated = counts[C::GeneratedFrames as usize];
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
-    let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
+    let c = counts.map(|n| n as f64 / frames);
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
@@ -1283,6 +1289,9 @@ pub(crate) fn log(frames: f64) {
         value_looks_ms = crate::two(c[C::WaitCheckNs as usize] / 1e6),
         host_lists = crate::two(c[C::HostLists as usize]),
         host_lists_ms = crate::two(c[C::HostListNs as usize] / 1e6),
+        // Interval totals. A successful callback need not reach the display.
+        rendered_frames = counted,
+        generated_frames = generated,
         "account"
     );
     // What is copied whole, largest first: memory nobody tells us about.

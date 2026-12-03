@@ -51,19 +51,48 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
+    // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
+    // workers, probes): their Vulkan devices have no swapchain (lsfg-vk 1.0 refuses those) and the layer
+    // would change their native pipeline key (`native_id`). This process's own Unix environment, which the
+    // Vulkan loader and the layer read, is left as it was.
+    if ["LSFGVK_PROFILE", "LSFG_PROCESS"].iter().any(|k| std::env::var_os(k).is_some()) {
+        // SAFETY: the first thing `run` does, before any thread of ours is started.
+        unsafe {
+            std::env::set_var("DISABLE_LSFGVK", "1");
+            std::env::set_var("DISABLE_LSFG", "1");
+            std::env::remove_var("LSFGVK_PROFILE");
+            std::env::remove_var("LSFG_PROCESS");
+            std::env::set_var("VICTORY_LSFG", "1");
+        }
+    }
     if execute {
         check_cpu_features()?;
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
-    // As in Valhalla: with VICTORY_FIDELITYFX_DIR the PC's FidelityFX serves the title's at any
-    // output size (without it the title's own Xbox FSR 4 runs: a black world, and at 2560x1440 a
-    // division by zero after ~35 s). Done first, as Valhalla does: the
-    // FidelityFX DLL must be loaded before the host D3D12 device is made, or the device comes
-    // without AMD's FSR 4 driver part (amdxc64.dll is loaded while the device is made) and the
-    // DLL offers only FSR 3.1.6 / 2.3.4.
+    victory_core::menu::clear_attention();
+    let mut fsr = fsr_4k::FsrPreset::requested()?;
+    // A switch that can't work here is turned off for this run, and the menu
+    // marks it, instead of the game not starting.
+    if fsr.is_some() && !matches!(console, Console::SeriesX) {
+        victory_core::menu::needs_attention(
+            "VICTORY_FSR_4K",
+            "FSR 4 needs the Series X profile (CONSOLE=series-x)",
+        );
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        fsr = None;
+    } else if fsr.is_some() && cfg.fidelityfx_dir.is_none() {
+        victory_core::menu::needs_attention(
+            "VICTORY_FSR_4K",
+            "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
+        );
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_FSR_4K", "0") };
+        fsr = None;
+    }
     if fsr.is_none()
         && let Some(dir) = cfg.fidelityfx_dir.as_deref()
         && let Err(why) = victory_hle::modules::fidelityfx::use_host_dir(dir)
@@ -80,28 +109,57 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    if execute {
+    // VICTORY_WARM=0 starts at once and builds pipelines at first use instead.
+    if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
     let image = if let Some(preset) = fsr {
-        anyhow::ensure!(
-            matches!(console, Console::SeriesX),
-            "FSR 4K requires Series X mode"
-        );
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        let output = fsr_4k::requested_output()?;
+        fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
         // Select the provider before the first lookup builds the import registry.
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+        let [width, height] = output;
+        let display_mode = format!("{width}x{height}");
+        let cache_mode = if output == fsr_4k::STOCK_OUTPUT {
+            "4k"
+        } else {
+            &display_mode
+        };
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+            match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                Ok(dll) => println!("frame gen      {dll}"),
+                Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+            }
+        }
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{cache_mode}-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
+        // the title's own upscaling at its own sizes, on any console
+        // profile; on Series S that is the title's 720p -> 1080p FSR, whose
+        // console programs are translated otherwise.
+        let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
+        if host_fsr && cfg.fidelityfx_dir.is_none() {
+            victory_core::menu::needs_attention(
+                "VICTORY_FSR_HOST",
+                "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
+            );
+        } else if host_fsr {
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -186,6 +244,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise); beneath
+    // the FidelityFX interposer, which only looks at its own DLL.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -277,10 +339,36 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).
     #[cfg(windows)]
-    if execute && fsr.is_none() {
+    if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+        unsafe {
+            if fsr.is_none() {
+                victory_loader::resolution::apply_asked(image.base(), size)
+            } else {
+                victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+            }
+        };
+    }
+    // The title's LOD and culling settings (VICTORY_LOD_SCALE,
+    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
+    // The title's pad effects on a DualSense or DualShock 4
+    // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
+    // (VICTORY_PAD_EFFECTS_LOG); off without them.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::pad_effects::apply_asked(image.base(), size) };
+        // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
+        // SAFETY: as above.
+        unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
     }
     if execute {
         let size = image.info().size_of_image as usize;
@@ -560,6 +648,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

@@ -18,21 +18,6 @@ pub fn host_device() -> Option<ID3D12Device> {
 pub struct Recording<'a>(&'a crate::host::HostList);
 
 impl Recording<'_> {
-    /// Frame generation's inputs of an upscale recorded into this list: the
-    /// title's depth and motion textures and the upscale's constants feed
-    /// the next present once the list has run (see `frame_generation_inputs`;
-    /// here with the host list in hand, as xmem records). Nothing when off.
-    #[cfg(feature = "diagnostics")]
-    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
-        if !crate::framegen::enabled() {
-            return;
-        }
-        let (Some(depth), Some(motion)) = (crate::resource::host_copy(depth), crate::resource::host_copy(motion)) else {
-            return;
-        };
-        crate::framegen::record(self.0, crate::framegen::Inputs { depth, motion, frame, pose: None });
-    }
-
     /// Move a title texture to the state the provider will see. The list
     /// holds the backing resource through submission.
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
@@ -57,6 +42,27 @@ impl Recording<'_> {
     /// Access flushes any pending host barriers before the provider runs.
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
+    }
+
+    /// The upscale just recorded feeds frame generation, when it is on.
+    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+        if !crate::framegen::enabled() {
+            return;
+        }
+        let (Some(depth), Some(motion)) = (
+            crate::resource::host_copy(depth),
+            crate::resource::host_copy(motion),
+        ) else {
+            return;
+        };
+        crate::framegen::record(
+            self.0,
+            crate::framegen::Inputs {
+                depth,
+                motion,
+                frame,
+            },
+        );
     }
 }
 
@@ -87,9 +93,8 @@ pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
     out
 }
 
-/// What frame generation needs of an upscaled frame besides its depth and
-/// motion vectors: the upscale's constants (as its description has them)
-/// and the motion and depth bits of its creation flags. (From Valhalla.)
+/// An upscale's constants that frame generation needs besides its depth and
+/// motion vectors, as the FidelityFX description has them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameInputs {
     pub render: [u32; 2],
@@ -99,34 +104,14 @@ pub struct FrameInputs {
     pub reset: bool,
     /// Near, far, vertical field of view, metres per view-space unit.
     pub camera: [f32; 4],
+    /// The upscale context's creation flags.
     pub flags: u32,
-    /// The FidelityFX descriptions of the depth and motion textures.
     pub depth_desc: [u32; 8],
     pub motion_desc: [u32; 8],
 }
 
-/// Turns on AMD frame generation for upscaled frames (diagnostics) with
-/// `amd_fidelityfx_framegeneration_dx12.dll` from `dir`: the presenter's
-/// swap chain becomes its proxy. The DLL's path, or why not.
-#[cfg(feature = "diagnostics")]
-pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, String> {
-    crate::framegen::load(dir, ml)
-}
-
-/// At a host upscale recorded into the title list `list`: its depth and
-/// motion textures (title resources) and constants feed frame generation
-/// for the next present, once the list has run. Nothing when it is off.
-#[cfg(feature = "diagnostics")]
-pub fn frame_generation_inputs(list: This, depth: This, motion: This, frame: FrameInputs) {
-    if !crate::framegen::enabled() {
-        return;
-    }
-    let (Some(host), Some(depth), Some(motion)) = (
-        crate::list::host_list(list),
-        crate::resource::host_copy(depth),
-        crate::resource::host_copy(motion),
-    ) else {
-        return;
-    };
-    crate::framegen::record(host, crate::framegen::Inputs { depth, motion, frame, pose: None });
+/// Turns on AMD frame generation from `amd_fidelityfx_framegeneration_dx12.dll`
+/// in `dir`: the DLL's path, or why not. Before the first present.
+pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
+    crate::framegen::load(dir)
 }

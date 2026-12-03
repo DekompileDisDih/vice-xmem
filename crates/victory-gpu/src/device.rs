@@ -546,7 +546,7 @@ fn native_compute_skipped(desc: usize) -> bool {
     true
 }
 
-fn native_graphics_on() -> bool {
+pub(crate) fn native_graphics_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_NATIVE_GRAPHICS").is_ok_and(|v| v == "1"))
 }
@@ -555,7 +555,7 @@ pub(crate) static NATIVE_GRAPHICS: [std::sync::atomic::AtomicU32; 3] =
     [const { std::sync::atomic::AtomicU32::new(0) }; 3];
 
 #[cfg(windows)]
-fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
+pub(crate) fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HRESULT {
     use std::sync::atomic::Ordering;
     use victory_shader::native::GraphicsPieces;
     let without = || {
@@ -577,6 +577,12 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
     };
     let stage = |i: usize| Some((read(w(i), w(i + 1))?, read(w(i + 2), w(i + 3))?));
     let (ps, vs, prim) = (stage(5), stage(9), stage(13));
+    if [(5, &ps), (9, &vs), (13, &prim)]
+        .into_iter()
+        .any(|(i, stage)| (0..4).any(|k| w(i + k) != 0) && stage.is_none())
+    {
+        return without();
+    }
     fn view(s: &Option<(Vec<u8>, Vec<u8>)>) -> Option<GraphicsPieces<'_>> {
         s.as_ref().map(|(code, meta)| GraphicsPieces { code, meta })
     }
@@ -599,7 +605,15 @@ fn native_graphics(desc: usize, key: u64, iid: *const Iid, out: *mut This) -> HR
         Some(Ok(c)) => Some(c),
         None => None,
     };
-    let hr = crate::pipeline::create_native_graphics(key, &vs, ps.as_deref(), state, iid, out);
+    let hr = crate::pipeline::create_native_graphics(
+        key,
+        &vs,
+        ps.as_deref(),
+        state,
+        prim.is_some(),
+        iid,
+        out,
+    );
     if hr < 0 {
         return without();
     }

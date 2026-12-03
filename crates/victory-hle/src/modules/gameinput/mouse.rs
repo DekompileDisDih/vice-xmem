@@ -563,6 +563,13 @@ pub(in crate::modules) fn window_message(
         wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => release(hwnd),
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
             WANTED.store(true, Relaxed);
+            let relock = {
+                let state = lock(&CAPTURE);
+                state.window == hwnd as usize && state.motion.last_raw.is_none()
+            };
+            if relock {
+                release(hwnd);
+            }
             acquire(hwnd);
         }
         wm::WM_MOUSEMOVE => {
@@ -799,6 +806,10 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
         let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
         let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
         let mut pad = base;
+        // (The wheel first, as `State::poll` has it.)
+        if in_wheel {
+            return pad;
+        }
         if in_menu {
             if in_map {
                 if right_x.abs() > pad.left_x.abs() {
@@ -808,9 +819,6 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
                     pad.left_y = right_y;
                 }
             }
-            return pad;
-        }
-        if in_wheel {
             return pad;
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.

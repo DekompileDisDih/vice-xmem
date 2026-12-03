@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xbox and Victory replay comparison</title>
+<style>
+:root { color-scheme: dark; font-family: Inter, system-ui, sans-serif; background: #17191c; color: #eee; }
+body { margin: 2rem auto; padding: 0 2vw; max-width: 110rem; }
+a { color: #a7d8ff; } section { border-top: 1px solid #54606b; margin: 2em 0; }
+.images { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,240px),1fr)); gap: .8rem; }
+figure { margin: 0; } figcaption { margin-bottom: .4em; } img { display: block; width: 100%; height: auto; cursor: crosshair; }
+th,td { text-align: left; padding: .25em 1em .25em 0; } tr.selected { color: #ffce75; }
+output { display: block; margin: .75em 0; }
+</style>
+<script>
+document.addEventListener('click', event => {
+  const img = event.target;
+  if (!(img instanceof HTMLImageElement)) return;
+  const box = img.getBoundingClientRect();
+  const x = Math.min(img.naturalWidth - 1, Math.floor((event.clientX - box.left) * img.naturalWidth / box.width));
+  const y = Math.min(img.naturalHeight - 1, Math.floor((event.clientY - box.top) * img.naturalHeight / box.height));
+  const section = img.closest('section');
+  let result = 'Run the comparison again with --pixel ' + x + ',' + y + ' to trace this pixel.';
+  for (const row of section.querySelectorAll('tr[data-point]')) {
+    const hit = row.dataset.point === x + ',' + y;
+    row.classList.toggle('selected', hit);
+    if (hit) result = row.lastElementChild.textContent;
+  }
+  section.querySelector('output').textContent = 'Pixel ' + x + ',' + y + ' — ' + result;
+});
+</script></head><body>
+<h1>Xbox and Victory replay comparison</h1>

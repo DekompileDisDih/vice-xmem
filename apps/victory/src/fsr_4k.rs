@@ -1,10 +1,29 @@
-//! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
+//! Series X SDR profiles for the title's PC FidelityFX dispatch.
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+pub(super) const STOCK_OUTPUT: [u32; 2] = [3840, 2160];
+
+/// The output FSR upscales to: `VICTORY_OUTPUT` when it is set (one of the
+/// title's modes), else the stock 3840x2160. Unlike the title's own
+/// upscaler, FSR keeps 4K as its default.
+pub(super) fn requested_output() -> Result<[u32; 2]> {
+    match std::env::var("VICTORY_OUTPUT") {
+        Err(std::env::VarError::NotPresent) => Ok(STOCK_OUTPUT),
+        Ok(value) if value.trim() == "native" => Ok(STOCK_OUTPUT),
+        Ok(value) => victory_loader::resolution::parse_output(&value)
+            .map(|(w, h)| [w, h])
+            .with_context(|| {
+                format!(
+                    "VICTORY_OUTPUT={value}: expected one of the title's modes: 1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160"
+                )
+            }),
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
@@ -61,15 +80,19 @@ impl FsrPreset {
         }
     }
 
-    pub(super) fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
+    pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
+        output.map(|size| (size as f32 * self.render_scale()) as u32)
     }
 }
 
-pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
+pub(super) fn prepare_fsr(
+    image: &mut PreparedImage,
+    preset: FsrPreset,
+    output: [u32; 2],
+) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "FSR at 4K is unavailable for this retail game build"
+        "FSR is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -100,6 +123,9 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
                     == [0xc5, 0xfa, 0x10, 0x05, 0xa2, 0xe2, 0x86, 0x03],
             "Unexpected Series X FSR scale instructions"
         );
+    }
+    if output != STOCK_OUTPUT {
+        victory_loader::resolution::prepare_output(image, output[0], output[1])?;
     }
     // The original selector has already run its capability check. An
     // explicit FSR session uses renderer 7 every time it queries this.
@@ -134,9 +160,9 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        expected_render = ?preset.render_size(),
-        output = ?[3840, 2160],
-        "Selected Series X FSR with the stock 4K frontend"
+        expected_render = ?preset.render_size(output),
+        ?output,
+        "Selected Series X FSR"
     );
     Ok(())
 }
@@ -172,7 +198,7 @@ mod tests {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr_4k(&mut image, preset).unwrap();
+            prepare_fsr(&mut image, preset, STOCK_OUTPUT).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
@@ -184,11 +210,39 @@ mod tests {
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
                 u32::from(preset.mode()).to_le_bytes()
             );
-            assert_eq!(preset.render_size(), size);
+            assert_eq!(preset.render_size(STOCK_OUTPUT), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
             assert_eq!([3840.0, 2160.0].map(|w| (w * scale) as u32), size);
+        }
+    }
+
+    #[test]
+    fn fsr_below_4k_patches_title_output_and_keeps_the_fsr_preset() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        for (output, render) in [([2560, 1440], [1280, 720]), ([1920, 1080], [960, 540])] {
+            let mut image = victory_loader::prepare(&bytes).unwrap();
+            let preset = FsrPreset::Performance;
+            prepare_fsr(&mut image, preset, output).unwrap();
+
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_352c).unwrap(),
+                output[0].to_le_bytes()
+            );
+            assert_eq!(
+                *field::<4>(&mut image, 0x0224_3537).unwrap(),
+                output[1].to_le_bytes()
+            );
+            assert_eq!(*field::<2>(&mut image, 0x0247_af2b).unwrap(), [0xeb, 0x01]);
+            assert_eq!(
+                *field::<4>(&mut image, 0x007e_9422).unwrap(),
+                7u32.to_le_bytes()
+            );
+            assert_eq!(preset.render_size(output), render);
         }
     }
 }

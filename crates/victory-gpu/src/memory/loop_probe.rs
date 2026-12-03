@@ -2,8 +2,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::emit::loop_probe::{
-    BASE, CAPPED, FIRST, LAST, LOOPS, MISSING, NODE, NODE_WORDS, RING, RING_SLOTS, RING_WORDS,
-    STARTED, VISITS, WORDS, named,
+    BASE, CAPPED, FIRST, LAST, LOOPS, MISSING, NODE, NODE_WORDS, RING, RING_ADDRESS, RING_SLOTS,
+    RING_WORDS, STARTED, VISITS, WORDS, named,
 };
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -18,6 +18,8 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
         return;
     }
     static NTH: AtomicU64 = AtomicU64::new(0);
+    static SAMPLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sample = *SAMPLE.get_or_init(|| crate::switch::on("VICTORY_PAGE_SAMPLE"));
     let nth = NTH.fetch_add(1, Ordering::Relaxed);
     let frame = crate::queue::presented() + 1;
     let guard = super::MEMORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -38,6 +40,26 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
             .filter(|&i| delta(i) != 0)
             .map(|i| (i - CAPPED, delta(i)))
             .collect();
+        if sample && nth.is_multiple_of(64) {
+            let latest = now[VISITS as usize];
+            let previous = before[VISITS as usize];
+            let mut pages = std::collections::BTreeMap::<u64, u32>::new();
+            let visits = latest.wrapping_sub(previous);
+            for record in now[RING as usize..(RING + RING_SLOTS * RING_WORDS) as usize]
+                .chunks_exact(RING_WORDS as usize)
+            {
+                let age = latest.wrapping_sub(record[1]);
+                let address = u64::from(record[RING_ADDRESS as usize])
+                    | u64::from(record[RING_ADDRESS as usize + 1]) << 32;
+                if address != 0 && age != 0 && age <= visits.min(RING_SLOTS) {
+                    *pages.entry(address & !0xffff).or_default() += 1;
+                }
+            }
+            for (page, samples) in pages {
+                tracing::info!(shader = name, frame, page = format_args!("{page:#x}"), samples,
+                    vram = crate::um::dedicated_vram(page as usize, 1), "BVH page access sample");
+            }
+        }
         if !capped.is_empty() || delta(MISSING) != 0 || nth.is_multiple_of(1000) {
             let word = |i: u32| now[i as usize];
             tracing::info!(
@@ -129,6 +151,39 @@ fn dump(frame: u64, nth: u64, at: u64) {
                 }
             }
             tracing::info!(target: "victory_gpu::trace", frame, nth, "loop probe pages (address:entry:buffer:small):{text}");
+            let node = at & !63;
+            let mut bytes = [0u8; 64];
+            crate::host::copy_mapped(bytes.as_mut_ptr(), node as *const u8, 64, false);
+            let words: Vec<String> = bytes
+                .chunks_exact(4)
+                .map(|w| format!("{:x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                .collect();
+            let packed = memory
+                .packed
+                .iter()
+                .find(|(start, p)| (**start..**start + p.len).contains(&node))
+                .map(|(start, p)| (format!("{start:#x}"), p.len, p.frame));
+            let built = memory
+                .dump
+                .built
+                .range(..=node)
+                .next_back()
+                .map(|(start, seen)| (format!("{start:#x}"), *seen));
+            tracing::info!(
+                target: "victory_gpu::trace",
+                frame,
+                nth,
+                node = format_args!("{node:#x}"),
+                entry = format_args!("{:#x}", unsafe { memory.entry(node >> 16).read() }),
+                lazy = ?crate::um::lazy::state(node as usize),
+                covered = crate::um::covers(node, 64),
+                shown = crate::um::holds(node as usize, 64),
+                committed = crate::texture::committed(node as *const u8, 64),
+                ?packed,
+                ?built,
+                title = %words.join(","),
+                "loop probe node: what the title has where the walk stopped"
+            );
         }
     }
     let mut bytes = vec![0u8; BYTES];

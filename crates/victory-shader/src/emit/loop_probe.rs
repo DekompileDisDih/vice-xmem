@@ -11,7 +11,8 @@ pub const NODE: u32 = VISITS + 1;
 pub const NODE_WORDS: u32 = 19;
 pub const RING: u32 = NODE + NODE_WORDS;
 pub const RING_SLOTS: u32 = 64;
-pub const RING_WORDS: u32 = 12;
+pub const RING_ADDRESS: u32 = 12;
+pub const RING_WORDS: u32 = 14;
 pub const WORDS: u32 = RING + RING_SLOTS * RING_WORDS;
 pub const BASE: u32 = super::shader::MEMORY_FAULTS + super::ray_probe::WORDS;
 
@@ -53,5 +54,5 @@ pub fn applies_to(container: &[u8]) -> bool {
 }
 
 pub fn revision() -> String {
-    format!("victory loop probe 3 {}", named())
+    format!("victory loop probe 4 {}", named())
 }

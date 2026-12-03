@@ -66,6 +66,17 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
         }
         return;
     }
+    flush();
+    // The settings menu is open: the title gets no keys. Keys held when it
+    // opened are let go once.
+    static MENU_WAS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let menu_open = victory_core::menu::is_open();
+    if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
+        release_all_held(true);
+    }
+    if menu_open {
+        return;
+    }
     // SAFETY: on the title's thread, with the title's handler and object.
     unsafe { translate(me, &e) };
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
@@ -149,6 +160,45 @@ const PLAY_ACTION: u32 = 0x8fd0_15d8; // INPUT_MOVE_UP_ONLY
 /// Actions active only on the Map screen (inactive on foot; bit 2 set when map is open).
 const MAP_MOVE_ACTION: u32 = 0x6140_af6c; // INPUT_FRONTEND_MAP_MOVE_LR
 const MAP_ACCEPT_ACTION: u32 = 0x8ddd_c16e; // INPUT_MAP_MENU_ACCEPT
+/// Actions of a menu's own: one of them is active in each menu the title shows (its start
+/// screens, the pause menu, the map: `INPUT_FRONTEND_ACCEPT` there in every run), none where only
+/// walking is off. In the first mission's boat, looking through the binoculars (run
+/// play-1201-1845), the keys found `INPUT_AIM`, `INPUT_SKIP_CUTSCENE` and `INPUT_SCRIPT_PAD_*`
+/// active and every one of these not.
+const MENU_ACTIONS: [u32; 12] = [
+    joaat("INPUT_FRONTEND_ACCEPT"),
+    joaat("INPUT_FRONTEND_CANCEL"),
+    joaat("INPUT_FRONTEND_UP"),
+    joaat("INPUT_FRONTEND_DOWN"),
+    joaat("INPUT_GAME_MENU_ACCEPT"),
+    joaat("INPUT_GAME_MENU_CANCEL"),
+    joaat("INPUT_GAME_MENU_UP"),
+    joaat("INPUT_GAME_MENU_DOWN"),
+    joaat("INPUT_MAP_MENU_ACCEPT"),
+    joaat("INPUT_MAP_MENU_CANCEL"),
+    joaat("INPUT_CURSOR_ACCEPT"),
+    joaat("INPUT_FRONTEND_MAP_MOVE_LR"),
+];
+/// The arrow keys' virtual keys: left, up, right, down.
+const ARROWS: [u32; 4] = [0x25, 0x26, 0x27, 0x28];
+
+/// Whether the arrow keys are the stand-in pad's d-pad in play
+/// (`VICTORY_ARROWS_DPAD=0`: the actions of `native-keys.txt`, as before). The
+/// title's scripts poll the d-pad of the pad's reading: through the first
+/// mission's binoculars the mouse's menu steps (d-pad presses in that reading)
+/// zoomed, and the arrow keys sent as actions did not. `gameinput` presses
+/// the d-pad while they are down; here they are not translated in play.
+pub fn arrows_are_dpad() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ARROWS_DPAD").is_none_or(|v| v != "0"))
+}
+
+/// Keys of `native-keys.txt` down now, as the title's keyboard events said:
+/// pressed again in play when a menu (or an overlay the title shows over the
+/// play, which takes walking away and turns a menu's actions on) closes with
+/// them still down ([`press_again`]). Leaving a menu released them all.
+static DOWN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
 /// Action active only in vehicles (used to seamlessly re-translate held keys when entering/exiting).
 const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2; // INPUT_VEH_ACCELERATE
 /// Actions active only while a radial wheel (Weapon / Item / Emote Wheel) is open.
@@ -177,6 +227,13 @@ pub static IN_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// radial right-stick angle instead of velocity-based camera look.
 pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A wheel's key opened one since its actions were last off: only then do the
+/// wheel's own actions say it is open. In the first mission's boat the title
+/// turned them on with no wheel open (its prompt to open one, session
+/// play-1202-2047, 7 s before Tab): the mouse drove the wheel's held stick, and
+/// a slight move turned the camera on and on.
+static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
 pub(crate) static IN_VEHICLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -190,6 +247,7 @@ static WHEEL_HOLD: std::sync::Mutex<Option<(u32, std::time::Instant, std::time::
 
 /// Smooth analog steering ramp for A/D (`LX`, 0x3010) in vehicles so quick highway taps steer
 /// gently while holding hits full lock. Configured via `VICTORY_STEER_RAMP_MS` (default 110; 0 off).
+/// The key's event gives the first step; the rest are in the stand-in pad's reading ([`held_axes`]).
 struct SteerRamp {
     current: f32,
     target: f32,
@@ -282,6 +340,44 @@ fn wheel_hold_active(now: std::time::Instant) -> bool {
     hold.is_some_and(|(_, since, delay)| now.saturating_duration_since(since) >= delay)
 }
 
+/// Whether the title is in a menu, and whether a radial wheel is open: from
+/// whether [`PLAY_ACTION`] is active, one of [`MENU_ACTIONS`] is, a wheel's
+/// key is held ([`WHEEL_HOLD`]), and the wheel's own actions are active.
+/// Walking alone said "menu", but scripted scenes take walking away too (the
+/// first mission's boat, run play-1201-1830: two minutes "in a menu" with the
+/// world drawn at 1,500-5,800 draws a frame). There the mouse stepped as
+/// through a menu: on the weapon wheel it picked nothing, and through the
+/// binoculars it zoomed (the d-pad's steps) instead of looking around. A menu
+/// is walking off with a menu's own action on; a wheel held open is play.
+fn context(play: bool, nav: bool, held: bool, radial: bool) -> (bool, bool) {
+    let menu = !play && nav && !held;
+    (menu, held || (!menu && radial))
+}
+
+/// [`context`]'s menu as the title's action table says it now (one pass over
+/// it): [`PLAY_ACTION`] inactive and one of [`MENU_ACTIONS`] active.
+fn in_menu_now(base: usize) -> bool {
+    // SAFETY (both): the title's action array and its objects, read only.
+    let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
+    let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
+    let count = read32(base + ACTION_COUNT) as usize;
+    let array = read(base + ACTION_ARRAY);
+    if array == 0 {
+        return false;
+    }
+    let (mut play, mut nav) = (false, false);
+    for a in (0..count).map(|i| array + i * 0x160) {
+        let id = read32(a + 0x128);
+        let active = read32(a + 0x158) & 2 != 0;
+        if id == PLAY_ACTION {
+            play = active;
+        } else if active && MENU_ACTIONS.contains(&id) {
+            nav = true;
+        }
+    }
+    context(play, nav, false, false).0
+}
+
 /// Looks up an action pointer by id in the live action array (read-only).
 fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
@@ -314,6 +410,7 @@ fn watch_menus(base: usize) {
     let mut rad_next_ptr = 0usize;
     let mut rad_prev_ptr = 0usize;
     let mut rad_tab_ptr = 0usize;
+    let mut menu_ptrs = [0usize; MENU_ACTIONS.len()];
     let mut was_veh = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
@@ -324,45 +421,67 @@ fn watch_menus(base: usize) {
         }));
         let now = std::time::Instant::now();
         if ramp_running {
-            let next_lx = STEER_RAMP
+            // The ramp's steps after the first reach the title in the stand-in
+            // pad's reading only ([`held_axes`]), which it steers by: as
+            // events of their own they put up its controller screen
+            // ([`PENDING`]).
+            STEER_RAMP
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .tick(now);
-            if let Some(val) = next_lx {
-                if let Some((object, handler)) =
-                    *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner())
-                {
-                    send_pad_event(object, handler, 0x3010, 3, val);
-                }
-            }
         }
         let play = find_action(base, PLAY_ACTION, &mut play_ptr);
         if play == 0 {
             continue;
         }
-        let menu = !action_active(play);
+        let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
+            || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
+            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr));
+        let navs: Vec<u32> = MENU_ACTIONS
+            .iter()
+            .zip(menu_ptrs.iter_mut())
+            .filter_map(|(&id, cached)| action_active(find_action(base, id, cached)).then_some(id))
+            .collect();
+        let nav = !navs.is_empty();
+        // (Not while the key is still down: the actions come on a frame or two after it.)
+        if !radial && WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            WHEEL_OPENED.store(false, Ordering::Relaxed);
+        }
+        let radial = radial && WHEEL_OPENED.load(Ordering::Relaxed);
+        let (menu, wheel) = context(action_active(play), nav, wheel_hold_active(now), radial);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
         let map = menu && (action_active(map_move) || action_active(map_acc));
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
-        let wheel = !menu
-            && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
-                || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
-                || wheel_hold_active(now));
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
         let wheel_changed = IN_WHEEL.swap(wheel, Ordering::Relaxed) != wheel;
         IN_VEHICLE.store(veh, Ordering::Relaxed);
         if menu_changed || map_changed || wheel_changed {
-            tracing::info!(target: "keyboard_events", menu, map, wheel, veh, "input context changed");
+            tracing::info!(
+                target: "keyboard_events",
+                menu,
+                map,
+                wheel,
+                veh,
+                walking = action_active(play),
+                menu_actions = ?navs.iter().map(|id| format!("{id:#010x}")).collect::<Vec<_>>(),
+                "input context changed"
+            );
         }
         if menu_changed {
             WALKING.store(false, Ordering::Relaxed);
-            *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
             STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
-            release_all_held();
+            // Out of a "menu" for a wheel opened in it (`context`): the key
+            // that opened it stays down, or the wheel would close at once.
+            if !wheel {
+                *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                release_all_held(menu);
+                if !menu {
+                    press_again(base, veh);
+                }
+            }
         } else if veh != was_veh {
             if veh {
                 WALKING.store(false, Ordering::Relaxed);
@@ -490,38 +609,167 @@ fn apply_release(held: &mut Vec<HeldKey>, key: u32, mut emit: impl FnMut(u32, u3
     }
 }
 
-fn send_pad_event(object: usize, handler: Handler, source: u32, kind: u32, value: f32) {
-    let ev = Event {
-        source: source << 8 | PAD_INDEX,
-        kind,
-        extra: 0,
-        value,
-    };
-    // SAFETY: the title's event buffer handler locks object+8 internally before appending.
-    unsafe { handler(object as *mut c_void, &ev) };
+/// Pad events made outside a key's own event (by [`watch_menus`]: held keys
+/// released and pressed again out of a menu, or taken over by a vehicle),
+/// until [`flush`] sends them ahead of the next key's.
+///
+/// Sent at once, on their own, any of them put up the title's "controller
+/// disconnected" screen within 50 ms, and it stayed while the key was held.
+/// In the first mission's boat with W held (diag runs 2026-12-02, keys from a
+/// file): D's ramp to full lock, whose steps after the first came from the
+/// watch, did it 6 times in 6, its last step alone too, none without the
+/// steps; W pressed again out of the pause menu did it, and so out of that
+/// screen. A key's own pad event followed by the key's event never did; the
+/// two the other way round did at every press, W's too. The title's thread
+/// is not it: the keyboard's events come on several of its threads.
+static PENDING: std::sync::Mutex<Vec<Event>> = std::sync::Mutex::new(Vec::new());
+
+fn send_pad_event(source: u32, kind: u32, value: f32) {
+    PENDING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Event {
+            source: source << 8 | PAD_INDEX,
+            kind,
+            extra: 0,
+            value,
+        });
 }
 
-/// Releases all held translated pad sources (e.g. when entering/exiting a menu so movement doesn't stick).
-fn release_all_held() {
-    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
-    let Some((object, handler)) = target else {
+/// Sends the pad events kept back ([`PENDING`]) to the title's buffer, in a
+/// key's event ([`relay`]) before the key's own: the next key pressed or
+/// released, at the latest the release of the key they are of.
+fn flush() {
+    let events = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|p| p.into_inner()));
+    if events.is_empty() {
+        return;
+    }
+    let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) else {
+        return;
+    };
+    for ev in &events {
+        // SAFETY: the title's event buffer handler locks object+8 internally before appending.
+        unsafe { handler(object as *mut c_void, ev) };
+    }
+}
+
+/// Keys still down ([`DOWN`]) as their play actions, out of a menu: held
+/// through it, they were released at its start and are not pressed anew by
+/// the hand (session play-1201-1912: W and D in the boat, released under the
+/// title's controller overlay, did nothing once it went). Not the arrow keys
+/// while they are the d-pad, keys of the walk switches, nor a wheel's key.
+fn press_again(base: usize, veh: bool) {
+    if RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+        return;
+    }
+    let down = DOWN.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if down.is_empty() {
+        return;
+    }
+    // (HELD before KEY_MAP, as `retranslate_held` takes them.)
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
+    for key in down {
+        if held.iter().any(|h| h.key == key) || (arrows_are_dpad() && ARROWS.contains(&key)) {
+            continue;
+        }
+        let Some((_, play, _)) = map.entries.iter().find(|(k, _, _)| *k == key) else {
+            continue;
+        };
+        if matches!(play.first(), Some(&WALK_TOGGLE | &WALK_HOLD)) {
+            continue;
+        }
+        let Some((id, sources)) = resolve_active_sources(base, play) else {
+            continue;
+        };
+        if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL)
+            || (id == VEH_RADIO_ACTION && veh)
+        {
+            continue;
+        }
+        apply_press_many(&mut held, key, &sources, |src, kind, val| {
+            send_pad_event(src, kind, val)
+        });
+        tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), "key still down pressed again after a menu");
+    }
+}
+
+/// The sticks and triggers the keys hold now, as the stand-in pad's reading
+/// has them: `[left x, left y, right x, right y, left trigger, right trigger]`,
+/// up being +y there where the title's sources have it -1, steering as its
+/// ramp has it, walking scaled as its sources are.
+///
+/// The keys reach the title as events of the pad's sources; its reading
+/// stayed at rest meanwhile while the keyboard's held the keys. The title then
+/// took the keyboard for the device in use: in the first mission's boat,
+/// steering with A or D, it turned walking off and only its cursor's accept on
+/// (`INPUT_CURSOR_ACCEPT`) 80-170 ms after the key went down, for as long as a
+/// key was held, and showed its controller-disconnected screen; each key
+/// event brought the pad back for 100 ms (session play-1201-2248: 77 times
+/// in ten minutes). With what the keys hold in the reading too, the pad is in
+/// use while they are. Axes only: a value given twice is the same value, a
+/// button pressed twice is two presses.
+pub fn held_axes() -> [f32; 6] {
+    let held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if held.is_empty() {
+        return [0.0; 6];
+    }
+    let in_veh = IN_VEHICLE.load(Ordering::Relaxed);
+    let walk = WALKING.load(Ordering::Relaxed) && !in_veh && !IN_MENU.load(Ordering::Relaxed);
+    let stick = |source: u32| {
+        let v = axis_value(&held, source);
+        if walk { v * WALK_SCALE } else { v }
+    };
+    let lx = {
+        let ramp = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner());
+        if in_veh && ramp.active {
+            ramp.current
+        } else {
+            stick(0x3010)
+        }
+    };
+    [
+        lx,
+        -stick(0x3011),
+        axis_value(&held, 0x3012),
+        -axis_value(&held, 0x3013),
+        axis_value(&held, 0x3009),
+        axis_value(&held, 0x300c),
+    ]
+}
+
+/// Releases all held translated pad sources (e.g. when entering/exiting a menu so movement doesn't
+/// stick). Into a menu at once, where they did not bring up the controller screen (and a menu
+/// that saw W's trigger held would act on it); out of one with the next key ([`PENDING`]).
+fn release_all_held(into_menu: bool) {
+    let Some((object, handler)) = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()) else {
         return;
     };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
     let keys: Vec<u32> = held.iter().map(|h| h.key).collect();
     for k in keys {
-        apply_release(&mut held, k, |src, kind, val| {
-            send_pad_event(object, handler, src, kind, val)
+        apply_release(&mut held, k, |source, kind, value| {
+            if into_menu {
+                let ev = Event {
+                    source: source << 8 | PAD_INDEX,
+                    kind,
+                    extra: 0,
+                    value,
+                };
+                // SAFETY: the title's event buffer handler locks object+8 internally before appending.
+                unsafe { handler(object as *mut c_void, &ev) };
+            } else {
+                send_pad_event(source, kind, value);
+            }
         });
     }
 }
 
 /// Re-evaluates held keys when play context changes (e.g. holding W while getting into a car).
 fn retranslate_held(base: usize, in_menu: bool) {
-    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
-    let Some((object, handler)) = target else {
+    if RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
         return;
-    };
+    }
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
     if held.is_empty() {
         return;
@@ -557,10 +805,10 @@ fn retranslate_held(base: usize, in_menu: bool) {
                 .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= 1e-4);
         if !same {
             apply_release(&mut held, key, |src, kind, val| {
-                send_pad_event(object, handler, src, kind, val)
+                send_pad_event(src, kind, val)
             });
             apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
-                send_pad_event(object, handler, src, kind, val)
+                send_pad_event(src, kind, val)
             });
         }
     }
@@ -775,18 +1023,21 @@ unsafe fn translate(me: &Relay, e: &Event) {
         };
         (play.clone(), menu.clone())
     };
+    {
+        let mut down = DOWN.lock().unwrap_or_else(|p| p.into_inner());
+        match e.kind {
+            7 if !down.contains(&key) => down.push(key),
+            11 => down.retain(|&k| k != key),
+            _ => {}
+        }
+    }
     let base = IMAGE.load(Ordering::Relaxed);
-    // SAFETY (both): the title's action array and its objects, read only.
-    let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
-    let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
-    let in_menu = {
-        let count = read32(base + ACTION_COUNT) as usize;
-        let array = read(base + ACTION_ARRAY);
-        (0..count)
-            .map(|i| array + i * 0x160)
-            .find(|&a| read32(a + 0x128) == PLAY_ACTION)
-            .is_some_and(|a| read32(a + 0x158) & 2 == 0)
-    };
+    let in_menu = in_menu_now(base) && !IN_WHEEL.load(Ordering::Relaxed);
+    // In play the arrow keys are the stand-in pad's d-pad ([`arrows_are_dpad`]);
+    // one pressed in a menu is still released below.
+    if e.kind == 7 && !in_menu && arrows_are_dpad() && ARROWS.contains(&key) {
+        return;
+    }
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu {
         menu.iter().chain(play.iter()).copied().collect()
@@ -857,24 +1108,26 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if let Some((id, sources)) = resolve_active_sources(base, &actions) {
-                if !in_menu {
-                    if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
-                        IN_WHEEL.store(true, Ordering::Relaxed);
-                    } else if id == VEH_RADIO_ACTION && in_veh {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
-                            key,
-                            std::time::Instant::now(),
-                            std::time::Duration::from_millis(160),
-                        ));
-                    }
+                // (Also where walking is off: a wheel's key that opens it is
+                // play, `context`.)
+                if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                } else if id == VEH_RADIO_ACTION && in_veh {
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
+                        key,
+                        std::time::Instant::now(),
+                        std::time::Duration::from_millis(160),
+                    ));
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
                 }
             }
@@ -1250,6 +1503,32 @@ mod tests {
         assert_eq!(joaat("INPUT_MOVE_UD"), 0xfda8_3190);
         assert_eq!(joaat("INPUT_VEH_ACCELERATE"), 0x5b9f_d4e2);
         assert_eq!(joaat("input_jump"), 0xd9d0_e1c0);
+    }
+
+    /// A menu is walking off with a menu's own action on: a scripted scene
+    /// that only took walking away is play (the mouse looks around there), a
+    /// wheel held open is play also in a menu's place, and in play the
+    /// wheel's own actions say it is open.
+    #[test]
+    fn a_menu_needs_its_own_actions_and_a_wheel_held_open_is_play() {
+        // (walking, a menu's action, wheel key held, wheel's actions) -> (menu, wheel)
+        assert_eq!(context(false, true, false, false), (true, false));
+        assert_eq!(context(false, true, false, true), (true, false));
+        assert_eq!(context(false, false, false, false), (false, false));
+        assert_eq!(context(false, false, false, true), (false, true));
+        assert_eq!(context(false, false, true, false), (false, true));
+        assert_eq!(context(false, true, true, false), (false, true));
+        assert_eq!(context(true, false, false, true), (false, true));
+        assert_eq!(context(true, true, false, false), (false, false));
+        assert_eq!(context(true, false, true, false), (false, true));
+    }
+
+    #[test]
+    fn menu_actions_hash_to_the_titles_ids() {
+        // (Ids the keys found active in a menu: run play-1201-1650.)
+        assert_eq!(MENU_ACTIONS[0], 0xc7b5_340a);
+        assert_eq!(MENU_ACTIONS[11], MAP_MOVE_ACTION);
+        assert_eq!(joaat("INPUT_MAP_MENU_ACCEPT"), MAP_ACCEPT_ACTION);
     }
 
     #[test]

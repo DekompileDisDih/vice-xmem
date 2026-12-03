@@ -37,7 +37,12 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
-        let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").unwrap_or_else(|_| "10".into());
+        // Unset: the title's interval, as this switch's documentation says.
+        // It defaulted to 10 ms, a benchmark's value, and that ran the frame
+        // clock at 100 ticks a second beside audio played in real time: the
+        // two drifted apart, about three times over in the world, where the
+        // title asks 33.333 ms and the menus ask 16.667.
+        let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
         if spec.trim() == "title" {
             return None;
         }
