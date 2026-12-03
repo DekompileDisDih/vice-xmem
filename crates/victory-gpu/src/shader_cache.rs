@@ -124,7 +124,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"rt_wave_uniform_v1\0");
         }
         if victory_shader::emit::hw_bvh() {
-            bytes.extend_from_slice(b"hw_bvh_lift_v17\0");
+            bytes.extend_from_slice(b"hw_bvh_lift_v18\0");
         }
         if victory_shader::emit::hw_bvh_alpha() {
             bytes.extend_from_slice(b"hw_bvh_alpha_v2\0");

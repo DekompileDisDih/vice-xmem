@@ -2555,49 +2555,60 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             continue;
         };
 
-        // Forward reachability from `exit` tracking whether lanes that were active
-        // in `body` can still be active in each post-loop block.
-        // When an enclosing `if / else` flips `EXEC` via `s_andn2_b* S(126), ...`
-        // + `s_cbranch_execz`, the `not_taken` (`else`) body runs strictly on lanes
-        // that were INACTIVE during `body`; `s_mov_b*`/`s_or_b*` writing `S(126)`
-        // conservatively restores `Active`.
+        // Forward reachability from `exit` tracking which post-loop blocks can
+        // execute lanes that were active in `body`:
+        // 1. Collect `post_exit`: all blocks outside `body` reachable from `exit`.
+        // 2. Walk from `exit`: at any `s_andn2_* S(126), saved, exec` +
+        //    `s_cbranch_execz` whose `saved` mask was defined BEFORE `body`
+        //    (neither in `body` nor in `post_exit`, i.e. an enclosing `if / else`),
+        //    every lane active in `body` is guaranteed OFF throughout the `else`
+        //    region (`not_taken .. taken`), so `active_blocks` follows only `taken`
+        //    (the merge block after `else`). Post-loop `if / else` pairs have
+        //    `saved` defined inside `post_exit` and visit both arms conservatively.
+        let mut post_exit: HashSet<usize> = HashSet::new();
+        let mut pe_work: Vec<usize> = vec![exit];
+        post_exit.insert(exit);
+        while let Some(b) = pe_work.pop() {
+            for s in p.blocks[b].exit.successors() {
+                if !body.contains(&s) && post_exit.insert(s) {
+                    pe_work.push(s);
+                }
+            }
+        }
         let mut active_blocks: HashSet<usize> = HashSet::new();
-        let mut reach_vis: HashSet<(usize, bool)> = HashSet::new();
-        let mut reach_work: Vec<(usize, bool)> = vec![(exit, true)];
-        reach_vis.insert((exit, true));
-        while let Some((b, is_active)) = reach_work.pop() {
+        let mut reach_work: Vec<usize> = vec![exit];
+        active_blocks.insert(exit);
+        while let Some(b) = reach_work.pop() {
             let blk = &p.blocks[b];
-            let last_exec_op = blk
+            let enclosing_else_flip = blk
                 .insts
                 .iter()
                 .rev()
                 .find(|ins| ins.writes.iter().any(|&(wr, _)| wr == Reg::S(126)))
-                .map(|ins| ins.name());
-            let restores_exec = last_exec_op
-                .is_some_and(|nm| nm.starts_with("s_mov_") || nm.starts_with("s_or_"));
-            let flips_exec = last_exec_op.is_some_and(|nm| nm.starts_with("s_andn2_"));
+                .filter(|ins| ins.name().starts_with("s_andn2_"))
+                .is_some_and(|ins| {
+                    let saved = ins.reads.iter().find(|&&(r, _)| !matches!(r, Reg::S(126 | 127)));
+                    saved.is_some_and(|&(_, sv)| {
+                        def_block
+                            .get(&sv)
+                            .is_none_or(|db| !body.contains(db) && !post_exit.contains(db))
+                    })
+                });
             let term_execz = blk
                 .insts
                 .last()
                 .is_some_and(|ins| ins.name() == "s_cbranch_execz");
-            if is_active || restores_exec {
-                active_blocks.insert(b);
-            }
-            if flips_exec
+            if enclosing_else_flip
                 && term_execz
-                && let crate::ir::Exit::Branch { taken, not_taken } = blk.exit
+                && let crate::ir::Exit::Branch { taken, .. } = blk.exit
             {
-                if !body.contains(&taken) && reach_vis.insert((taken, is_active)) {
-                    reach_work.push((taken, is_active));
-                }
-                if !body.contains(&not_taken) && reach_vis.insert((not_taken, !is_active)) {
-                    reach_work.push((not_taken, !is_active));
+                if !body.contains(&taken) && active_blocks.insert(taken) {
+                    reach_work.push(taken);
                 }
             } else {
-                let next_active = if restores_exec { true } else { is_active };
                 for s in blk.exit.successors() {
-                    if !body.contains(&s) && reach_vis.insert((s, next_active)) {
-                        reach_work.push((s, next_active));
+                    if !body.contains(&s) && active_blocks.insert(s) {
+                        reach_work.push(s);
                     }
                 }
             }
@@ -2613,7 +2624,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         let mut outside_phis: HashMap<Value, &[Value]> = HashMap::new();
         let mut live_work: Vec<(Value, &'static str)> = Vec::new();
         let mut live_visited: HashSet<Value> = HashSet::new();
-        let mut active_work: Vec<(Value, &'static str)> = Vec::new();
+        let mut active_work: Vec<(Value, (usize, &'static str))> = Vec::new();
         let mut active_visited: HashSet<Value> = HashSet::new();
         for (b, block) in p.blocks.iter().enumerate() {
             if body.contains(&b) {
@@ -2663,7 +2674,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                             live_work.push((r, inst.name()));
                         }
                         if in_active && active_visited.insert(r) {
-                            active_work.push((r, inst.name()));
+                            active_work.push((r, (b, inst.name())));
                         }
                     }
                     if def_block.get(&r).is_some_and(|db| body.contains(db))
@@ -2686,7 +2697,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 }
             }
         }
-        let mut real_live_active: HashMap<Value, &'static str> = HashMap::new();
+        let mut real_live_active: HashMap<Value, (usize, &'static str)> = HashMap::new();
         while let Some((v, user)) = active_work.pop() {
             if def_block.get(&v).is_some_and(|db| body.contains(db)) {
                 real_live_active.entry(v).or_insert(user);
@@ -3024,7 +3035,10 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         }
                         None => "unknown".into(),
                     };
-                    let user = real_live.get(&v).copied().unwrap_or("?");
+                    let user = real_live_active
+                        .get(&v)
+                        .map(|(ub, un)| format!("b{ub}:{un}"))
+                        .unwrap_or_else(|| real_live.get(&v).copied().unwrap_or("?").to_string());
                     bad_out = Some(format!("{desc}@{user}"));
                     if !hw_bvh_diag() {
                         break;
