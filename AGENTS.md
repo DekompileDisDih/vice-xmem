@@ -36,13 +36,13 @@ Every major performance change should move the codebase toward these four pillar
    - *Problem:* All 332 BVH build/refit + 14 RT compute dispatches run serially on the single host graphics queue.
    - *Direction:* Give compute queues a real host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue behind `VICTORY_ASYNC_COMPUTE=1`, translating cross-queue waits/signals into real GPU `ID3D12CommandQueue::Wait` / `Signal` calls so BVH/RT compute overlaps with graphics rasterization on RDNA 4 CUs.
 
-3. **Pillar 3 — Unified-Memory CPU Overhead & Streaming Stalls (`watch.rs`, `resource.rs`, `descriptor/host.rs`, `texture.rs`)**
-   - *Problem:* Steady-state CPU is already fast (`preparing_ms ≈ 8–11 ms`, GPU 95–96% busy), but fast movement/streaming spikes `refresh all_ms` to `15–31 ms` (`preparing_ms = 23–33 ms`), starving the GPU down to 60–78% busy.
-   - *Direction:* Eliminate streaming `refresh` stalls, keep `VICTORY_PLACED_SHARDS=1` + `VICTORY_ROOM_PERCENT=94` + `VICTORY_TITLE_AFFINITY=spread` clean, and investigate the `um/lazy.rs` / placed-texture overlap warnings behind random black/flickering textures.
+3. **Pillar 3 — Unified-Memory CPU Overhead & Non-Draining `CopyPageMappingsBatchX` (`queue.rs`, `host.rs`, `xmem.rs`, `watch.rs`, `descriptor/host.rs`)**
+   - *Problem:* 20-bucket `victory-submit` profiling (`other_ms = 0.0`) proved `map_drain_ms = 23–42 ms/frame` (~50% of frame time!) because `CopyPageMappingsBatchX` (`3.5–5.2×/frame`) calls `host.queue_drained()` (`vkd3d-proton::LockCommandQueue`), draining the entire GPU queue 4–5×/frame even though `replacements = 0` out of 311k page ops.
+   - *Direction:* Implement `VICTORY_ASYNC_MAP=1`: apply `Mode::Open` immediately with zero queue drain, defer `Mode::Close` as `Late::Unmap` on `victory-relay` behind the latest `Flight` fence, and only settle overlapping pending unmaps or fall back to `queue_drained` on `Mode::Replace`. Keep `VICTORY_PLACED_SHARDS=1` + `VICTORY_ROOM_PERCENT=94` + `VICTORY_TITLE_AFFINITY=spread` clean.
 
-4. **Pillar 4 — 2-Stage Pipelined Submission (`queue/behind.rs`, `list/thin.rs`)**
-   - *Problem:* Once GPU frame time drops below `35 ms`, `victory-submit` (`40–48 ms` busy) will become the next ceiling.
-   - *Direction:* Split `Lane::serve` into a 2-stage pipeline (prepare submission `N+1` while `N` submits) and coalesce dynamic descriptor copies (`DynCopyQueue`).
+4. **Pillar 4 — `prep_def_ms` Optimization + 2-Stage Pipelined Submission (`queue/behind.rs`, `host.rs`, `list/thin.rs`)**
+   - *Problem:* After `map_drain_ms`, `prep_ms = 18–34 ms/frame` (dominated by `prep_def_ms = 8–24 ms`: `run_deferred` + `batch.fill`/`flush`) + `land_ms = 2–13 ms` keep the single `victory-submit` thread above 30 ms.
+   - *Direction:* Optimize `prep_def_ms` and split `Lane::serve` into a 2-stage pipeline (`VICTORY_PIPE_SUBMIT=1`: Stage A `victory-prep` prepares submission `N+1` while Stage B `victory-submit` executes/lands `N`).
 
 ---
 
@@ -76,6 +76,7 @@ Every major performance change should move the codebase toward these four pillar
    - **Never** let `hw_bvh::sync_frame*` clobber compute root signature, PSO, or bound descriptor tables (`memory_ready` must run before `record_tables`, and restore compute root sig + PSO when `hw_bvh_ran`).
    - **Never** misclassify `image_sample(tex, uv(bary_u, bary_v))` as a barycentric live-out in `rt_lift.rs` (causes black textures).
    - **Never** use `CreateCommittedResource` per BLAS in `hw_bvh.rs` — always sub-allocate inside 64 MiB `BlasSlab` heaps.
+   - **Never** let `VICTORY_ASYNC_MAP=1` execute `Mode::Open` or CPU `VirtualFree`/`Unmap` on a VA overlapping `Line.pending_unmaps` without calling `settle_unmaps()` first; always fall back to `queue_drained` on `Mode::Replace`.
 3. **Feature Switches, Honesty & Safety:**
    - Every new optimization must be gated behind an opt-in `VICTORY_*` environment variable (off by default) with a doc comment **at the exact site where the variable is read**.
    - **No FPS crutches:** Always benchmark **real rendered FPS** (no `FG=1`, no `VICTORY_FFX_SCALE=0.5`).

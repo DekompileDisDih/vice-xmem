@@ -953,10 +953,60 @@ pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
     let _ = ALLOCATOR.set((alloc, free));
 }
 
+/// Outcome of attempting to apply a [`PagePlan`] asynchronously without
+/// draining the host GPU queue (`VICTORY_ASYNC_MAP=1`).
+pub enum MapStep {
+    /// All map (`Open`) operations were applied immediately; there are no
+    /// unmaps to defer.
+    Done(bool),
+    /// All map (`Open`) operations were applied immediately (`bool`); the
+    /// remaining unmap (`Close`) operations must be fence-deferred behind the
+    /// latest in-flight GPU submission (`Late::Unmap`) with their VA ranges.
+    DeferUnmaps(bool, Vec<(usize, usize)>, Box<dyn FnOnce() -> bool + Send>),
+    /// The batch contains a `Replace` (already-mapped VA) or self-overlapping
+    /// VA and must run inside `host.queue_drained(...)`.
+    NeedsDrain(Box<dyn FnOnce() -> bool + Send>),
+}
+
+/// A planned `CopyPageMappingsBatchX` operation returned by [`PagePlanner`].
+pub struct PagePlan {
+    /// Coalesced `(base, end)` target VA ranges being mapped (`from != 0`).
+    pub map_ranges: Vec<(usize, usize)>,
+    run: Box<dyn FnOnce(bool) -> MapStep + Send>,
+}
+
+impl PagePlan {
+    pub fn new(
+        map_ranges: Vec<(usize, usize)>,
+        run: impl FnOnce(bool) -> MapStep + Send + 'static,
+    ) -> Self {
+        Self {
+            map_ranges,
+            run: Box::new(run),
+        }
+    }
+
+    /// Consumes the plan and returns a closure that runs all operations in
+    /// original order (used when `VICTORY_ASYNC_MAP=0` or no host exists).
+    pub fn into_all(self) -> Box<dyn FnOnce() -> bool + Send> {
+        let run = self.run;
+        Box::new(move || match run(false) {
+            MapStep::Done(ok) => ok,
+            MapStep::NeedsDrain(f) => f(),
+            MapStep::DeferUnmaps(ok, _, f) => ok & f(),
+        })
+    }
+
+    /// Attempts to apply `Open` operations immediately and split out `Close`
+    /// operations for fence-deferred unmapping (`VICTORY_ASYNC_MAP=1`).
+    pub fn try_async(self) -> MapStep {
+        (self.run)(true)
+    }
+}
+
 /// Plans the mapping of physical pages of title memory at other addresses,
-/// `(to, from, len)` each in order (`from` 0 unmaps): what it returns maps
-/// them, false on failure.
-pub(crate) type PagePlanner = fn(&[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send>;
+/// `(to, from, len)` each in order (`from` 0 unmaps).
+pub(crate) type PagePlanner = fn(&[(u64, u64, u64)]) -> PagePlan;
 
 static PAGE_PLANNER: std::sync::OnceLock<PagePlanner> = std::sync::OnceLock::new();
 

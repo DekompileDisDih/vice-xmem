@@ -764,19 +764,31 @@ impl Work for Job {
                 }
                 // (A part that had no list is one all the same.)
                 QUEUED.fetch_sub(1 + parts.len() as u64, Relaxed);
+                let t_sig = Instant::now();
                 for (fence, value) in signals {
                     if !crate::host::late_signal(fence, value) {
                         crate::fence::set(fence as This, value);
                     }
                 }
+                crate::host::SUBMIT_SPLIT_US[11]
+                    .fetch_add(t_sig.elapsed().as_micros() as u64, Relaxed);
             }
             Job::Signal(fence, value) => {
+                let t_sig = Instant::now();
                 if !crate::host::late_signal(fence, value) {
                     crate::fence::set(fence as This, value);
                 }
+                crate::host::SUBMIT_SPLIT_US[11]
+                    .fetch_add(t_sig.elapsed().as_micros() as u64, Relaxed);
             }
-            Job::Map(apply) => apply(),
+            Job::Map(apply) => {
+                let t_map = Instant::now();
+                apply();
+                crate::host::SUBMIT_SPLIT_US[7]
+                    .fetch_add(t_map.elapsed().as_micros() as u64, Relaxed);
+            }
             Job::Present(texture, overlay, shown) => {
+                let t_pres = Instant::now();
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -795,6 +807,8 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                crate::host::SUBMIT_SPLIT_US[5]
+                    .fetch_add(t_pres.elapsed().as_micros() as u64, Relaxed);
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -1028,13 +1042,46 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    let sp: [f64; 12] = std::array::from_fn(|i| {
+        crate::host::SUBMIT_SPLIT_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames
+    });
+    let map_drain_ms =
+        crate::host::SUBMIT_SPLIT_US[12].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let map_bind_ms =
+        crate::host::SUBMIT_SPLIT_US[13].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let map_calls = crate::host::SUBMIT_SPLIT_US[14].swap(0, Relaxed) as f64 / frames;
+    let prep_ask_ms =
+        crate::host::SUBMIT_SPLIT_US[15].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let prep_ref_ms =
+        crate::host::SUBMIT_SPLIT_US[16].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let prep_def_ms =
+        crate::host::SUBMIT_SPLIT_US[17].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let prep_card_ms =
+        crate::host::SUBMIT_SPLIT_US[18].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let prep_heaps_ms =
+        crate::host::SUBMIT_SPLIT_US[19].swap(0, Relaxed) as f64 / 1000.0 / frames;
+    let busy = ms(BUSY);
+    let accounted: f64 = sp.iter().sum();
     tracing::info!(
         target: "stats",
         submissions = crate::two(s[RUNS] / frames),
         presents = crate::two(s[PRESENTS] / frames),
         queued = crate::two(s[DEPTH] / s[RUNS].max(1.0)),
         deepest = s[DEEPEST],
-        busy_ms = crate::two(ms(BUSY)),
+        busy_ms = crate::two(busy),
+        prep_ms = crate::two(sp[6]),
+        map_ms = crate::two(sp[7]),
+        lock_ms = crate::two(sp[8]),
+        pre_wait_ms = crate::two(sp[0]),
+        heaps_ms = crate::two(sp[1]),
+        sweep_ms = crate::two(sp[2]),
+        placed_ms = crate::two(sp[9]),
+        exec_ms = crate::two(sp[3]),
+        post_ms = crate::two(sp[10]),
+        land_ms = crate::two(sp[4]),
+        sig_ms = crate::two(sp[11]),
+        present_ms = crate::two(sp[5]),
+        other_ms = crate::two((busy - accounted).max(0.0)),
         title_room_ms = crate::two(ms(ROOM)),
         title_present_ms = crate::two(ms(AT_PRESENT)),
         title_drain_ms = crate::two(ms(DRAINING)),
@@ -1042,6 +1089,35 @@ pub(super) fn line(frames: f64) {
         unmet_waits = crate::two(s[FORCED] / frames),
         joined = crate::two(s[JOINED] / frames),
         "sender"
+    );
+    let am_async = crate::host::ASYNC_MAP_STATS[0].swap(0, Relaxed) as f64 / frames;
+    let am_defer = crate::host::ASYNC_MAP_STATS[1].swap(0, Relaxed) as f64 / frames;
+    let am_fall = crate::host::ASYNC_MAP_STATS[2].swap(0, Relaxed) as f64 / frames;
+    let am_stall = crate::host::ASYNC_MAP_STATS[3].swap(0, Relaxed) as f64 / frames;
+    let pd: [f64; 6] = std::array::from_fn(|i| {
+        crate::host::PREP_DEF_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames
+    });
+    tracing::info!(
+        target: "stats",
+        map_calls = crate::two(map_calls),
+        map_drain_ms = crate::two(map_drain_ms),
+        map_bind_ms = crate::two(map_bind_ms),
+        am_async = crate::two(am_async),
+        am_defer = crate::two(am_defer),
+        am_fall = crate::two(am_fall),
+        am_stall = crate::two(am_stall),
+        prep_ask_ms = crate::two(prep_ask_ms),
+        prep_ref_ms = crate::two(prep_ref_ms),
+        prep_def_ms = crate::two(prep_def_ms),
+        def_copy = crate::two(pd[0]),
+        def_placed = crate::two(pd[1]),
+        def_host = crate::two(pd[2]),
+        def_prel = crate::two(pd[3]),
+        def_fill = crate::two(pd[4]),
+        def_flush = crate::two(pd[5]),
+        prep_card_ms = crate::two(prep_card_ms),
+        prep_heaps_ms = crate::two(prep_heaps_ms),
+        "submit_detail"
     );
 }
 

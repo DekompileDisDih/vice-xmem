@@ -533,6 +533,47 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Opt-in non-draining, fence-ordered `CopyPageMappingsBatchX` (`VICTORY_ASYNC_MAP=1`).
+/// When enabled:
+/// - `Mode::Open` (mapping into unmapped VA) applies immediately without calling
+///   `host.queue_drained()` (`vkd3d-proton::LockCommandQueue`), after settling any
+///   overlapping pending deferred unmaps.
+/// - `Mode::Close` (unmapping VA) is enqueued as `Late::Unmap` behind the latest
+///   in-flight GPU submission and executed on `victory-relay` once that fence lands.
+/// - `Mode::Replace` (or self-overlapping batches) falls back to `host.queue_drained()`.
+pub(crate) fn async_map() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_ASYNC_MAP").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_ASYNC_MAP=1: non-draining Open + fence-deferred Late::Unmap");
+        }
+        on
+    })
+}
+
+/// Per-frame counters for `VICTORY_ASYNC_MAP=1`:
+/// `[0]` async batches applied without drain, `[1]` deferred Late::Unmap batches,
+/// `[2]` Replace/self-overlap fallbacks to queue_drained, `[3]` pending-unmap overlap stalls.
+pub(crate) static ASYNC_MAP_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Per-frame microsecond breakdown of `prep_def_ms`:
+/// `[0]` Step::Copy, `[1]` Step::Placed, `[2]` Step::Run/Host,
+/// `[3]` list.prelude(), `[4]` batch.fill(), `[5]` batch.flush().
+pub(crate) static PREP_DEF_US: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Per-frame microsecond breakdown of `victory-submit` inside `Job::go`:
+/// `[0]` pre-flight wait, `[1]` heap sync, `[2]` sweep, `[3]` ExecuteCommandLists,
+/// `[4]` post-submit settle/land, `[5]` present, `[6]` preparing, `[7]` Job::Map,
+/// `[8]` submitted.lock(), `[9]` placed_sent(), `[10]` post-exec/line push, `[11]` signals,
+/// `[12]` map: queue_drained lock, `[13]` map: bind::apply, `[14]` map: call count,
+/// `[15]` prep: ask_once, `[16]` prep: refresh_front, `[17]` prep: run_deferred+flush,
+/// `[18]` prep: card_before, `[19]` prep: heaps_wait+make_waiting+before_send.
+pub(crate) static SUBMIT_SPLIT_US: [std::sync::atomic::AtomicU64; 20] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
 /// The card's clock, for the frame line of every run, in microseconds since
 /// the last one: how long the card had nothing of ours queued; how much of
 /// that while the thread that holds the submission lock was working (the
@@ -2549,6 +2590,10 @@ enum Late {
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
     Signal(usize, u64),
+    /// A fence-deferred `CopyPageMappingsBatchX` unmap (`Mode::Close`) behind
+    /// the flights before it (`VICTORY_ASYNC_MAP=1`): coalesced `(base, end)`
+    /// VA ranges and the closure that applies the unmap on `victory-relay`.
+    Unmap(Vec<(usize, usize)>, Box<dyn FnOnce() -> bool + Send>),
 }
 
 struct Line {
@@ -2556,6 +2601,9 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Coalesced `(base, end)` VA ranges of `Late::Unmap` items currently in
+    /// `line` or being landed by `relay_worker` (`VICTORY_ASYNC_MAP=1`).
+    pending_unmaps: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// A settle has taken the line and is not done: a signal still goes
@@ -2580,6 +2628,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    pending_unmaps: Vec::new(),
     lists: 0,
     settling: false,
     poke: false,
@@ -3094,6 +3143,26 @@ fn late_threads() {
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
+}
+
+/// Waits until no pending fence-deferred `Late::Unmap` (`VICTORY_ASYNC_MAP=1`)
+/// overlaps any `(base, end)` range in `ranges`. Must be called BEFORE locking
+/// `xmem::physical()` so `victory-relay` can acquire it without deadlocking.
+pub fn settle_pending_unmaps(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() || !async_map() {
+        return;
+    }
+    let overlaps = |pending: &[(usize, usize)]| {
+        !pending.is_empty() && ranges.iter().any(|&(from, to)| touches(pending, from, to))
+    };
+    {
+        let line = line();
+        if !overlaps(&line.pending_unmaps) {
+            return;
+        }
+    }
+    ASYNC_MAP_STATS[3].fetch_add(1, Ordering::Relaxed);
+    relay_wait(WHY_SYNC, |line| !overlaps(&line.pending_unmaps));
 }
 
 /// Waits until `done` says so of the line, looked at each
@@ -3874,6 +3943,15 @@ impl Host {
                     crate::fence::set(fence as crate::object::This, value);
                     relay_spent(5, telling)
                 }
+                Late::Unmap(_ranges, apply) => {
+                    if !apply() {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::warn!("a deferred page unmapping failed on victory-relay");
+                        });
+                    }
+                    relay_spent(5, telling)
+                }
             };
         }
         if last > 0 {
@@ -3893,6 +3971,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                pending_unmaps,
                 lists,
                 settling,
                 poke,
@@ -3904,15 +3983,24 @@ impl Host {
             in_hand.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            pending_unmaps.clear();
             *lists = 0;
             let mut ranges = Vec::new();
+            let mut unmap_ranges = Vec::new();
             for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                match item {
+                    Late::Run(flight) => {
+                        *lists += flight.order.len().max(1);
+                        ranges.extend(flight.texture_back_ranges.iter().copied());
+                    }
+                    Late::Unmap(u, _) => {
+                        unmap_ranges.extend(u.iter().copied());
+                    }
+                    _ => {}
                 }
             }
             join_ranges(written, ranges);
+            join_ranges(pending_unmaps, unmap_ranges);
             *settling = false;
             // The landed lists are reset, and what queues stand at looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -3999,6 +4087,7 @@ impl Host {
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        let t_land = crate::clock::Instant::now();
         if sizes {
             self.settle(WHY_READ);
         } else if most {
@@ -4010,6 +4099,7 @@ impl Host {
         drop(submitted);
         let _landing = crate::timeline::span("landed lists reset and given back");
         land();
+        SUBMIT_SPLIT_US[4].fetch_add(t_land.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -4054,6 +4144,35 @@ impl Host {
         number
     }
 
+    /// Enqueues a fence-deferred `CopyPageMappingsBatchX` unmap (`Mode::Close`)
+    /// behind all currently in-flight GPU submissions (`VICTORY_ASYNC_MAP=1`).
+    /// Runs immediately if nothing is in flight.
+    pub(crate) fn enqueue_unmap(
+        &self,
+        ranges: Vec<(usize, usize)>,
+        apply: Box<dyn FnOnce() -> bool + Send>,
+    ) {
+        late_threads();
+        let immediate = {
+            let mut line = line();
+            if line.line.is_empty() && !line.settling {
+                Some(apply)
+            } else {
+                join_ranges(&mut line.pending_unmaps, ranges.iter().copied());
+                line.line.push(Late::Unmap(ranges, apply));
+                None
+            }
+        };
+        if let Some(apply) = immediate {
+            if !apply() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("a page unmapping failed"));
+            }
+        } else {
+            RELAY_MOVED.notify_one();
+        }
+    }
+
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
@@ -4074,13 +4193,19 @@ impl Host {
             )
         };
         let queue = self.queue.as_raw();
+        let t_drain = crate::clock::Instant::now();
         unsafe {
             if lock(interop, queue).is_ok() {
                 let _ = unlock(interop, queue);
             }
             release(interop);
         }
-        f()
+        SUBMIT_SPLIT_US[12].fetch_add(t_drain.elapsed().as_micros() as u64, Ordering::Relaxed);
+        SUBMIT_SPLIT_US[14].fetch_add(1, Ordering::Relaxed);
+        let t_bind = crate::clock::Instant::now();
+        let r = f();
+        SUBMIT_SPLIT_US[13].fetch_add(t_bind.elapsed().as_micros() as u64, Ordering::Relaxed);
+        r
     }
 
     /// Waits until everything in the air has landed ([`relay_worker`] lands
@@ -4115,7 +4240,9 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let t_lock = crate::clock::Instant::now();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        SUBMIT_SPLIT_US[8].fetch_add(t_lock.elapsed().as_micros() as u64, Ordering::Relaxed);
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -4128,6 +4255,7 @@ impl Host {
         // waits for them first, one sent ahead only if preparing it reads
         // what they write.
         stage.next("submit: waiting for flights it reads from");
+        let t_pre = crate::clock::Instant::now();
         if !late {
             self.settle(WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
@@ -4142,17 +4270,21 @@ impl Host {
         if late && reads_under_placed(runs) {
             relay_wait(WHY_READ, |_| !reads_under_placed(runs));
         }
+        SUBMIT_SPLIT_US[0].fetch_add(t_pre.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         ahead.part(split::FLIGHTS);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
+        let t_heaps = crate::clock::Instant::now();
         let heaps_synced = match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
+        SUBMIT_SPLIT_US[1].fetch_add(t_heaps.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the sweep");
+        let t_sweep = crate::clock::Instant::now();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -4169,6 +4301,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
+        SUBMIT_SPLIT_US[2].fetch_add(t_sweep.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let started = crate::clock::Instant::now();
@@ -4190,6 +4323,7 @@ impl Host {
         let settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes:
         // per copy, the span of its refreshed ranges.
+        let t_p_ask = crate::clock::Instant::now();
         {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
             for list in runs {
@@ -4212,13 +4346,17 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(split::ASK);
         }
+        SUBMIT_SPLIT_US[15].fetch_add(t_p_ask.elapsed().as_micros() as u64, Ordering::Relaxed);
         // What flights in the air may write.
         let air = line().written.clone();
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
+        let t_p_ref = crate::clock::Instant::now();
         batch.refresh_front(runs);
+        SUBMIT_SPLIT_US[16].fetch_add(t_p_ref.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
+        let t_p_def = crate::clock::Instant::now();
         let use_compute = async_compute()
             && late
             && !runs.is_empty()
@@ -4229,6 +4367,7 @@ impl Host {
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
+            let t_prel = crate::clock::Instant::now();
             if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
                 if use_compute {
                     prelude_lists.push(Some(prelude));
@@ -4236,6 +4375,7 @@ impl Host {
                     lists.push(Some(prelude));
                 }
             }
+            PREP_DEF_US[3].fetch_add(t_prel.elapsed().as_micros() as u64, Ordering::Relaxed);
             // These writes run in the body, after this list's uploads and
             // placed-view copies. The next list's prelude can see them.
             {
@@ -4251,10 +4391,15 @@ impl Host {
             }
             lists.push(list.list.cast().ok());
         }
+        let t_fill = crate::clock::Instant::now();
         batch.fill();
+        PREP_DEF_US[4].fetch_add(t_fill.elapsed().as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the last refreshes");
+        let t_flush = crate::clock::Instant::now();
         batch.flush();
+        PREP_DEF_US[5].fetch_add(t_flush.elapsed().as_micros() as u64, Ordering::Relaxed);
         crate::watch::ask_once_end();
+        SUBMIT_SPLIT_US[17].fetch_add(t_p_def.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]
@@ -4262,12 +4407,14 @@ impl Host {
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
+        let t_p_card = crate::clock::Instant::now();
         let card = self.card_before();
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        SUBMIT_SPLIT_US[18].fetch_add(t_p_card.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(split::CARD);
         stage.next("submit: waiting for the heaps' records");
@@ -4278,6 +4425,7 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         crate::records::before_send();
+        SUBMIT_SPLIT_US[19].fetch_add(heaps_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
@@ -4293,7 +4441,9 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        let t_placed = crate::clock::Instant::now();
         let mut texture_back_ranges = placed_sent(this_submission, runs);
+        SUBMIT_SPLIT_US[9].fetch_add(t_placed.elapsed().as_micros() as u64, Ordering::Relaxed);
         if late {
             let mut compute_fence_val = 0u64;
             if use_compute
@@ -4348,6 +4498,7 @@ impl Host {
                     .iter()
                     .filter_map(|&n| firsts.get(n).copied())
                     .collect();
+                let t_exec = crate::clock::Instant::now();
                 // SAFETY: closed lists; the fence is ours.
                 let signalled = unsafe {
                     image_fence::sending(*submitted);
@@ -4358,6 +4509,8 @@ impl Host {
                     }
                     self.queue.Signal(&self.fence, *submitted)
                 };
+                SUBMIT_SPLIT_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let t_post = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 spans::sent();
                 #[cfg(feature = "diagnostics")]
@@ -4366,6 +4519,7 @@ impl Host {
                 preludes_sent(pooled, *submitted, unsafe {
                     self.fence.GetCompletedValue()
                 });
+                SUBMIT_SPLIT_US[10].fetch_add(t_post.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if let Err(e) = signalled {
                     fail(format_args!(
                         "a submission sent ahead could not be followed by a signal ({e})"
@@ -4387,10 +4541,9 @@ impl Host {
                 .iter()
                 .flat_map(|l| l.deferred().writes.clone())
                 .collect();
-            SUBMISSION_US[0].fetch_add(
-                (prepared - started).saturating_sub(settled).as_micros() as u64,
-                Ordering::Relaxed,
-            );
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            SUBMIT_SPLIT_US[6].fetch_add(prep_us, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -6208,6 +6361,7 @@ impl HostList {
                     // What the card holds there may be another value although
                     // ours did not change.
                     crate::shadow::send_copied(dst, len);
+                    PREP_DEF_US[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len) => {
@@ -6237,6 +6391,7 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    PREP_DEF_US[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -6249,6 +6404,7 @@ impl HostList {
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    let t_host = crate::clock::Instant::now();
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = crate::clock::Instant::now();
@@ -6267,6 +6423,7 @@ impl HostList {
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
                     }
+                    PREP_DEF_US[2].fetch_add(t_host.elapsed().as_micros() as u64, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);

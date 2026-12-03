@@ -157,6 +157,8 @@ pub use inplace::{
     title_memory_view,
 };
 #[cfg(windows)]
+pub use host::settle_pending_unmaps;
+#[cfg(windows)]
 pub use watch::{
     Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
     title_memory_allocated, title_memory_freed, title_memory_remapped, title_memory_remapping,

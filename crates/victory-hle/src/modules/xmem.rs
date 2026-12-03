@@ -984,6 +984,11 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+    // Must run BEFORE locking `physical()` so `victory-relay` can finish any
+    // fence-deferred `Late::Unmap` overlapping `[base, base + n * PAGE)`.
+    if n > 0 {
+        victory_gpu::settle_pending_unmaps(&[(base, base.saturating_add(n.saturating_mul(PAGE)))]);
+    }
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1099,7 +1104,47 @@ pub(crate) extern "system" fn XMemMapPhysicalPagesScatter(
 /// shows at `to` the physical pages shown at `from` (`from` 0 unmaps).
 /// Looked up now, done when what returns is called; false if a source page
 /// is not mapped physical memory.
-pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
+fn coalesce_page_ranges(mut pages: Vec<usize>) -> Vec<(usize, usize)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    pages.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for p in pages {
+        let end = p.saturating_add(PAGE);
+        match out.last_mut() {
+            Some(last) if p <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((p, end)),
+        }
+    }
+    out
+}
+
+fn apply_planned(planned: &[(usize, Option<Slice>)], found: bool) -> bool {
+    let _costed = Costed::begin(None);
+    lift_thread();
+    let mut ok = found;
+    let mut at = 0;
+    while at < planned.len() {
+        let mut physical = physical();
+        let mut ops: Vec<Op> = Vec::new();
+        let mut touched = std::collections::HashSet::new();
+        for (to, slice) in &planned[at..] {
+            if ops.len() == GROUP || !touched.insert(*to) {
+                break;
+            }
+            ops.push(Op::new(*to, slice.clone()));
+            at += 1;
+        }
+        let _changing = victory_gpu::title_memory_remapping();
+        ok &= bind::apply(&mut physical, ops);
+    }
+    ok
+}
+
+pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> victory_gpu::resource::PagePlan {
+    use victory_gpu::resource::{MapStep, PagePlan};
+
     let pages: Vec<(usize, Option<usize>)> = ranges
         .iter()
         .flat_map(|&(to, from, len)| {
@@ -1113,8 +1158,24 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         .any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0))
     {
         tracing::warn!("a page-mapping copy of not whole pages");
-        return Box::new(|| false);
+        return PagePlan::new(Vec::new(), |_| MapStep::Done(false));
     }
+    let mut seen_va = std::collections::HashSet::with_capacity(pages.len());
+    let mut self_overlap = false;
+    let mut map_pages = Vec::new();
+    let mut unmap_pages = Vec::new();
+    for &(to, from) in &pages {
+        if !seen_va.insert(to) {
+            self_overlap = true;
+        }
+        if from.is_some() {
+            map_pages.push(to);
+        } else {
+            unmap_pages.push(to);
+        }
+    }
+    let map_ranges = coalesce_page_ranges(map_pages);
+    let unmap_ranges = coalesce_page_ranges(unmap_pages);
     let mut found = true;
     let planned: Vec<(usize, Option<Slice>)> = {
         let physical = physical();
@@ -1132,26 +1193,34 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
             })
             .collect()
     };
-    Box::new(move || {
-        let _costed = Costed::begin(None);
-        lift_thread();
-        let mut ok = found;
-        let mut at = 0;
-        while at < planned.len() {
-            let mut physical = physical();
-            let mut ops: Vec<Op> = Vec::new();
-            let mut touched = std::collections::HashSet::new();
-            for (to, slice) in &planned[at..] {
-                if ops.len() == GROUP || !touched.insert(*to) {
-                    break;
-                }
-                ops.push(Op::new(*to, slice.clone()));
-                at += 1;
-            }
-            let _changing = victory_gpu::title_memory_remapping();
-            ok &= bind::apply(&mut physical, ops);
+    PagePlan::new(map_ranges, move |try_async| {
+        if !try_async {
+            return MapStep::Done(apply_planned(&planned, found));
         }
-        ok
+        if self_overlap {
+            return MapStep::NeedsDrain(Box::new(move || apply_planned(&planned, found)));
+        }
+        let has_replace = {
+            let physical = physical();
+            planned
+                .iter()
+                .any(|(to, slice)| slice.is_some() && physical.views.contains_key(to))
+        };
+        if has_replace {
+            return MapStep::NeedsDrain(Box::new(move || apply_planned(&planned, found)));
+        }
+        let (opens, closes): (Vec<_>, Vec<_>) =
+            planned.into_iter().partition(|(_, slice)| slice.is_some());
+        let ok = if opens.is_empty() {
+            found
+        } else {
+            apply_planned(&opens, found)
+        };
+        if closes.is_empty() {
+            MapStep::Done(ok)
+        } else {
+            MapStep::DeferUnmaps(ok, unmap_ranges, Box::new(move || apply_planned(&closes, true)))
+        }
     })
 }
 

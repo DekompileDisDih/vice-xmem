@@ -650,8 +650,41 @@ extern "system" fn copy_page_mappings(
     let planned = plan(&gathered);
     let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
         let done = match crate::host::host() {
-            Some(host) => host.queue_drained(planned),
-            None => planned(),
+            Some(host) if crate::host::async_map() => {
+                crate::host::SUBMIT_SPLIT_US[14].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let t_settle = crate::clock::Instant::now();
+                if !planned.map_ranges.is_empty() {
+                    crate::host::settle_pending_unmaps(&planned.map_ranges);
+                }
+                crate::host::SUBMIT_SPLIT_US[12]
+                    .fetch_add(t_settle.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                let t_bind = crate::clock::Instant::now();
+                let step = planned.try_async();
+                crate::host::SUBMIT_SPLIT_US[13]
+                    .fetch_add(t_bind.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+                match step {
+                    crate::resource::MapStep::Done(ok) => {
+                        crate::host::ASYNC_MAP_STATS[0]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        ok
+                    }
+                    crate::resource::MapStep::DeferUnmaps(ok, unmap_ranges, apply_unmaps) => {
+                        crate::host::ASYNC_MAP_STATS[0]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::host::ASYNC_MAP_STATS[1]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        host.enqueue_unmap(unmap_ranges, apply_unmaps);
+                        ok
+                    }
+                    crate::resource::MapStep::NeedsDrain(apply_all) => {
+                        crate::host::ASYNC_MAP_STATS[2]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        host.queue_drained(apply_all)
+                    }
+                }
+            }
+            Some(host) => host.queue_drained(planned.into_all()),
+            None => (planned.into_all())(),
         };
         if !done {
             static ONCE: std::sync::Once = std::sync::Once::new();

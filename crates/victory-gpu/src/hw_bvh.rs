@@ -1803,7 +1803,9 @@ impl HwBvhManager {
         Some(blas_va)
     }
 
-    /// Sub-allocates a 256-byte aligned BLAS slice from shared 64 MiB VRAM slabs.
+    /// Sub-allocates a 256-byte aligned BLAS slice from shared 64 MiB VRAM slabs,
+    /// capped at `VICTORY_HW_BVH_VRAM_MB` (default `1024` MiB) so driving across
+    /// the map cannot overflow 16 GB VRAM.
     fn alloc_blas_slice(&mut self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
         let size = align_up(bytes.max(256), 256);
         if let Some(slab) = self.blas_slabs.last_mut()
@@ -1813,7 +1815,30 @@ impl HwBvhManager {
             slab.used += size;
             return Some((slab.res.clone(), va));
         }
+        let max_bytes: u64 = {
+            static CAP: OnceLock<u64> = OnceLock::new();
+            *CAP.get_or_init(|| {
+                std::env::var("VICTORY_HW_BVH_VRAM_MB")
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(1536)
+                    .saturating_mul(1024 * 1024)
+            })
+        };
+        let used_total: u64 = self.blas_slabs.iter().map(|s| s.size).sum();
         let slab_size = BLAS_SLAB_BYTES.max(size.next_power_of_two());
+        if used_total.saturating_add(slab_size) > max_bytes {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    used_mb = used_total / (1024 * 1024),
+                    cap_mb = max_bytes / (1024 * 1024),
+                    cached_blases = self.blases.len(),
+                    "hw_bvh: BLAS slab VRAM cap reached; skipping new BLAS allocations"
+                );
+            });
+            return None;
+        }
         let res = make_default_uav_buffer(
             &self.device,
             slab_size,
@@ -2630,10 +2655,12 @@ pub(crate) fn sync_frame_in_place(
                 std::sync::atomic::AtomicU64::new(0);
             let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n == 0 || n % 120 == 0 {
+                let blas_mb: u64 = mgr.blas_slabs.iter().map(|s| s.size).sum::<u64>() / (1024 * 1024);
                 tracing::info!(
                     tlas_addr = format_args!("{tlas_addr:#x}"),
                     tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
+                    blas_mb,
                     inst_count,
                     missed = mgr.last_miss_count,
                     "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"

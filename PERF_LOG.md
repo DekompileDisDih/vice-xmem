@@ -66,3 +66,18 @@
 - **Next bottlenecks:**
   1. Unlock the remaining live RTGI/reflection loops (`unclassified_live_out` in `rt_lift.rs`, e.g., remaining `36/54` loops in `0d1cbda2.bin`).
   2. Cut `victory-submit` CPU overhead (`hw_bvh::sync_frame` per-frame BLAS build throttling / async prep + `refresh` stalls / 2-stage pipelined submission).
+
+### 2026-12-03 — `804e109` (`VICTORY_HW_BVH=0` vs `VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1`, 42/54 RT shaders, 175 loops / 143 InlineAHS, 34/36 RTGI)
+- **A/B Baseline (`VICTORY_HW_BVH=0` SW-BVH):** `14.5–14.9 FPS` (`67–69 ms`) at `9.8k` draws, `sender busy_ms = 63–78 ms`, `clock busy_percent = 71–86%`.
+- **With `VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1`:** `15.85–16.9 FPS` (`59.2–63.1 ms`) at `10.0k–11.4k` draws; 20-bucket `victory-submit` profile (`other_ms = 0.00`) proved `map_drain_ms = 23.1–42.25 ms/frame` (`CopyPageMappingsBatchX` calling `host.queue_drained()` / `LockCommandQueue` 3.5–5.2×/frame despite `replacements = 0` out of 311k page ops) and `prep_def_ms = 7.8–24.1 ms/frame` (dominated by `list.prelude()`).
+
+### 2026-12-03 — Phase 1 (`VICTORY_ASYNC_MAP=1` + `hw_bvh` VRAM cap + `VICTORY_ROOM_PERCENT=86`)
+- **Command:** Standard 1080p, RT ON (`RT_PRESET=performance`), `FSR=1`, no FG, `VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1 VICTORY_ASYNC_MAP=1 VICTORY_ROOM_PERCENT=86`.
+- **Results (`play.log`):**
+  - `am_fall = 0.0` (100% of `CopyPageMappingsBatchX` ran async with zero `Replace` fallbacks).
+  - `map_drain_ms` dropped from **`26–42 ms` → `0.31–3.96 ms/frame`** (**-90%+**).
+  - Steady state: **`18.44–22.76 FPS` (`43.94–54.22 ms`)** at `8.1k–8.5k` draws, `preparing_ms = 9.66–13.43 ms`, `gpu_wait_ms = 11.64–17.35 ms`, **`clock busy_percent = 93.2–99.23%`** (`idle_ms = 0.33–3.48 ms`).
+  - **Bottleneck shifted cleanly back to 94–99% GPU-bound (`~44–51 ms` GPU time)!**
+  - **VRAM safety note:** Earlier stress run with `VICTORY_ROOM_PERCENT=94` and uncapped `hw_bvh` `BlasSlab` (`4,725` BLASes) overflowed `16332/16304 MB` VRAM and triggered an `amdgpu` reset. Dropping `VICTORY_ROOM_PERCENT=86` + capping `VICTORY_HW_BVH_VRAM_MB` (`1024 → 1536 MiB` default) kept VRAM rock-solid at `12581/14802 MB` (`0` errors, `0` resets).
+  - **Sub-split of `prep_def_ms`:** `def_prel` (`list.prelude()`) = `3.3–22.4 ms` (~90% of `prep_def_ms`), `def_host` = `1.2–2.4 ms`, `def_copy/placed/fill/flush = 0.0 ms`.
+  - **Note on `VICTORY_ASYNC_COMPUTE=1`:** Existing implementation hit `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` on frame 2570 (missing direct↔compute cross-queue fence sync); kept off until Phase 3 wires proper cross-queue dependencies.
