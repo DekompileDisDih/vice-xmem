@@ -54,3 +54,15 @@
    - When loading new areas (`13–15 MB/frame` textures), `refresh` + `preparing_ms` (`23–33 ms`) drops GPU busy from `96% → 60–78%`.
 3. **Visuals (Random Black / Flickering Textures):**
    - Upstream `Valhalla-xmem` known issue; `play.log` also shows `WARN victory_gpu::resource: a placed texture lies where a texture the host writes does, and is not like it` during streaming.
+
+
+### 2026-12-03 — `66b2bfe` (`VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1`, 41/54 RT shaders, 119 loops / 94 InlineAHS lifted)
+- **Command:** Standard 1080p, RT ON (`RT_PRESET=performance`), `FSR=1`, no FG, `VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1`.
+- **Stability & Visuals:** **Zero errors** (`0` `dxil-spirv` errors, `0` crashes, `0` assertions, `0` GPUVM faults). All 41 lifted RT shaders (119 outer loops, 94 real-game `InlineAHS` loops, including `18/54` loops on the heavyweight RTGI shader) compiled and ran cleanly on RX 9060 XT (`3` native TLASes, `2,977` cached BLASes).
+- **Results (`play.log`):**
+  - Steady gameplay (`9.14k–9.36k` draws, `preparing_ms=14.81–14.88`): **`20.15–22.01 FPS` (`45.44–49.62 ms`)** — **+4.3 FPS (+24%, -11 ms/frame)** over `8c36fe6` (`17.7 FPS` at `8.9k` draws).
+  - Streaming (`9.0k–9.2k` draws, `preparing_ms=22–37.5 ms`, `refresh all_ms=10.5–22.0 ms`): **`13.6–17.2 FPS` (`58–73 ms`)**.
+  - **Key bottleneck shift:** GPU `clock busy_percent` dropped from `95–96%` down to **`69.5–85.3%`** (`idle_behind_us_ms = 6.6–17.6 ms`), while `sender busy_ms` rose to **`54.0–78.8 ms`** (CPU-bound on `victory-submit` during BLAS streaming + `refresh`).
+- **Next bottlenecks:**
+  1. Unlock the remaining live RTGI/reflection loops (`unclassified_live_out` in `rt_lift.rs`, e.g., remaining `36/54` loops in `0d1cbda2.bin`).
+  2. Cut `victory-submit` CPU overhead (`hw_bvh::sync_frame` per-frame BLAS build throttling / async prep + `refresh` stalls / 2-stage pipelined submission).
