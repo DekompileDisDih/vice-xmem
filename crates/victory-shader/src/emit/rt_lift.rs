@@ -131,6 +131,15 @@ pub(crate) enum CandInput {
     Const(u32),
 }
 
+/// A single step rematerialized in `ahs_setup_bb` before entering `ahs.entry`.
+#[derive(Debug, Clone)]
+pub(crate) enum PrologueStep {
+    /// Rematerialize a pure ALU instruction `(block, inst_idx)` from `body \ blocks`.
+    Inst(usize, usize),
+    /// Bind a loop-carried `phi` value `dst` to its unique resolved leaf `src`.
+    Alias(Value, Value),
+}
+
 /// A matched single-entry single-exit `InlineAHS` region inside an alpha-tested
 /// BVH traversal loop, lowered inside `while (RayQuery::Proceed())`.
 #[derive(Debug, Clone)]
@@ -141,11 +150,17 @@ pub(crate) struct InlineAhsRegion {
     pub merge: usize,
     /// IR blocks belonging to the InlineAHS region in RPO order.
     pub blocks: Vec<usize>,
-    /// Candidate inputs (values defined in `body \ blocks` and read inside `blocks`).
+    /// Candidate inputs (values defined in `body \ blocks` and read inside `blocks`
+    /// or `prologue_steps`).
     pub inputs: Vec<(Value, CandInput)>,
+    /// Pure ALU instructions and loop-carried phi aliases from `body \ blocks`
+    /// (in dependency order) that derive AHS inputs (e.g. 64-bit instance-node
+    /// address from `InstNodePtr`) and are rematerialized in `ahs_setup_bb`.
+    pub prologue_steps: Vec<PrologueStep>,
     /// Incoming `(pred_block_in_ahs, value)` pairs at `merge` for the commit probe.
     pub probe_incoming: Vec<(usize, Value)>,
-    /// Sentinel bit pattern written to `old_hit_t` (`-1.0f = 0xBF80_0000`).
+    /// Sentinel bit pattern written to `old_hit_t` (`-1.0f = 0xBF80_0000`) or
+    /// `0` for boolean-returning AHS blocks.
     /// If the merged probe value != `sentinel`, AHS accepted -> `CommitNonOpaqueTriangleHit()`.
     pub sentinel: u32,
 }
@@ -525,54 +540,112 @@ fn is_inc_of(inst: &Inst, target: Value) -> bool {
 }
 
 /// Checks whether a live-out `v` is a pure software BVH traversal step counter:
-/// either a header phi `ph = phi(pre, inc)` where every back-edge `inc` is `ph`
-/// or `v_add_nc_u32(ph, 1)`, OR the `v_add_nc_u32(ph, 1)` instruction itself.
-/// Any non-`+1` add (e.g. a real accumulator) returns `false`.
+/// every instruction reaching `v` inside `body` is a `phi`, `v_mov`, `v_cndmask`,
+/// or `v_add_nc_u32(x, 1)` (with at least one `+1` increment and at most one
+/// outside-body initial value). Any non-`+1` add (e.g. a real accumulator)
+/// returns `false`.
 fn is_step_counter(
     p: &Program,
-    header: usize,
-    preheader_idx: usize,
+    _header: usize,
+    _preheader_idx: usize,
     body: &HashSet<usize>,
     def_block: &HashMap<Value, usize>,
     def_inst: &HashMap<Value, (usize, Option<usize>)>,
     v: Value,
 ) -> bool {
-    let check_phi = |phi_val: Value| -> bool {
-        let Some(ph) = p.blocks[header].phis.iter().find(|ph| ph.value == phi_val) else {
-            return false;
-        };
-        let pre = ph.args[preheader_idx];
-        if def_block.get(&pre).is_some_and(|b| body.contains(b)) {
-            return false;
-        }
-        let mut saw_inc = false;
-        for (idx, &arg) in ph.args.iter().enumerate() {
-            if idx == preheader_idx || arg == phi_val {
-                continue;
-            }
-            match def_inst.get(&arg) {
-                Some(&(db, Some(i))) if body.contains(&db) && is_inc_of(&p.blocks[db].insts[i], phi_val) => {
-                    saw_inc = true;
-                }
-                _ => return false,
-            }
-        }
-        saw_inc
+    let is_one = |op: Operand| match op {
+        Operand::Literal(1) => true,
+        Operand::Const(c) => crate::resource::inline(c) == Some(1),
+        _ => false,
     };
-    match def_inst.get(&v) {
-        Some(&(db, None)) if db == header => check_phi(v),
-        Some(&(db, Some(i))) if body.contains(&db) => {
-            let inst = &p.blocks[db].insts[i];
-            if !inst.name().starts_with("v_add_nc_u32") {
+    let is_zero = |op: Operand| match op {
+        Operand::Literal(0) => true,
+        Operand::Const(c) => crate::resource::inline(c) == Some(0),
+        _ => false,
+    };
+    let mut stack = vec![v];
+    let mut visited = HashSet::new();
+    let mut outside: Option<Value> = None;
+    let mut saw_inc = false;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) || visited.len() > 256 {
+            continue;
+        }
+        if !def_block.get(&cur).is_some_and(|b| body.contains(b)) {
+            if let Some(prev) = outside && prev != cur {
                 return false;
             }
-            p.blocks[header]
-                .phis
-                .iter()
-                .any(|ph| is_inc_of(inst, ph.value) && check_phi(ph.value))
+            outside = Some(cur);
+            continue;
         }
-        _ => false,
+        let Some(&(db, idx)) = def_inst.get(&cur) else {
+            return false;
+        };
+        match idx {
+            None => {
+                let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == cur) else {
+                    return false;
+                };
+                for &a in &ph.args {
+                    stack.push(a);
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[db].insts[i];
+                let nm = inst.name();
+                if nm.starts_with("v_add_nc_u32")
+                    && let Fields::Valu(val) = &inst.fields
+                    && val.src.len() >= 2
+                {
+                    let next = if is_one(val.src[1]) {
+                        match val.src[0] {
+                            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                            _ => None,
+                        }
+                    } else if is_one(val.src[0]) {
+                        match val.src[1] {
+                            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(nv) = next else {
+                        return false;
+                    };
+                    saw_inc = true;
+                    stack.push(nv);
+                } else if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
+                    && let Fields::Valu(val) = &inst.fields
+                {
+                    let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                    for op in val.src.iter().take(tn).copied() {
+                        if is_zero(op) {
+                            continue;
+                        }
+                        match op {
+                            Operand::Vector { reg, .. } => {
+                                let Some(r) = inst.read(Reg::V(reg)) else {
+                                    return false;
+                                };
+                                stack.push(r);
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                let Some(r) = inst.read(Reg::S(code)) else {
+                                    return false;
+                                };
+                                stack.push(r);
+                            }
+                            _ => return false,
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
     }
+    saw_inc
 }
 
 /// Checks whether `target` depends on `source` inside `body` (bounded BFS
@@ -1010,9 +1083,6 @@ fn find_node_ptr_trackers(
     }
     let mut inst_defs = HashSet::new();
     let mut tri_defs = HashSet::new();
-    if kind6_eq_masks.is_empty() && kind6_ne_masks.is_empty() {
-        return (inst_defs, tri_defs);
-    }
     let is_body_phi = |inst: &Inst, op: Operand| -> bool {
         let r = match op {
             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
@@ -1021,51 +1091,222 @@ fn find_node_ptr_trackers(
         };
         r.is_some_and(|v| matches!(def_inst.get(&v), Some(&(db, None)) if body.contains(&db)))
     };
+    if !kind6_eq_masks.is_empty() || !kind6_ne_masks.is_empty() {
+        for &b in body {
+            for inst in &p.blocks[b].insts {
+                if inst.name().starts_with("v_cndmask")
+                    && let Fields::Valu(val) = &inst.fields
+                    && val.src.len() >= 3
+                {
+                    let cond_val = match val.src[2] {
+                        Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+                        _ => None,
+                    };
+                    let Some(cv) = cond_val else {
+                        continue;
+                    };
+                    let is_eq = kind6_eq_masks.contains(&cv);
+                    let is_ne = kind6_ne_masks.contains(&cv);
+                    if !is_eq && !is_ne {
+                        continue;
+                    }
+                    let Some(Operand::Vector { reg: dst, .. }) = val.dst else {
+                        continue;
+                    };
+                    let Some(w) = inst.write(Reg::V(dst)) else {
+                        continue;
+                    };
+                    let src0_is_self = matches!(val.src[0], Operand::Vector { reg, .. } if reg == dst);
+                    let src1_is_self = matches!(val.src[1], Operand::Vector { reg, .. } if reg == dst);
+                    let (src0_is_old, src1_is_old) = if src0_is_self != src1_is_self {
+                        (src0_is_self, src1_is_self)
+                    } else {
+                        (is_body_phi(inst, val.src[0]), is_body_phi(inst, val.src[1]))
+                    };
+                    // For `is_eq` (`kind == 6`): `src1` is chosen when `kind == 6`, `src0` when `kind != 6`.
+                    // For `is_ne` (`kind != 6`): `src0` is chosen when `kind == 6`, `src1` when `kind != 6`.
+                    if src0_is_old && !src1_is_old {
+                        if is_eq {
+                            inst_defs.insert(w);
+                        } else {
+                            tri_defs.insert(w);
+                        }
+                    } else if src1_is_old && !src0_is_old {
+                        if is_eq {
+                            tri_defs.insert(w);
+                        } else {
+                            inst_defs.insert(w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Also detect waterfall TLAS instance pointers: `v_readfirstlane_b32 s_inst, v_node`
+    // where `v_node` (or its `v_and_b32(..., 7)` kind) is tested against `6` inside `body`,
+    // and seed `tri_defs` from the `node_ptr` (`vaddr[0]`) passed to `image_bvh*_intersect_ray`.
+    let mut tested_kind6_vals: HashSet<Value> = HashSet::new();
     for &b in body {
         for inst in &p.blocks[b].insts {
-            if inst.name().starts_with("v_cndmask")
+            let nm = inst.name();
+            if (nm.starts_with("v_cmp_eq_u32")
+                || nm.starts_with("v_cmp_ne_u32")
+                || nm.starts_with("v_cmpx_eq_u32")
+                || nm.starts_with("v_cmpx_ne_u32"))
                 && let Fields::Valu(val) = &inst.fields
-                && val.src.len() >= 3
+                && val.src.iter().any(|op| {
+                    matches!(*op, Operand::Literal(6))
+                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(6))
+                })
             {
-                let cond_val = match val.src[2] {
-                    Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
-                    _ => None,
-                };
-                let Some(cv) = cond_val else {
-                    continue;
-                };
-                let is_eq = kind6_eq_masks.contains(&cv);
-                let is_ne = kind6_ne_masks.contains(&cv);
-                if !is_eq && !is_ne {
-                    continue;
+                for op in &val.src {
+                    if let Operand::Vector { reg, .. } = *op
+                        && let Some(r) = inst.read(Reg::V(reg))
+                    {
+                        tested_kind6_vals.insert(r);
+                        // If `r = v_and_b32(node_ptr, 7)`, also record `node_ptr`!
+                        if let Some(&(db, Some(di))) = def_inst.get(&r)
+                            && p.blocks[db].insts[di].name().starts_with("v_and_b32")
+                        {
+                            for &(_, ar) in &p.blocks[db].insts[di].reads {
+                                tested_kind6_vals.insert(ar);
+                            }
+                        }
+                    }
                 }
-                let Some(Operand::Vector { reg: dst, .. }) = val.dst else {
-                    continue;
-                };
-                let Some(w) = inst.write(Reg::V(dst)) else {
-                    continue;
-                };
-                let src0_is_self = matches!(val.src[0], Operand::Vector { reg, .. } if reg == dst);
-                let src1_is_self = matches!(val.src[1], Operand::Vector { reg, .. } if reg == dst);
-                let (src0_is_old, src1_is_old) = if src0_is_self != src1_is_self {
-                    (src0_is_self, src1_is_self)
-                } else {
-                    (is_body_phi(inst, val.src[0]), is_body_phi(inst, val.src[1]))
-                };
-                // For `is_eq` (`kind == 6`): `src1` is chosen when `kind == 6`, `src0` when `kind != 6`.
-                // For `is_ne` (`kind != 6`): `src0` is chosen when `kind == 6`, `src1` when `kind != 6`.
-                if src0_is_old && !src1_is_old {
-                    if is_eq {
-                        inst_defs.insert(w);
-                    } else {
-                        tri_defs.insert(w);
+            }
+        }
+    }
+    if !tested_kind6_vals.is_empty() {
+        for &b in body {
+            for inst in &p.blocks[b].insts {
+                if inst.name() == "v_readfirstlane_b32"
+                    && let Fields::Valu(val) = &inst.fields
+                    && let Some(Operand::Vector { reg, .. }) = val.src.first().copied()
+                    && let Some(src_v) = inst.read(Reg::V(reg))
+                {
+                    // Check if `src_v` is (or copies from) a node_ptr tested against kind 6.
+                    if tested_kind6_vals.contains(&src_v)
+                        || copy_reaches_in_body(p, body, def_inst, src_v, &tested_kind6_vals)
+                    {
+                        for &(wreg, w) in &inst.writes {
+                            if matches!(wreg, Reg::S(c) if c < 106) {
+                                inst_defs.insert(w);
+                            }
+                        }
                     }
-                } else if src1_is_old && !src0_is_old {
-                    if is_eq {
-                        tri_defs.insert(w);
-                    } else {
-                        inst_defs.insert(w);
+                }
+            }
+        }
+    }
+    // Also detect wave-coherent / scalar BVH traversal (`s_cmp_eq_u32` / `s_cmp_lg_u32`
+    // against `6` on `s_and_b32(s_node, 7)`):
+    // When `s_node` is saved in the `kind == 6` branch -> `inst_defs`; when used in a
+    // non-kind6 branch (triangle hit) -> `tri_defs`.
+    let mut scalar_node_ptrs: HashSet<Value> = HashSet::new();
+    let mut kind6_blocks: HashSet<usize> = HashSet::new();
+    for &b in body {
+        let insts = &p.blocks[b].insts;
+        for inst in insts {
+            let nm = inst.name();
+            if (nm == "s_cmp_eq_u32" || nm == "s_cmp_lg_u32")
+                && let Fields::Sop { src, .. } = &inst.fields
+                && src.iter().any(|op| {
+                    matches!(*op, Operand::Literal(6))
+                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(6))
+                })
+            {
+                for op in src {
+                    if let Operand::Scalar { code, .. } = *op
+                        && code < 106
+                        && let Some(r) = inst.read(Reg::S(code))
+                    {
+                        scalar_node_ptrs.insert(r);
+                        if let Some(&(db, Some(di))) = def_inst.get(&r)
+                            && (p.blocks[db].insts[di].name().starts_with("s_and_b32")
+                                || p.blocks[db].insts[di].name().starts_with("s_bfe_"))
+                        {
+                            for &(ar_reg, ar) in &p.blocks[db].insts[di].reads {
+                                if matches!(ar_reg, Reg::S(c) if c < 106) {
+                                    scalar_node_ptrs.insert(ar);
+                                }
+                            }
+                        }
                     }
+                }
+                // Record the successor block taken when `kind == 6`:
+                // `s_cmp_eq_u32` + `s_cbranch_scc1` -> taken target is kind == 6.
+                // `s_cmp_lg_u32` + `s_cbranch_scc0` -> taken target is kind == 6.
+                // Otherwise fallthrough target is kind == 6.
+                if let crate::ir::Exit::Branch { taken, not_taken } = p.blocks[b].exit {
+                    let branch_name = insts.last().map(|i| i.name()).unwrap_or("");
+                    let eq_taken = (nm == "s_cmp_eq_u32" && branch_name == "s_cbranch_scc1")
+                        || (nm == "s_cmp_lg_u32" && branch_name == "s_cbranch_scc0");
+                    let target = if eq_taken { taken } else { not_taken };
+                    if body.contains(&target) {
+                        kind6_blocks.insert(target);
+                    }
+                }
+            }
+        }
+    }
+    // Expand any `phi` in `scalar_node_ptrs` to include its incoming args inside `body`
+    // (so back-edge / exit values of `cur_node_ptr` are also recognized).
+    let initial: Vec<Value> = scalar_node_ptrs.iter().copied().collect();
+    for v in initial {
+        if let Some(&(pb, None)) = def_inst.get(&v)
+            && body.contains(&pb)
+            && let Some(ph) = p.blocks[pb].phis.iter().find(|ph| ph.value == v)
+        {
+            for &a in &ph.args {
+                if def_inst.get(&a).is_some_and(|(ab, _)| body.contains(ab)) {
+                    scalar_node_ptrs.insert(a);
+                }
+            }
+        }
+    }
+    if !scalar_node_ptrs.is_empty() {
+        for &b in body {
+            let in_kind6 = kind6_blocks.contains(&b);
+            for inst in &p.blocks[b].insts {
+                let nm = inst.name();
+                if nm == "s_mov_b32" || nm == "v_mov_b32" || nm.starts_with("v_cndmask") {
+                    let reads_node = inst.reads.iter().any(|&(reg, r)| {
+                        !matches!(reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127))
+                            && (scalar_node_ptrs.contains(&r)
+                                || copy_reaches_in_body(p, body, def_inst, r, &scalar_node_ptrs))
+                    });
+                    if reads_node {
+                        for &(wreg, w) in &inst.writes {
+                            if !matches!(wreg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127)) {
+                                if in_kind6 {
+                                    inst_defs.insert(w);
+                                } else {
+                                    tri_defs.insert(w);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for &v in &scalar_node_ptrs {
+            inst_defs.insert(v);
+        }
+    }
+    // Seed `tri_defs` from the `node_ptr` (`vaddr[0]`) operand of every
+    // `image_bvh*_intersect_ray` inside `body` (covers 2-level TLAS+BLAS loops
+    // where the inner BLAS loop never tests `kind == 6`).
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            let nm = inst.name();
+            if (nm == "image_bvh64_intersect_ray" || nm == "image_bvh_intersect_ray")
+                && let Fields::Image { addr, .. } = &inst.fields
+                && let Some(Operand::Vector { reg, .. }) = addr.first().copied()
+                && let Some(np) = inst.read(Reg::V(reg))
+            {
+                if !inst_defs.contains(&np) {
+                    tri_defs.insert(np);
                 }
             }
         }
@@ -1074,7 +1315,8 @@ fn find_node_ptr_trackers(
 }
 
 /// Returns `true` if `target` reaches any value in `sources` solely through
-/// `phi`, `v_mov`, and `v_cndmask` data operands inside `body`.
+/// `phi`, `v_mov`, `s_mov_b32`, `v_cndmask`, `v_readfirstlane_b32`, and
+/// `v_readlane_b32` data operands inside `body`.
 fn copy_reaches_in_body(
     p: &Program,
     body: &HashSet<usize>,
@@ -1111,7 +1353,9 @@ fn copy_reaches_in_body(
             Some(i) => {
                 let inst = &p.blocks[b].insts[i];
                 let name = inst.name();
-                if (name.starts_with("v_mov") || name.starts_with("v_cndmask"))
+                if (name.starts_with("v_mov")
+                    || name.starts_with("v_cndmask")
+                    || name == "v_readfirstlane_b32")
                     && let Fields::Valu(val) = &inst.fields
                 {
                     let take_n = if name.starts_with("v_cndmask") { 2 } else { 1 };
@@ -1130,6 +1374,16 @@ fn copy_reaches_in_body(
                             _ => {}
                         }
                     }
+                } else if name.starts_with("s_mov_b32")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && let Some(Operand::Scalar { code, .. }) = src.first().copied()
+                    && code < 106
+                {
+                    if let Some(r) = inst.read(Reg::S(code)) {
+                        stack.push(r);
+                    }
+                } else if let Some(spilled) = trace_readlane_source(p, def_inst, inst) {
+                    stack.push(spilled);
                 }
             }
         }
@@ -1298,6 +1552,9 @@ fn find_inline_ahs(
     outputs: &[(Value, OutputKind)],
 ) -> Result<InlineAhsRegion, String> {
     // 1. Compute loop-internal dominators starting from `header` (no back-edges to `header`).
+    if p.wave64 {
+        return Err("ahs_wave64".into());
+    }
     let mut ldom: HashMap<usize, HashSet<usize>> = HashMap::new();
     ldom.insert(header, HashSet::from([header]));
     for &b in body {
@@ -1347,8 +1604,9 @@ fn find_inline_ahs(
         .collect();
     cand_entries.sort_by(|a, b| ldom[b].len().cmp(&ldom[a].len()).then_with(|| a.cmp(b)));
 
-    // 2. Find the tightest SESE `(guard, entry, merge, ahs_set)` containing all `alpha_blocks`.
-    let mut found_sese: Option<(usize, usize, usize, HashSet<usize>)> = None;
+    // 2. Collect all valid SESE `(guard, entry, merge, ahs_set)` containing all `alpha_blocks`,
+    //    ordered from smallest to largest, and try each until one cleanly classifies all inputs.
+    let mut candidates: Vec<(usize, usize, usize, HashSet<usize>)> = Vec::new();
     for entry in cand_entries {
         let preds: Vec<usize> = p.blocks[entry]
             .preds
@@ -1419,37 +1677,14 @@ fn find_inline_ahs(
         if !single_entry {
             continue;
         }
-        found_sese = Some((guard, entry, merge, ahs_set));
-        break;
+        candidates.push((guard, entry, merge, ahs_set));
     }
-
-    let (_guard, entry, merge, ahs_set) = found_sese.ok_or_else(|| "ahs_no_sese".to_string())?;
-
-    // Order `ahs_set` in RPO starting from `entry`.
-    let mut postorder = Vec::with_capacity(ahs_set.len());
-    let mut seen = HashSet::new();
-    fn dfs_rpo(
-        p: &Program,
-        u: usize,
-        ahs_set: &HashSet<usize>,
-        seen: &mut HashSet<usize>,
-        postorder: &mut Vec<usize>,
-    ) {
-        if !seen.insert(u) {
-            return;
-        }
-        for s in p.blocks[u].exit.successors() {
-            if ahs_set.contains(&s) {
-                dfs_rpo(p, s, ahs_set, seen, postorder);
-            }
-        }
-        postorder.push(u);
+    if candidates.is_empty() {
+        return Err("ahs_no_sese".to_string());
     }
-    dfs_rpo(p, entry, &ahs_set, &mut seen, &mut postorder);
-    postorder.reverse();
-    let ahs_blocks = postorder;
+    candidates.sort_by_key(|(_, _, _, s)| s.len());
 
-    // 3. Identify committed loop-header phis and find the commit probe in `merge`.
+    // 3. Identify committed loop-header phis once.
     let mut hit_t_phis: HashSet<Value> = HashSet::new();
     let mut ptr_phis: HashSet<Value> = HashSet::new();
     let mut committed_phis: HashSet<Value> = HashSet::new();
@@ -1472,6 +1707,32 @@ fn find_inline_ahs(
             _ => {}
         }
     }
+
+    let mut last_err = "ahs_no_sese".to_string();
+    for (_guard, entry, merge, ahs_set) in candidates {
+        // Order `ahs_set` in RPO starting from `entry`.
+        let mut postorder = Vec::with_capacity(ahs_set.len());
+        let mut seen = HashSet::new();
+        fn dfs_rpo(
+            p: &Program,
+            u: usize,
+            ahs_set: &HashSet<usize>,
+            seen: &mut HashSet<usize>,
+            postorder: &mut Vec<usize>,
+        ) {
+            if !seen.insert(u) {
+                return;
+            }
+            for s in p.blocks[u].exit.successors() {
+                if ahs_set.contains(&s) {
+                    dfs_rpo(p, s, ahs_set, seen, postorder);
+                }
+            }
+            postorder.push(u);
+        }
+        dfs_rpo(p, entry, &ahs_set, &mut seen, &mut postorder);
+        postorder.reverse();
+        let ahs_blocks = postorder;
 
     // Collect all `ahs_inputs` reachable from a value in `ahs_set` via copies/selects/phis.
     let ahs_reachable_inputs = |start: Value| -> Vec<Value> {
@@ -1565,12 +1826,61 @@ fn find_inline_ahs(
             break;
         }
     }
+    // Fallback probe: many `InlineAHS` blocks return a boolean `v_cndmask_b32(0, 1/-1, cmp)`
+    // (or `v_cndmask_b32(1/-1, 0, cmp)`) into `merge`, where `0` = reject and non-zero = accept.
+    if chosen_probe.is_none() {
+        let const_of = |op: Operand| match op {
+            Operand::Literal(bits) => Some(bits),
+            Operand::Const(c) => crate::resource::inline(c),
+            _ => None,
+        };
+        for phi in &p.blocks[merge].phis {
+            let mut incoming: Vec<(usize, Value)> = Vec::new();
+            for (&pred, &arg) in p.blocks[merge].preds.iter().zip(phi.args.iter()) {
+                if ahs_set.contains(&pred) {
+                    incoming.push((pred, arg));
+                }
+            }
+            if incoming.is_empty() {
+                continue;
+            }
+            let is_bool_cndmask = incoming.iter().all(|&(_, arg)| {
+                let Some(&(db, Some(di))) = def_inst.get(&arg) else {
+                    return false;
+                };
+                if !ahs_set.contains(&db) {
+                    return false;
+                }
+                let inst = &p.blocks[db].insts[di];
+                if !inst.name().starts_with("v_cndmask") {
+                    return false;
+                }
+                let Fields::Valu(val) = &inst.fields else {
+                    return false;
+                };
+                if val.src.len() < 2 {
+                    return false;
+                }
+                match (const_of(val.src[0]), const_of(val.src[1])) {
+                    (Some(0), Some(nz)) | (Some(nz), Some(0)) if nz != 0 => true,
+                    _ => false,
+                }
+            });
+            if is_bool_cndmask {
+                // Dummy `old_probe_phi = Value(u32::MAX)` (won't match any real Value);
+                // `sentinel = 0` -> commit iff `probe_val != 0`!
+                chosen_probe = Some((Value(u32::MAX), 0u32, incoming));
+                break;
+            }
+        }
+    }
     let Some((old_probe_phi, sentinel, probe_incoming)) = chosen_probe else {
-        return Err(format!(
+        last_err = format!(
             "ahs_no_probe(blocks={},merge_phis={})",
             ahs_blocks.len(),
             p.blocks[merge].phis.len()
-        ));
+        );
+        continue;
     };
 
     // 4. Collect and classify every value defined in `body \ ahs_set` read inside `ahs_set`.
@@ -1579,6 +1889,90 @@ fn find_inline_ahs(
             .iter()
             .any(|&(_, res)| depends_on_in_body(p, body, def_inst, v, res[ch]))
     };
+
+    // Compute the backward slice inside `ahs_set` of `probe_incoming` plus all
+    // branch/EXEC-controlling instructions inside `ahs_blocks`. Any input to
+    // `ahs_blocks` outside this slice only feeds dead post-commit writes (e.g.
+    // `BaryU`/`BaryV`/`HitKind` updates that `RayQuery` tracks in hardware) and
+    // cannot affect the accept/reject decision, so it can safely bind to `Const(0)`.
+    let mut ahs_probe_live: HashSet<Value> = HashSet::new();
+    let mut probe_work: Vec<Value> = Vec::new();
+    for &(_, pv) in &probe_incoming {
+        if ahs_probe_live.insert(pv) {
+            probe_work.push(pv);
+        }
+    }
+    for &b in &ahs_blocks {
+        for inst in &p.blocks[b].insts {
+            let nm = inst.name();
+            if nm.starts_with("s_cbranch")
+                || nm.starts_with("s_and_saveexec")
+                || nm.starts_with("s_andn2")
+                || nm.starts_with("v_cmpx_")
+                || inst.writes.iter().any(|&(wr, _)| matches!(wr, Reg::S(126 | 127)))
+            {
+                for &(_, r) in &inst.reads {
+                    if ahs_probe_live.insert(r) {
+                        probe_work.push(r);
+                    }
+                }
+            }
+        }
+    }
+    while let Some(v) = probe_work.pop() {
+        let Some(&(db, di)) = def_inst.get(&v) else {
+            continue;
+        };
+        if !ahs_set.contains(&db) {
+            continue;
+        }
+        match di {
+            None => {
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                    for &a in &ph.args {
+                        if ahs_probe_live.insert(a) {
+                            probe_work.push(a);
+                        }
+                    }
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[db].insts[i];
+                for &(reg, r) in &inst.reads {
+                    if matches!(reg, Reg::S(124 | 126 | 127)) {
+                        continue;
+                    }
+                    let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
+                    let is_implicit = is_dst
+                        && match &inst.fields {
+                            Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                                (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                    rr >= sr && rr < sr + dwords
+                                }
+                                (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                    rr >= code && rr < code + dwords
+                                }
+                                _ => false,
+                            }),
+                            Fields::Image { .. } => {
+                                !inst.name().contains("_store") && !inst.name().contains("_atomic")
+                            }
+                            _ if inst.name().contains("_load")
+                                || inst.name().starts_with("ds_read")
+                                || inst.name().starts_with("s_load")
+                                || inst.name().starts_with("s_buffer_load") =>
+                            {
+                                true
+                            }
+                            _ => false,
+                        };
+                    if !is_implicit && ahs_probe_live.insert(r) {
+                        probe_work.push(r);
+                    }
+                }
+            }
+        }
+    }
 
     let mut ahs_in_list: Vec<Value> = Vec::new();
     let mut ahs_in_seen: HashSet<Value> = HashSet::new();
@@ -1590,7 +1984,9 @@ fn find_inline_ahs(
                     .get(&a)
                     .is_some_and(|db| body.contains(db) && !ahs_set.contains(db))
                 {
-                    ahs_real_in.insert(a);
+                    if ahs_probe_live.contains(&a) {
+                        ahs_real_in.insert(a);
+                    }
                     if ahs_in_seen.insert(a) {
                         ahs_in_list.push(a);
                     }
@@ -1599,7 +1995,7 @@ fn find_inline_ahs(
         }
         for inst in &p.blocks[b].insts {
             for &(reg, r) in &inst.reads {
-                if matches!(reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127)) {
+                if matches!(reg, Reg::S(124 | 126 | 127)) {
                     continue;
                 }
                 if !def_block
@@ -1620,10 +2016,19 @@ fn find_inline_ahs(
                             }
                             _ => false,
                         }),
-                        _ if inst.name().contains("_load") => true,
+                        Fields::Image { .. } => {
+                            !inst.name().contains("_store") && !inst.name().contains("_atomic")
+                        }
+                        _ if inst.name().contains("_load")
+                            || inst.name().starts_with("ds_read")
+                            || inst.name().starts_with("s_load")
+                            || inst.name().starts_with("s_buffer_load") =>
+                        {
+                            true
+                        }
                         _ => false,
                     };
-                if !is_implicit {
+                if !is_implicit && ahs_probe_live.contains(&r) {
                     ahs_real_in.insert(r);
                 }
                 if ahs_in_seen.insert(r) {
@@ -1633,57 +2038,281 @@ fn find_inline_ahs(
         }
     }
 
-    let mut inputs = Vec::with_capacity(ahs_in_list.len());
-    for v in ahs_in_list {
+    let is_pure_prologue_op = |inst: &Inst| -> bool {
+        let nm = inst.name();
+        nm.starts_with("s_add")
+            || nm.starts_with("s_sub")
+            || nm.starts_with("s_mul")
+            || nm.starts_with("s_lshl")
+            || nm.starts_with("s_lshr")
+            || nm.starts_with("s_and")
+            || nm.starts_with("s_or")
+            || nm.starts_with("s_xor")
+            || nm.starts_with("s_bfe")
+            || nm.starts_with("s_mov")
+            || nm.starts_with("v_add")
+            || nm.starts_with("v_sub")
+            || nm.starts_with("v_mul")
+            || nm.starts_with("v_mad")
+            || nm.starts_with("v_mac")
+            || nm.starts_with("v_fma")
+            || nm.starts_with("v_lshl")
+            || nm.starts_with("v_lshr")
+            || nm.starts_with("v_and")
+            || nm.starts_with("v_or")
+            || nm.starts_with("v_xor")
+            || nm.starts_with("v_bfe")
+            || nm.starts_with("v_bfi")
+            || nm.starts_with("v_mov")
+            || nm.starts_with("v_rcp")
+            || nm.starts_with("v_cvt")
+            || nm == "v_readfirstlane_b32"
+            || nm == "v_readlane_b32"
+            || nm.starts_with("s_load_")
+            || nm.starts_with("s_buffer_load_")
+            || nm.starts_with("global_load_")
+            || nm.starts_with("buffer_load_")
+    };
+
+    let classify_direct = |v: Value, is_direct: bool| -> Option<CandInput> {
+        if v == old_probe_phi {
+            Some(CandInput::Const(sentinel))
+        } else if is_direct && !ahs_real_in.contains(&v) {
+            Some(CandInput::Const(0))
+        } else if reaches_set(v, &committed_phis) && only_copy_or_select_in_ahs(p, &ahs_set, v) {
+            Some(CandInput::Const(0))
+        } else if let Some(pre) = unchanged_passthrough(p, body, def_inst, v) {
+            Some(CandInput::PassThrough(pre))
+        } else if let Some(cs) = const_leaves_in_body(p, body, def_inst, v)
+            && cs.len() == 1
+        {
+            Some(CandInput::Const(*cs.iter().next().unwrap()))
+        } else if is_hit_kind_in_body(p, body, def_inst, v) {
+            Some(CandInput::HitKind)
+        } else if copy_reaches_in_body(p, body, def_inst, v, inst_ptr_defs) {
+            Some(CandInput::InstNodePtr)
+        } else if copy_reaches_in_body(p, body, def_inst, v, tri_ptr_defs) {
+            Some(CandInput::TriNodePtr)
+        } else if dep_ch(v, 2) {
+            Some(CandInput::BaryU)
+        } else if dep_ch(v, 3) {
+            Some(CandInput::BaryV)
+        } else if dep_ch(v, 0) {
+            Some(CandInput::HitT)
+        } else {
+            None
+        }
+    };
+
+    let mut inputs: Vec<(Value, CandInput)> = Vec::with_capacity(ahs_in_list.len());
+    let mut input_seen: HashSet<Value> = HashSet::new();
+    let mut prologue_steps: Vec<PrologueStep> = Vec::new();
+    let mut prologue_seen: HashSet<(usize, usize)> = HashSet::new();
+    let mut visiting: HashSet<Value> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_ahs_val(
+        p: &Program,
+        body: &HashSet<usize>,
+        ahs_set: &HashSet<usize>,
+        def_block: &HashMap<Value, usize>,
+        def_inst: &HashMap<Value, (usize, Option<usize>)>,
+        classify_direct: &dyn Fn(Value, bool) -> Option<CandInput>,
+        is_pure_prologue_op: &dyn Fn(&Inst) -> bool,
+        v: Value,
+        depth: usize,
+        visiting: &mut HashSet<Value>,
+        inputs: &mut Vec<(Value, CandInput)>,
+        input_seen: &mut HashSet<Value>,
+        prologue_steps: &mut Vec<PrologueStep>,
+        prologue_seen: &mut HashSet<(usize, usize)>,
+    ) -> Result<(), String> {
+        if !def_block.get(&v).is_some_and(|db| body.contains(db) && !ahs_set.contains(db)) {
+            return Ok(());
+        }
+        if input_seen.contains(&v) {
+            return Ok(());
+        }
         if let Some(&(db, None)) = def_inst.get(&v)
             && let Some(phi) = p.blocks[db].phis.iter().find(|ph| ph.value == v)
             && matches!(phi.reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127))
         {
-            continue;
+            return Ok(());
         }
-        let kind = if v == old_probe_phi {
-            CandInput::Const(sentinel)
-        } else if !ahs_real_in.contains(&v) {
-            CandInput::Const(0)
-        } else if reaches_set(v, &committed_phis) && only_copy_or_select_in_ahs(p, &ahs_set, v) {
-            CandInput::Const(0)
-        } else if let Some(pre) = unchanged_passthrough(p, body, def_inst, v) {
-            CandInput::PassThrough(pre)
-        } else if let Some(cs) = const_leaves_in_body(p, body, def_inst, v)
-            && cs.len() == 1
-        {
-            CandInput::Const(*cs.iter().next().unwrap())
-        } else if is_hit_kind_in_body(p, body, def_inst, v) {
-            CandInput::HitKind
-        } else if copy_reaches_in_body(p, body, def_inst, v, inst_ptr_defs) {
-            CandInput::InstNodePtr
-        } else if copy_reaches_in_body(p, body, def_inst, v, tri_ptr_defs) {
-            CandInput::TriNodePtr
-        } else if dep_ch(v, 2) {
-            CandInput::BaryU
-        } else if dep_ch(v, 3) {
-            CandInput::BaryV
-        } else if dep_ch(v, 0) {
-            CandInput::HitT
-        } else {
-            let desc = match def_inst.get(&v) {
-                Some(&(db, Some(i))) => p.blocks[db].insts[i].name().to_string(),
-                Some(&(db, None)) => format!("phi(b{db})"),
-                None => "unknown".into(),
-            };
-            return Err(format!("ahs_unclassified_in({desc})"));
+        if let Some(kind) = classify_direct(v, depth == 0) {
+            input_seen.insert(v);
+            inputs.push((v, kind));
+            return Ok(());
+        }
+        if depth > 12 || !visiting.insert(v) {
+            return Err("ahs_prologue_cycle".into());
+        }
+        let Some(&(db, Some(di))) = def_inst.get(&v) else {
+            // Unwrap a loop-carried `phi` inside `body \ ahs_set` (e.g. inner BLAS
+            // loop header carrying `inst_node_va` computed in outer TLAS `kind == 6`):
+            // BFS through phis in `body \ ahs_set` and check for a unique in-body leaf.
+            if let Some(&(pb, None)) = def_inst.get(&v) {
+                let mut phi_vis: HashSet<Value> = HashSet::new();
+                let mut stack = vec![v];
+                let mut in_leaves: Vec<Value> = Vec::new();
+                let mut out_leaves: Vec<Value> = Vec::new();
+                while let Some(cur) = stack.pop() {
+                    if !phi_vis.insert(cur) {
+                        continue;
+                    }
+                    match def_inst.get(&cur) {
+                        Some(&(cb, None)) if body.contains(&cb) && !ahs_set.contains(&cb) => {
+                            if let Some(ph) = p.blocks[cb].phis.iter().find(|ph| ph.value == cur) {
+                                for &a in &ph.args {
+                                    stack.push(a);
+                                }
+                            }
+                        }
+                        Some(&(cb, _)) if body.contains(&cb) && !ahs_set.contains(&cb) => {
+                            if !in_leaves.contains(&cur) {
+                                in_leaves.push(cur);
+                            }
+                        }
+                        _ => {
+                            if !out_leaves.contains(&cur) {
+                                out_leaves.push(cur);
+                            }
+                        }
+                    }
+                }
+                if in_leaves.len() == 1 {
+                    let leaf = in_leaves[0];
+                    resolve_ahs_val(
+                        p,
+                        body,
+                        ahs_set,
+                        def_block,
+                        def_inst,
+                        classify_direct,
+                        is_pure_prologue_op,
+                        leaf,
+                        depth + 1,
+                        visiting,
+                        inputs,
+                        input_seen,
+                        prologue_steps,
+                        prologue_seen,
+                    )?;
+                    prologue_steps.push(PrologueStep::Alias(v, leaf));
+                    input_seen.insert(v);
+                    visiting.remove(&v);
+                    return Ok(());
+                }
+                let leaf_names: Vec<&str> = in_leaves
+                    .iter()
+                    .map(|l| match def_inst.get(l) {
+                        Some(&(lb, Some(li))) => p.blocks[lb].insts[li].name(),
+                        _ => "?",
+                    })
+                    .collect();
+                let reg = p.blocks[pb]
+                    .phis
+                    .iter()
+                    .find(|ph| ph.value == v)
+                    .map(|ph| format!("{:?}", ph.reg))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "ahs_unclassified_in(phi(b{pb},{reg},in={leaf_names:?},out={}))",
+                    out_leaves.len()
+                ));
+            }
+            return Err("ahs_unclassified_in(unknown)".into());
         };
-        inputs.push((v, kind));
+        let inst = &p.blocks[db].insts[di];
+        if !is_pure_prologue_op(inst) {
+            return Err(format!("ahs_unclassified_in({})", inst.name()));
+        }
+        if !prologue_seen.contains(&(db, di)) {
+            for &(reg, r) in &inst.reads {
+                if matches!(reg, Reg::S(106 | 107 | 124 | 126 | 127)) {
+                    continue;
+                }
+                // Note: allow `Scc` carry-in (e.g. `s_addc_u32` reading `s_add_u32`'s `Scc`)!
+                let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
+                let is_implicit = is_dst
+                    && match &inst.fields {
+                        Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                            (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                rr >= sr && rr < sr + dwords
+                            }
+                            (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                rr >= code && rr < code + dwords
+                            }
+                            _ => false,
+                        }),
+                        _ => false,
+                    };
+                if is_implicit {
+                    continue;
+                }
+                resolve_ahs_val(
+                    p,
+                    body,
+                    ahs_set,
+                    def_block,
+                    def_inst,
+                    classify_direct,
+                    is_pure_prologue_op,
+                    r,
+                    depth + 1,
+                    visiting,
+                    inputs,
+                    input_seen,
+                    prologue_steps,
+                    prologue_seen,
+                )?;
+            }
+            if prologue_seen.insert((db, di)) {
+                prologue_steps.push(PrologueStep::Inst(db, di));
+            }
+        }
+        visiting.remove(&v);
+        Ok(())
     }
 
-    Ok(InlineAhsRegion {
+    let mut cand_ok = true;
+    for v in ahs_in_list {
+        if let Err(e) = resolve_ahs_val(
+            p,
+            body,
+            &ahs_set,
+            def_block,
+            def_inst,
+            &classify_direct,
+            &is_pure_prologue_op,
+            v,
+            0,
+            &mut visiting,
+            &mut inputs,
+            &mut input_seen,
+            &mut prologue_steps,
+            &mut prologue_seen,
+        ) {
+            last_err = e;
+            cand_ok = false;
+            break;
+        }
+    }
+    if !cand_ok {
+        continue;
+    }
+
+    return Ok(InlineAhsRegion {
         entry,
         merge,
         blocks: ahs_blocks,
         inputs,
+        prologue_steps,
         probe_incoming,
         sentinel,
-    })
+    });
+    }
+    Err(last_err)
 }
 
 /// Scans `p` for RT traversal loops that can be lifted to DXIL `RayQuery`.
@@ -1926,19 +2555,71 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             continue;
         };
 
+        // Forward reachability from `exit` tracking whether lanes that were active
+        // in `body` can still be active in each post-loop block.
+        // When an enclosing `if / else` flips `EXEC` via `s_andn2_b* S(126), ...`
+        // + `s_cbranch_execz`, the `not_taken` (`else`) body runs strictly on lanes
+        // that were INACTIVE during `body`; `s_mov_b*`/`s_or_b*` writing `S(126)`
+        // conservatively restores `Active`.
+        let mut active_blocks: HashSet<usize> = HashSet::new();
+        let mut reach_vis: HashSet<(usize, bool)> = HashSet::new();
+        let mut reach_work: Vec<(usize, bool)> = vec![(exit, true)];
+        reach_vis.insert((exit, true));
+        while let Some((b, is_active)) = reach_work.pop() {
+            let blk = &p.blocks[b];
+            let last_exec_op = blk
+                .insts
+                .iter()
+                .rev()
+                .find(|ins| ins.writes.iter().any(|&(wr, _)| wr == Reg::S(126)))
+                .map(|ins| ins.name());
+            let restores_exec = last_exec_op
+                .is_some_and(|nm| nm.starts_with("s_mov_") || nm.starts_with("s_or_"));
+            let flips_exec = last_exec_op.is_some_and(|nm| nm.starts_with("s_andn2_"));
+            let term_execz = blk
+                .insts
+                .last()
+                .is_some_and(|ins| ins.name() == "s_cbranch_execz");
+            if is_active || restores_exec {
+                active_blocks.insert(b);
+            }
+            if flips_exec
+                && term_execz
+                && let crate::ir::Exit::Branch { taken, not_taken } = blk.exit
+            {
+                if !body.contains(&taken) && reach_vis.insert((taken, is_active)) {
+                    reach_work.push((taken, is_active));
+                }
+                if !body.contains(&not_taken) && reach_vis.insert((not_taken, !is_active)) {
+                    reach_work.push((not_taken, !is_active));
+                }
+            } else {
+                let next_active = if restores_exec { true } else { is_active };
+                for s in blk.exit.successors() {
+                    if !body.contains(&s) && reach_vis.insert((s, next_active)) {
+                        reach_work.push((s, next_active));
+                    }
+                }
+            }
+        }
+
         // Collect every SSA value defined in `body` that is read outside `body`.
         // Track whether each value is actually read as a real operand (`real_live`)
         // vs only referenced by dead post-loop phis or implicit `(dst_reg, old_dst)`
-        // lane-preservation reads on pure-overwrite ops (`!real_live` -> `Const(0)`).
+        // lane-preservation reads on pure-overwrite ops (`!real_live` -> `Const(0)`),
+        // and separately track reads in `active_blocks` (`real_live_active`).
         let mut live_out: Vec<Value> = Vec::new();
         let mut live_seen: HashSet<Value> = HashSet::new();
         let mut outside_phis: HashMap<Value, &[Value]> = HashMap::new();
         let mut live_work: Vec<(Value, &'static str)> = Vec::new();
         let mut live_visited: HashSet<Value> = HashSet::new();
+        let mut active_work: Vec<(Value, &'static str)> = Vec::new();
+        let mut active_visited: HashSet<Value> = HashSet::new();
         for (b, block) in p.blocks.iter().enumerate() {
             if body.contains(&b) {
                 continue;
             }
+            let in_active = active_blocks.contains(&b);
             for phi in &block.phis {
                 outside_phis.insert(phi.value, &phi.args);
                 for &arg in &phi.args {
@@ -1977,8 +2658,13 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                             }
                             _ => false,
                         };
-                    if !is_implicit_overwrite && live_visited.insert(r) {
-                        live_work.push((r, inst.name()));
+                    if !is_implicit_overwrite {
+                        if live_visited.insert(r) {
+                            live_work.push((r, inst.name()));
+                        }
+                        if in_active && active_visited.insert(r) {
+                            active_work.push((r, inst.name()));
+                        }
                     }
                     if def_block.get(&r).is_some_and(|db| body.contains(db))
                         && live_seen.insert(r)
@@ -1996,6 +2682,18 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 for &a in args {
                     if live_visited.insert(a) {
                         live_work.push((a, user));
+                    }
+                }
+            }
+        }
+        let mut real_live_active: HashMap<Value, &'static str> = HashMap::new();
+        while let Some((v, user)) = active_work.pop() {
+            if def_block.get(&v).is_some_and(|db| body.contains(db)) {
+                real_live_active.entry(v).or_insert(user);
+            } else if let Some(&args) = outside_phis.get(&v) {
+                for &a in args {
+                    if active_visited.insert(a) {
+                        active_work.push((a, user));
                     }
                 }
             }
@@ -2036,6 +2734,35 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 .is_some_and(|cs| (cs.contains(&254) || cs.contains(&255)) && cs.iter().all(|&c| c == 0 || c == 254 || c == 255));
             let kind = if !real_live.contains_key(&v) {
                 OutputKind::Const(0)
+            } else if !real_live_active.contains_key(&v) {
+                // `v` is ONLY read in post-loop `else`-branch blocks (`s_andn2_b* EXEC`),
+                // i.e. strictly by lanes that were INACTIVE during `body`. For those
+                // lanes, the register's exact value is its pre-loop `PassThrough(pre)`.
+                let reg_of_v = match def_inst.get(&v) {
+                    Some(&(db, None)) => p.blocks[db]
+                        .phis
+                        .iter()
+                        .find(|ph| ph.value == v)
+                        .map(|ph| ph.reg),
+                    Some(&(db, Some(di))) => p.blocks[db].insts[di]
+                        .writes
+                        .iter()
+                        .find(|&&(_, w)| w == v)
+                        .map(|&(r, _)| r),
+                    None => None,
+                };
+                let pre = reg_of_v.and_then(|reg| {
+                    p.blocks[header]
+                        .phis
+                        .iter()
+                        .find(|hph| hph.reg == reg)
+                        .map(|hph| hph.args[preheader_idx])
+                        .filter(|a| !def_block.get(a).is_some_and(|b| body.contains(b)))
+                });
+                match pre {
+                    Some(p_val) => OutputKind::PassThrough(p_val),
+                    None => OutputKind::Const(0),
+                }
             } else if let Some(pre) = unchanged_passthrough(p, &body, &def_inst, v) {
                 OutputKind::PassThrough(pre)
             } else if is_const_status || is_min3_status_cndmask(p, &body, &def_inst, v) {
@@ -2289,7 +3016,8 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                                 }
                             }
                             if leaves.is_empty() {
-                                format!("phi(out={out_leaves:?},c={c_leaves:?})")
+                                let out_n = vis.iter().filter(|c| def_inst.get(c).is_some_and(|(cb, _)| !body.contains(cb))).count();
+                                format!("phi(vis={},out_n={out_n},out={out_leaves:?},c={c_leaves:?})", vis.len())
                             } else {
                                 format!("phi(leaves={leaves:?})")
                             }
@@ -2551,6 +3279,22 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(val, Val::I32(iv));
             }
+            // Rematerialize any pure pre-AHS prologue ALU instructions & phi aliases in `ahs_setup_bb`.
+            self.cur = ahs_setup_bb;
+            for step in &ahs.prologue_steps {
+                match *step {
+                    PrologueStep::Inst(pb, pi) => {
+                        self.cur_ir = pb;
+                        self.inst(pb, pi)?;
+                    }
+                    PrologueStep::Alias(dst, src) => {
+                        if let Some(dv) = self.vals.get(&src).cloned() {
+                            self.vals.insert(dst, dv);
+                        }
+                    }
+                }
+            }
+            let ahs_setup_tail = self.cur;
 
             // Allocate DXIL blocks for each IR block in `ahs.blocks`, temporarily
             // wire `self.block` so `self.exit(ab)` jumps to them (and `ahs.merge` -> `ahs_done_bb`).
@@ -2561,7 +3305,7 @@ impl<'a> Lower<'a> {
                 self.block[ab] = Some(bb);
             }
             self.block[ahs.merge] = Some(ahs_done_bb);
-            self.s.m.terminate(ahs_setup_bb, Term::Br(ahs_bbs[&ahs.entry]));
+            self.s.m.terminate(ahs_setup_tail, Term::Br(ahs_bbs[&ahs.entry]));
 
             // Lower each block in `ahs.blocks` in RPO order.
             let mut ahs_phis: Vec<(V, usize, usize)> = Vec::new();
@@ -2710,6 +3454,7 @@ impl<'a> Lower<'a> {
             let i32_val = match kind {
                 OutputKind::Status => status,
                 OutputKind::StatusMask => {
+                    self.lane_bits.insert(*val, hit_bool);
                     let neg1 = self.s.m.i32(0xFFFF_FFFF);
                     self.s.m.select(done_bb, hit_bool, neg1, zero)
                 }
@@ -2766,10 +3511,17 @@ impl<'a> Lower<'a> {
                     let ff = self.s.m.cast(done_bb, Cast::ZExt, ff_i1, self.s.t.i32);
                     self.s.m.select(done_bb, hit_bool, ff, zero)
                 }
-                OutputKind::PassThrough(src) => self
-                    .i32_of(*src)
-                    .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?,
-                OutputKind::Const(bits) => self.s.m.i32(*bits),
+                OutputKind::PassThrough(src) => {
+                    if let Some(&lb) = self.lane_bits.get(src) {
+                        self.lane_bits.insert(*val, lb);
+                    }
+                    self.i32_of(*src)
+                        .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?
+                }
+                OutputKind::Const(bits) => {
+                    self.lane_bits.insert(*val, self.s.m.bool(*bits != 0));
+                    self.s.m.i32(*bits)
+                }
             };
             self.vals.insert(*val, Val::I32(i32_val));
         }
@@ -3075,5 +3827,84 @@ mod tests {
                 eprintln!("prog[{i}]: translated DXIL len={} bytes", translated.dxil.len());
             });
         }
+    }
+
+    #[test]
+    fn inspect_scarlett_dir_if_env_set() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_SCARLETT_DIR") else {
+            return;
+        };
+        let filter_out = std::env::var_os("VICTORY_FILTER_RT_OUT");
+        if let Some(ref out_dir) = filter_out {
+            std::fs::create_dir_all(out_dir).expect("create filter out dir");
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+            .collect();
+        entries.sort();
+        let mut rt_shaders = 0usize;
+        let mut lifted_shaders = 0usize;
+        let mut total_loops = 0usize;
+        let mut lifted_loops = 0usize;
+        let mut lifted_ahs = 0usize;
+        let mut translate_ok = 0usize;
+        let mut translate_err = 0usize;
+        let do_translate = std::env::var_os("VICTORY_TEST_TRANSLATE").is_some_and(|v| v == "1");
+        with_hw_bvh(true, || {
+            with_hw_bvh_alpha(true, || {
+                for path in &entries {
+                    let Ok(bytes) = std::fs::read(path) else { continue };
+                    let Ok(container) = crate::Container::parse(&bytes) else { continue };
+                    let Some(dxil) = container.part(crate::FourCC::DXIL).or(container.part(crate::FourCC::ACCC)) else {
+                        continue;
+                    };
+                    let Ok(progs) = crate::native_programs(dxil.data) else { continue };
+                    let mut is_rt = false;
+                    let mut shader_lifted = 0usize;
+                    for np in &progs {
+                        let Ok(ir) = crate::spill::build(np) else { continue };
+                        let has_bvh = ir.blocks.iter().any(|b| b.insts.iter().any(|i| bvh_ray_operands(i).is_some()));
+                        if !has_bvh {
+                            continue;
+                        }
+                        is_rt = true;
+                        let loops = natural_loops(&ir);
+                        for (_, body) in &loops {
+                            if body.iter().any(|&b| ir.blocks[b].insts.iter().any(|i| bvh_ray_operands(i).is_some())) {
+                                total_loops += 1;
+                            }
+                        }
+                        let lifted = detect(&ir);
+                        shader_lifted += lifted.by_header.len();
+                        lifted_loops += lifted.by_header.len();
+                        lifted_ahs += lifted.by_header.values().filter(|r| r.ahs.is_some()).count();
+                    }
+                    if is_rt {
+                        rt_shaders += 1;
+                        if let Some(ref out_dir) = filter_out {
+                            let dst = std::path::Path::new(out_dir).join(path.file_name().unwrap());
+                            let _ = std::fs::copy(path, dst);
+                        }
+                        if shader_lifted > 0 {
+                            lifted_shaders += 1;
+                            if do_translate {
+                                match crate::emit::translate(&bytes) {
+                                    Ok(_) => translate_ok += 1,
+                                    Err(e) => {
+                                        translate_err += 1;
+                                        eprintln!("TRANSLATE ERR {:?}: {e:?}", path.file_name());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+        eprintln!(
+            "SUMMARY: rt_shaders={rt_shaders} lifted_shaders={lifted_shaders} lifted_loops={lifted_loops} (ahs={lifted_ahs}) / total_bvh_loops={total_loops} translate_ok={translate_ok} translate_err={translate_err}"
+        );
     }
 }
