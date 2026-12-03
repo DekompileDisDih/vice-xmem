@@ -3688,6 +3688,9 @@ impl State {
                 HEAP_TEXTURES_RECHECKED[1 + usize::from(notified)].fetch_add(1, Ordering::Relaxed);
             }
             let mut partly = None;
+            // The level its views begin at changed in this look
+            // (`crate::resource::partly_clamp`).
+            let mut shown_changed = false;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) =
                 heap.handle(index).and_then(crate::descriptor::view)
@@ -3717,6 +3720,27 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                // Shown from its first whole level while it is partly mapped,
+                // and from where its view says once it is whole. A change
+                // makes the slot's view again below, when the upload has run
+                // (until then the slot shows what it showed).
+                if crate::resource::partly_clamp() {
+                    let from = match partly {
+                        Some(mapped) => {
+                            let level = crate::resource::first_whole_level(&resource, first, mapped);
+                            if level > first { level } else { 0 }
+                        }
+                        None => 0,
+                    };
+                    let texture = if from > 0 {
+                        crate::resource::texture_at(address, &resource)
+                    } else {
+                        crate::resource::texture_at_made(address, &resource)
+                    };
+                    if let Some(texture) = texture {
+                        shown_changed = crate::resource::show_whole_from(texture.this(), from);
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3970,7 +3994,7 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if (shows_other || shown_changed) && let Some(handle) = heap.handle(index) {
                 phase(&mut measure, 7, || {
                     host.texture_slot_flip(list, index, handle)
                 });
