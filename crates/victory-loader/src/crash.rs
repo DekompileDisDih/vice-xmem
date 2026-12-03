@@ -753,6 +753,186 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// This program's own image, `base..end` (its `SizeOfImage`).
+fn own_image() -> (usize, usize) {
+    static IMAGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *IMAGE.get_or_init(|| {
+        // SAFETY: the process's own module; its headers are mapped for its
+        // life: `e_lfanew` at 0x3c, `SizeOfImage` 0x50 into the NT headers.
+        unsafe {
+            let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                std::ptr::null(),
+            ) as usize;
+            if base == 0 {
+                return (0, 0);
+            }
+            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            let size = ((nt + 0x50) as *const u32).read_unaligned() as usize;
+            (base, base + size)
+        }
+    })
+}
+
+/// For the sampling profiler (`VICTORY_PROFILE`) and `VICTORY_STACKS`: as
+/// [`unwind_into`], but through this program's own frames only, by its own
+/// unwind codes, with every read of the stack checked against `low..high`.
+///
+/// Why not `RtlVirtualUnwind`: under Wine it faulted (`ntdll+0x3de5c`, in
+/// `RtlVirtualUnwind2`, read 0x0/0x8): it reads saved
+/// registers at the frame register's value, and for a thread suspended
+/// anywhere (in ntdll, in the title's code, in a prolog) that value need not
+/// point into the stack. A wrong frame here ends the walk instead.
+///
+/// The innermost frame is kept whatever it is; when it is not ours, the
+/// first return address into our image above `Rsp` stands for the caller
+/// (its other registers unknown: a frame that needs them ends the walk). A
+/// stale return address can name a caller that is not one: a profile's few
+/// wrong samples, never a fault.
+pub(crate) fn unwind_own(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
+    /// How far up the stack a return address into our image is looked for.
+    const SCAN: usize = 64 << 10;
+    let (base, end) = own_image();
+    let ours = |pc: u64| (pc as usize) >= base && (pc as usize) < end;
+    let read = |at: u64| -> Option<u64> {
+        let at = at as usize;
+        // SAFETY: inside the thread's stack (`low..high`), mapped while it is
+        // suspended.
+        (at >= low && at.checked_add(8)? <= high).then(|| unsafe { (at as *const u64).read_unaligned() })
+    };
+    let c = &context;
+    let mut regs: [u64; 16] = [
+        c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11, c.R12,
+        c.R13, c.R14, c.R15,
+    ];
+    let mut rip = c.Rip;
+    frames.push(rip);
+    if !ours(rip) {
+        let mut at = regs[4];
+        let stop = (high as u64).min(at.saturating_add(SCAN as u64));
+        let mut found = false;
+        while at + 8 <= stop {
+            let Some(value) = read(at) else { return };
+            if ours(value) {
+                regs = [0; 16];
+                regs[4] = at + 8;
+                rip = value;
+                frames.push(value);
+                found = true;
+                break;
+            }
+            at += 8;
+        }
+        if !found {
+            return;
+        }
+    }
+    while frames.len() < MAX_FRAMES {
+        if step_own(base, end, &mut regs, &mut rip, &read).is_none() || rip == 0 {
+            break;
+        }
+        frames.push(rip);
+        if !ours(rip) {
+            break;
+        }
+    }
+}
+
+/// One frame up from `rip` in our image by its unwind codes (as Wine's
+/// `RtlVirtualUnwind2` reads them, without the epilog check: inside an
+/// epilog the result is a wrong frame, not a fault). `regs` are the integer
+/// registers by their number (4 is `Rsp`); `None` where a read leaves the
+/// stack or the codes are not understood.
+fn step_own(
+    base: usize,
+    end: usize,
+    regs: &mut [u64; 16],
+    rip: &mut u64,
+    read: &dyn Fn(u64) -> Option<u64>,
+) -> Option<()> {
+    const CHAININFO: u8 = 4;
+    let mut image = 0;
+    // SAFETY: looks up the function table entry covering `rip`; only an
+    // entry of our own image is used.
+    let entry = unsafe { RtlLookupFunctionEntry(*rip, &mut image, null_mut()) };
+    if entry.is_null() || image as usize != base {
+        return None;
+    }
+    let bytes = |at: usize, n: usize| -> Option<&'static [u8]> {
+        // SAFETY: inside our own image, mapped for the process's life.
+        (at >= base && at.checked_add(n)? <= end)
+            .then(|| unsafe { std::slice::from_raw_parts(at as *const u8, n) })
+    };
+    let pc = *rip as usize;
+    let mut function = entry as usize;
+    let mut frame = regs[4];
+    let mut machine = false;
+    loop {
+        let f = bytes(function, 12)?;
+        let word = |k: usize| u32::from_le_bytes([f[k], f[k + 1], f[k + 2], f[k + 3]]) as usize;
+        let (begin, unwind) = (word(0), word(8));
+        let info = base + unwind;
+        let head = bytes(info, 4)?;
+        let (version, flags, prolog, count) = (head[0] & 7, head[0] >> 3, head[1] as usize, head[2] as usize);
+        let (frame_reg, frame_offset) = ((head[3] & 15) as usize, u64::from(head[3] >> 4));
+        if version != 1 && version != 2 {
+            return None;
+        }
+        let ops = bytes(info + 4, count * 2)?;
+        if frame_reg != 0 {
+            frame = regs[frame_reg].wrapping_sub(frame_offset * 16);
+            read(frame)?;
+        }
+        let in_prolog = pc >= base + begin && pc < base + begin + prolog;
+        let prolog_offset = if in_prolog { pc - base - begin } else { usize::MAX };
+        let mut i = 0;
+        while i < count {
+            let (offset, code, info4) = (ops[2 * i] as usize, ops[2 * i + 1] & 15, (ops[2 * i + 1] >> 4) as usize);
+            let size = match code {
+                1 => 2 + usize::from(info4 != 0),
+                4 | 6 | 8 => 2,
+                5 | 9 => 3,
+                _ => 1,
+            };
+            if i + size > count {
+                return None;
+            }
+            let half = |k: usize| u64::from(u16::from_le_bytes([ops[2 * (i + k)], ops[2 * (i + k) + 1]]));
+            if prolog_offset >= offset {
+                match code {
+                    0 => {
+                        regs[info4] = read(regs[4])?;
+                        regs[4] += 8;
+                    }
+                    1 => regs[4] += if info4 != 0 { half(1) | half(2) << 16 } else { half(1) * 8 },
+                    2 => regs[4] += (info4 as u64 + 1) * 8,
+                    3 => regs[4] = frame,
+                    4 => regs[info4] = read(frame + half(1) * 8)?,
+                    5 => regs[info4] = read(frame + (half(1) | half(2) << 16))?,
+                    10 => {
+                        if info4 != 0 {
+                            regs[4] += 8;
+                        }
+                        *rip = read(regs[4])?;
+                        regs[4] = read(regs[4] + 24)?;
+                        machine = true;
+                    }
+                    _ => {}
+                }
+            }
+            i += size;
+        }
+        if flags & CHAININFO == 0 {
+            break;
+        }
+        function = info + 4 + ((count + 1) & !1) * 2;
+    }
+    if !machine {
+        *rip = read(regs[4])?;
+        regs[4] += 8;
+    }
+    Some(())
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))

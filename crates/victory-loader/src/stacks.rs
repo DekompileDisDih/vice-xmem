@@ -115,7 +115,9 @@ pub fn dump_stacks() {
         if thread.is_null() {
             continue;
         }
-        let (frames, (priority, base, affinity)) = frames_of(thread);
+        // As the profiler's: a full unwind through ntdll or the title's code
+        // can fault under Wine (see `crate::crash::unwind_own`).
+        let (frames, (priority, base, affinity)) = frames_of_safe(thread);
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
             name_of(thread),
@@ -131,6 +133,28 @@ pub fn dump_stacks() {
 
 /// The thread's frames and its current and base scheduling priority (0-31).
 pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    frames_by(thread, unwind_into)
+}
+
+/// [`frames_of`] for the sampling profiler: [`crate::crash::unwind_own`],
+/// which does not unwind through frames outside this program's image
+/// (`VICTORY_PROFILE_FULL=1`: as [`frames_of`]).
+pub(crate) fn frames_of_own(thread: HANDLE) -> Vec<u64> {
+    frames_of_safe(thread).0
+}
+
+fn frames_of_safe(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FULL.get_or_init(|| std::env::var_os("VICTORY_PROFILE_FULL").is_some_and(|v| v == "1")) {
+        return frames_of(thread);
+    }
+    frames_by(thread, crate::crash::unwind_own)
+}
+
+fn frames_by(
+    thread: HANDLE,
+    unwind: fn(CONTEXT, usize, usize, &mut Vec<u64>),
+) -> (Vec<u64>, (i32, i32, usize)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     let mut info: BasicInfo = BasicInfo {
         exit_status: 0,
@@ -172,7 +196,7 @@ pub(crate) fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     // the unwinder's own.
     unsafe {
         if GetThreadContext(thread, &mut context.0) != 0 {
-            unwind_into(context.0, low, high, &mut frames);
+            unwind(context.0, low, high, &mut frames);
         }
         ResumeThread(thread);
     }

@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{frames_of_own, name_of, other_threads, start_of};
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -97,7 +97,7 @@ fn profile(
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let frames = frames_of_own(t.handle);
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;
