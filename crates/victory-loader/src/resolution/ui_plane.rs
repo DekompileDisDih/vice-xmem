@@ -5,7 +5,7 @@
 //! Adapted from avatarmanz/VIctory-7900XTX PR #295 for 720p and extended to
 //! 1080p.
 
-use super::{OUTPUT, Site};
+use super::OUTPUT;
 use std::ffi::OsStr;
 
 /// The separate 3840x2160 interface plane requires an exact integer multiple
@@ -34,16 +34,6 @@ pub(super) fn requested(
         _ => false,
     }
 }
-
-// Series X initializes a 64 MiB display pool for a single plane, while
-// Series S uses 82 MiB for split scene + 3840x2160 UI planes (+0x247ad45).
-const SINGLE_POOL: [u8; 4] = (64u32 << 20).to_le_bytes();
-pub(super) const SPLIT_POOL: [u8; 4] = (82u32 << 20).to_le_bytes();
-pub(super) const POOL: Site = Site {
-    at: 0x247ad4b,
-    what: "separate interface plane display pool",
-    bytes: &SINGLE_POOL,
-};
 
 /// Patch bytes for `OUTPUT` setting `resolutionFullscreen = w x h`,
 /// `uiResolution = 3840 x 2160`, and `uiOverlay = true`.
@@ -112,6 +102,5 @@ mod tests {
             assert_eq!(code[35..], OUTPUT.bytes[35..]);
         }
         assert!(output_code(2560, 1440).is_none());
-        assert_eq!(u32::from_le_bytes(SPLIT_POOL) - u32::from_le_bytes(SINGLE_POOL), 18 << 20);
     }
 }

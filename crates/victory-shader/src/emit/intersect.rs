@@ -33,7 +33,7 @@ use super::{
     Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, RootType, Term, V, Why, flags, pred,
 };
 use crate::bvh;
-use crate::emit::node_probe::{card_pointer, card_result};
+use crate::emit::node_probe::{card_contains, card_pointer, card_result};
 use crate::resource::BvhNodes;
 
 /// Opt-in fast-math switch for SW-BVH box-slab intersection (`VICTORY_RT_FAST_MATH=1`,
@@ -550,8 +550,8 @@ impl<'a> Lower<'a> {
     }
 
     /// The node test by the card's own instruction, over title memory where
-    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): reconstructs
-    /// the canonical 64-bit GPU VA for the node and passes a zero-based full-range
+    /// the card holds it ([`super::shader::USER_MEMORY_CARD`]): folds the node
+    /// number into the biased pointer base, with a zero-based, full-range
     /// BVH descriptor (matching RADV). A node outside what the card holds, or
     /// past what the title's descriptor spans (`last`), is given a pointer of
     /// kind 7, which returns no child.
@@ -561,22 +561,16 @@ impl<'a> Lower<'a> {
             std::array::from_fn(|k| self.host_word(RootType::Other(USER_MEMORY_CARD), 0, k as u32));
         let c = self.cur;
         let i64t = self.s.m.int(64);
-        let first = self.s.m.cast(c, Cast::ZExt, card[2], i64t);
-        let held = self.s.m.cast(c, Cast::ZExt, card[3], i64t);
         let box32 = self.s.m.i32(5);
         let wide = self.s.m.cmp(c, pred::EQ, kind, box32);
         let tail = self.s.m.cast(c, Cast::ZExt, wide, i64t);
         let end = self.s.m.bin(c, Bin::Add, number, tail);
-        let from = self.s.m.bin(c, Bin::Sub, number, first);
-        let last_from = self.s.m.bin(c, Bin::Sub, end, first);
-        let on_card = self.s.m.cmp(c, pred::IULT, from, held);
-        let last_on_card = self.s.m.cmp(c, pred::IULT, last_from, held);
-        let on_card = self.s.m.bin(c, Bin::And, on_card, last_on_card);
+        let on_card = card_contains(&mut self.s, c, [card[2], card[3]], number, end);
         let spanned = self.s.m.cmp(c, pred::IULE, end, last);
         let there = self.s.m.bin(c, Bin::And, on_card, spanned);
         let triangle_limit = self.s.m.i32(4);
         let triangle = self.s.m.cmp(c, pred::IULT, kind, triangle_limit);
-        let pointer = card_pointer(&mut self.s, c, [card[0], card[1]], from, kind);
+        let pointer = card_pointer(&mut self.s, c, [card[0], card[1]], number, kind);
         let nowhere = self.s.m.int_const(i64t, -1);
         let pointer = self.s.m.select(c, there, pointer, nowhere);
         let (low, high) = self.split64(pointer);

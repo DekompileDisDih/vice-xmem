@@ -13,7 +13,7 @@
 
 use victory_shader::emit::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, ROOT_CBV_SPACE,
-    node_probe, node_probe_matches, node_probe_writer,
+    bvh64_base_words, node_probe, node_probe_matches, node_probe_writer,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -155,6 +155,9 @@ fn run(device: &ID3D12Device) -> windows::core::Result<[[u32; 4]; NODE_PROBE_CAS
         let address = words.add(NODE_PROBE_ADDRESS as usize / 4);
         address.write_volatile((at >> 8) as u32);
         address.add(1).write_volatile((at >> 40) as u32 & 0xff);
+        let [lo, hi] = bvh64_base_words(at, 0);
+        address.add(2).write_volatile(lo);
+        address.add(3).write_volatile(hi);
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
             ..Default::default()

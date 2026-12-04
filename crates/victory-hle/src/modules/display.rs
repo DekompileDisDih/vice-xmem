@@ -57,13 +57,64 @@ pub(crate) const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+/// Whether the title is told HDR is on (`VICTORY_HDR=1`; asked once, at
+/// the start): the host swap chain then presents what it renders as HDR10
+/// (`victory_gpu`, the same variable).
+pub(crate) fn hdr_on() -> bool {
+    std::env::var_os("VICTORY_HDR").is_some_and(|v| v == "1")
+}
+
+/// The display's tone-mapping luminance told to the title, in nits:
+/// least, most, most over the whole frame (`VICTORY_HDR_NITS`, 1000, the
+/// most; `VICTORY_HDR_FULL_NITS`, the same, the whole frame;
+/// `VICTORY_HDR_MIN_NITS`, 0). A peak of 0 or of no finite number is not a
+/// display: `victory_gpu` reads the same two variables by the same rule, and
+/// presents 1000 nits of metadata when they are refused here.
+pub(crate) fn hdr_nits() -> [f32; 3] {
+    let get = |name: &str, or: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(or)
+    };
+    let peak = |name: &str, or: f32| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(or)
+    };
+    let most = peak("VICTORY_HDR_NITS", 1000.0);
+    [
+        get("VICTORY_HDR_MIN_NITS", 0.0),
+        most,
+        peak("VICTORY_HDR_FULL_NITS", most),
+    ]
+}
+
+/// `XDisplayTryEnableHdrMode`: 1 enabled (`VICTORY_HDR=1`, with the
+/// luminance of [`hdr_nits`] in `info`, an `XDisplayHdrModeInfo` of three
+/// floats), else 2 disabled: we present in SDR, so the title renders SDR.
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    if !hdr_on() {
+        tracing::info!(
+            preference,
+            "HDR mode: disabled (SDR presentation; VICTORY_HDR=1: HDR10)"
+        );
+        return 2;
+    }
+    let nits = hdr_nits();
+    if !info.is_null() {
+        // SAFETY: the title's `XDisplayHdrModeInfo`, three floats.
+        unsafe { info.cast::<[f32; 3]>().write_unaligned(nits) };
+    }
+    tracing::info!(
+        preference,
+        ?nits,
+        "HDR mode: enabled (VICTORY_HDR=1; the host presents HDR10)"
+    );
+    1
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

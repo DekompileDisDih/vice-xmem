@@ -46,7 +46,6 @@
 
 use crate::frame_rate::Patched;
 
-#[cfg(any(windows, test))]
 mod ui_plane;
 #[cfg(any(windows, test))]
 mod viewbox;
@@ -184,28 +183,55 @@ pub(crate) fn pool_check_code() -> Vec<u8> {
     c
 }
 
-fn output_patches(w: u32, h: u32) -> impl Iterator<Item = (&'static Site, Vec<u8>)> {
-    std::iter::once((&OUTPUT, output_code(w, h)))
-        .chain(((w, h) != (3840, 2160)).then(|| (&POOL_CHECK, pool_check_code())))
-}
-
-/// The interface plane's patches, when the switches ask for it and the size
-/// has a code: the scene stays at `w x h`, the interface goes to 3840x2160.
-fn ui_plane_patches(w: u32, h: u32) -> Option<Vec<(&'static Site, Vec<u8>)>> {
-    if !ui_plane::requested(
-        (w, h),
-        std::env::var_os("VICTORY_UI_PLANE").as_deref(),
-        std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
-        std::env::var_os("VICTORY_PLANES").as_deref(),
-    ) {
+/// The split output setter also writes the interface size to the settings.
+fn split_output(w: u32, h: u32, plane: Option<(u32, u32)>) -> Option<Vec<u8>> {
+    if plane.is_some_and(|size| size != (3840, 2160))
+        || !ui_plane::requested(
+            (w, h),
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        )
+    {
         return None;
     }
-    let code = ui_plane::output_code(w, h)?;
-    Some(vec![
-        (&POOL_CHECK, pool_check_code()),
-        (&ui_plane::POOL, ui_plane::SPLIT_POOL.to_vec()),
-        (&OUTPUT, code),
-    ])
+    ui_plane::output_code(w, h)
+}
+
+type Patch = (&'static Site, Vec<u8>, String);
+
+fn pool_patches(output: (u32, u32), plane: Option<(u32, u32)>, split: bool) -> Vec<Patch> {
+    let mut patches = Vec::new();
+    if output != (3840, 2160) || plane.is_some() {
+        patches.push((
+            &POOL_CHECK,
+            pool_check_code(),
+            format!("{}x{} output", output.0, output.1),
+        ));
+    }
+    // Series S uses 82 MiB for its built-in split display. An explicit plane
+    // has its own dimensions and uses the calculated size for both surfaces.
+    let size = plane
+        .map(|ui| pool_size(output, ui))
+        .or(split.then_some(82 << 20));
+    if let Some(size) = size {
+        patches.push((
+            &POOL_SIZE,
+            pool_size_code(size),
+            format!("{} MiB", size >> 20),
+        ));
+    }
+    patches
+}
+
+fn output_patches(w: u32, h: u32, plane: Option<(u32, u32)>, split: Option<Vec<u8>>) -> Vec<Patch> {
+    let mut patches = pool_patches((w, h), plane, split.is_some());
+    let (code, label) = match split {
+        Some(code) => (code, format!("{w}x{h} scene, 3840x2160 interface")),
+        None => (output_code(w, h), format!("{w}x{h}")),
+    };
+    patches.push((&OUTPUT, code, label));
+    patches
 }
 
 /// Applies the output patches to a prepared image before it is mapped.
@@ -218,11 +244,8 @@ pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyho
     );
     // The FSR path takes this one instead of `apply_asked`; the interface
     // plane has to come with it, or the HUD keeps its 4K proportions.
-    let patches: Vec<(&'static Site, Vec<u8>)> = match ui_plane_patches(w, h) {
-        Some(ui) => ui,
-        None => output_patches(w, h).collect(),
-    };
-    for (site, code) in patches {
+    let plane = asked_ui_plane();
+    for (site, code, _) in output_patches(w, h, plane, split_output(w, h, plane)) {
         let start = image
             .info
             .rva_to_file_offset(site.at as u32)
@@ -314,6 +337,9 @@ pub(crate) const POOL_SIZE: Site = Site {
 /// `None` if unset or not one of the title's modes (said why).
 pub(crate) fn asked_ui_plane() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_UI_PLANE").ok()?;
+    if spec == "0" || spec == "1" {
+        return None;
+    }
     let size = parse_output(&spec);
     if size.is_none() {
         eprintln!(
@@ -513,40 +539,22 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
-    let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
+    let mut asked = Vec::new();
+    let plane = asked_ui_plane();
     if let Some((w, h)) = asked_output() {
-        // (`VICTORY_UI_PLANE`, on at 1920x1080 unless 0; 1280x720 with
-        // `VICTORY_UI_PLANE=1` or `VICTORY_UI_PLANE_720=1`) The interface on
-        // its own 3840x2160 plane over the scene, as Series S draws it, so the
-        // HUD keeps its 4K proportions instead of growing with fewer lines.
-        let split_code = ui_plane::requested(
-            (w, h),
-            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
-            std::env::var_os("VICTORY_UI_PLANE_720").as_deref(),
-            std::env::var_os("VICTORY_PLANES").as_deref(),
-        )
-        .then(|| ui_plane::output_code(w, h))
-        .flatten()
-        .filter(|_| unsafe {
-            [&OUTPUT, &POOL_CHECK, &ui_plane::POOL]
+        let split = split_output(w, h, plane).filter(|_| unsafe {
+            [&OUTPUT, &POOL_CHECK, &POOL_SIZE]
                 .iter()
                 .all(|site| matches(base, size, site) == Patched::Done)
         });
-        if let Some(code) = split_code {
-            let value = format!("{w}x{h} scene, 3840x2160 interface");
-            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
-            asked.push((
-                &ui_plane::POOL,
-                ui_plane::SPLIT_POOL.to_vec(),
-                value.clone(),
-            ));
-            asked.push((&OUTPUT, code, value));
-        } else {
-            asked.extend(output_patches(w, h).map(|(site, code)| (site, code, format!("{w}x{h}"))));
-            if viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref()) {
-                asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
-            }
+        if split.is_none()
+            && viewbox::requested((w, h), std::env::var_os("VICTORY_UI_VIEWBOX").as_deref())
+        {
+            asked.push((&viewbox::SITE, viewbox::FITTED.to_vec(), format!("{w}x{h}")));
         }
+        asked.extend(output_patches(w, h, plane, split));
+    } else if plane.is_some() {
+        asked.extend(pool_patches((3840, 2160), plane, false));
     }
     if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
@@ -557,10 +565,9 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
-    if let Some(plane) = asked_ui_plane() {
-        let output = asked_output().unwrap_or((3840, 2160));
+    if let Some(plane) = plane {
         // SAFETY: the caller's promise.
-        unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
+        asked.extend(unsafe { ui_defaults(base, size, plane) });
     }
     // SAFETY: the caller's promise.
     unsafe { write_all(base, size, asked) };
@@ -576,58 +583,53 @@ pub unsafe fn apply_ui_plane(base: usize, size: usize, output: (u32, u32)) {
     let Some(plane) = asked_ui_plane() else {
         return;
     };
-    let mut asked = Vec::new();
+    let mut asked = pool_patches(output, Some(plane), false);
     // SAFETY: the caller's promise.
-    unsafe { push_ui_plane(base, size, output, plane, &mut asked) };
-    // SAFETY: the caller's promise.
-    unsafe { write_all(base, size, asked) };
+    unsafe {
+        asked.extend(ui_defaults(base, size, plane));
+        write_all(base, size, asked);
+    }
+}
+
+/// Installs the interface defaults after `prepare_output` sized the display pool.
+///
+/// # Safety
+/// As [`apply_asked`].
+#[cfg(windows)]
+pub unsafe fn apply_prepared_ui_defaults(base: usize, size: usize) {
+    if let Some(plane) = asked_ui_plane() {
+        // SAFETY: the caller's promise.
+        unsafe { write_all(base, size, ui_defaults(base, size, plane)) };
+    }
 }
 
 /// # Safety
 /// As [`apply_asked`].
 #[cfg(windows)]
-unsafe fn push_ui_plane(
-    base: usize,
-    size: usize,
-    output: (u32, u32),
-    (w, h): (u32, u32),
-    asked: &mut Vec<(&'static Site, Vec<u8>, String)>,
-) {
-    // The pool check must not stop a pool left larger than the title's.
-    if !asked.iter().any(|(site, ..)| site.at == POOL_CHECK.at) {
-        asked.push((
-            &POOL_CHECK,
-            pool_check_code(),
-            format!("interface plane {w}x{h}"),
-        ));
-    }
-    let pool = pool_size(output, (w, h));
-    asked.push((
-        &POOL_SIZE,
-        pool_size_code(pool),
-        format!("{} MiB", pool >> 20),
-    ));
+unsafe fn ui_defaults(base: usize, size: usize, (w, h): (u32, u32)) -> Option<Patch> {
     // SAFETY: the defaults' site is checked byte for byte before it is
     // written; the page is ours and outlives the title.
     let found = unsafe { matches(base, size, &DEFAULTS) };
-    match (found, code_page(&defaults_stub(w, h))) {
-        (Patched::Done, Some(stub)) => asked.push((
+    if found == Patched::Done
+        && let Some(stub) = code_page(&defaults_stub(w, h))
+    {
+        return Some((
             &DEFAULTS,
             defaults_code(stub),
             format!("interface plane {w}x{h}"),
-        )),
-        (found, stub) => tracing::warn!(
-            ?found,
-            stub = stub.is_some(),
-            "resolution: no interface plane, the defaults are not the expected ones"
-        ),
+        ));
     }
+    tracing::warn!(
+        ?found,
+        "resolution: could not install interface plane defaults"
+    );
+    None
 }
 
 /// # Safety
 /// As [`apply_asked`].
 #[cfg(windows)]
-unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String)>) {
+unsafe fn write_all(base: usize, size: usize, asked: impl IntoIterator<Item = Patch>) {
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -653,6 +655,45 @@ unsafe fn write_all(base: usize, size: usize, asked: Vec<(&Site, Vec<u8>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_and_ui_share_one_pool_instruction() {
+        let ui = (3840, 2160);
+        for (scene, plane, split, mib) in [
+            ((1920, 1080), Some(ui), true, Some(96)),
+            ((1280, 720), Some(ui), true, Some(96)),
+            ((1920, 1080), None, true, Some(82)),
+            ((1280, 720), None, false, None),
+            ((2560, 1440), Some(ui), false, Some(112)),
+            ((1920, 1080), Some((1280, 720)), false, Some(64)),
+            (ui, Some(ui), false, Some(144)),
+            (ui, None, false, None),
+        ] {
+            let (w, h) = scene;
+            let split = split.then(|| ui_plane::output_code(w, h).unwrap());
+            let patches = output_patches(w, h, plane, split);
+            for (i, (site, ..)) in patches.iter().enumerate() {
+                for (other, ..) in &patches[i + 1..] {
+                    assert!(
+                        site.at + site.bytes.len() <= other.at
+                            || other.at + other.bytes.len() <= site.at,
+                        "{} overlaps {}",
+                        site.what,
+                        other.what
+                    );
+                }
+            }
+            let pool = patches.iter().find(|(site, ..)| site.at == POOL_SIZE.at);
+            assert_eq!(
+                pool.map(|(_, code, _)| code.clone()),
+                mib.map(|size| pool_size_code(size << 20))
+            );
+            assert_eq!(
+                patches.iter().any(|(site, ..)| site.at == POOL_CHECK.at),
+                scene != ui || plane.is_some()
+            );
+        }
+    }
 
     #[test]
     fn switches_parse() {

@@ -460,8 +460,13 @@ struct Move {
 }
 
 fn runs(mut moves: Vec<Move>, most: usize) -> Vec<(usize, usize, usize)> {
-    moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-    moves.truncate(most);
+    if most == 0 {
+        return Vec::new();
+    }
+    if moves.len() > most {
+        moves.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+        moves.truncate(most);
+    }
     moves.sort_unstable_by_key(|m| (m.id, m.index));
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for m in moves {
@@ -488,13 +493,13 @@ fn govern() {
 }
 
 fn tick(ticks: u64, budget: &mut usize) {
-    let pools: Vec<(usize, Arc<Paged>)> = POOLS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .enumerate()
-        .filter_map(|(id, p)| Some((id, p.clone()?)))
-        .collect();
+    let pools = POOLS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let active = || {
+        pools
+            .iter()
+            .enumerate()
+            .filter_map(|(id, p)| Some((id, p.as_ref()?)))
+    };
     SAMPLING.store(ticks.is_multiple_of(2), Ordering::Relaxed);
     if ticks.is_multiple_of(2) {
         ROUND.fetch_add(0x632b_e59b_d9b4_e019, Ordering::Relaxed);
@@ -502,7 +507,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             word.store(0, Ordering::Relaxed);
         }
     }
-    let by_id = |id: usize| pools.iter().find(|(i, _)| *i == id).map(|(_, p)| p);
+    let by_id = |id: usize| pools.get(id).and_then(Option::as_ref);
     let mut warm: Vec<(&Arc<Paged>, usize)> = Vec::new();
     for (w, word) in HEAT.iter().enumerate() {
         if word.load(Ordering::Relaxed) == 0 {
@@ -524,7 +529,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     let busy = warm.len() >= BUSY;
     if busy {
         let busy_ticks = BUSY_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        for (_, paged) in &pools {
+        for (_, paged) in active() {
             for age in paged.age.iter() {
                 let a = age.load(Ordering::Relaxed);
                 if a < u8::MAX - 1 {
@@ -569,7 +574,7 @@ fn tick(ticks: u64, budget: &mut usize) {
     let pass = ticks.is_multiple_of(wave());
     let want_seen = pass && !pressed && moves() && seen_moves();
     let mut retires = RETIRES;
-    for (id, paged) in &pools {
+    for (id, paged) in active() {
         let combined = paged.combined.load(Ordering::Relaxed);
         let settled = BUSY_TICKS
             .load(Ordering::Relaxed)
@@ -579,8 +584,11 @@ fn tick(ticks: u64, budget: &mut usize) {
             let flags = paged.flags[index].load(Ordering::Relaxed);
             let age = paged.age[index].load(Ordering::Relaxed);
             if flags & ON_CARD != 0 {
+                if !pass {
+                    continue;
+                }
                 let m = Move {
-                    id: *id,
+                    id,
                     index,
                     weight: age,
                 };
@@ -607,7 +615,7 @@ fn tick(ticks: u64, budget: &mut usize) {
                     && seen_untouched(paged, index)
                 {
                     seen.push(Move {
-                        id: *id,
+                        id,
                         index,
                         weight: 0,
                     });
@@ -657,11 +665,13 @@ fn tick(ticks: u64, budget: &mut usize) {
                     continue;
                 }
             }
-            up.push(Move {
-                id: *id,
-                index,
-                weight: hits,
-            });
+            if pass {
+                up.push(Move {
+                    id,
+                    index,
+                    weight: hits,
+                });
+            }
         }
     }
     if !pass {
@@ -818,6 +828,37 @@ fn returned(paged: &Paged, index: usize, now_ms: u64, touched: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_budget_keeps_priority_before_joining_adjacent_pages() {
+        let moves = || {
+            vec![
+                Move {
+                    id: 2,
+                    index: 4,
+                    weight: 5,
+                },
+                Move {
+                    id: 0,
+                    index: 1,
+                    weight: 3,
+                },
+                Move {
+                    id: 0,
+                    index: 2,
+                    weight: 4,
+                },
+                Move {
+                    id: 0,
+                    index: 0,
+                    weight: 1,
+                },
+            ]
+        };
+        assert!(runs(moves(), 0).is_empty());
+        assert_eq!(runs(moves(), 3), [(0, 1, 2), (2, 4, 1)]);
+        assert_eq!(runs(moves(), 4), [(0, 0, 3), (2, 4, 1)]);
+    }
 
     #[test]
     fn limits_expensive_passes_and_recovers_gradually() {

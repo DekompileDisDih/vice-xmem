@@ -137,22 +137,24 @@ pub use lower::{
     set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
-    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, node_probe,
-    node_probe_matches, node_probe_writer,
+    NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
+    node_probe, node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
 pub use lower::intersect::{rt_fast_math, rt_wave_uniform};
 pub use lower::rt_lift::{hw_bvh, hw_bvh_alpha};
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
+    RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORD_TAG,
     RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HW_REMAP, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
     USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
+    VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
+    record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
 
@@ -218,6 +220,28 @@ pub(crate) fn builder_fences() -> bool {
 pub(crate) fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Select uniform guest descriptors only when the scalar address is proven
+/// dispatch-uniform. The host translation cache keys on this experiment.
+pub fn uniform_guest_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
+    }
+
+/// Group consecutive guest loads only where their page and guard are proven.
+pub fn cluster_guest_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLUSTER_GUEST_LOADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -2252,6 +2276,368 @@ mod tests {
                 })
                 .collect();
             assert!(bad.is_empty(), "{label}: {} of {} texels: {:?}", bad.len(), lit.len(), bad[0]);
+        }
+    }
+
+    /// What pixel program `words` (position x and y in v2 and v3) draws on a
+    /// target of `size` x `size` that one triangle covers, per host device.
+    #[cfg(windows)]
+    fn pixels_drawn(words: &[u32], size: u32) -> Vec<(&'static str, Vec<[f32; 4]>)> {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let mut native = emit_native(words, 1 << 1 | 1 << 8 | 1 << 9);
+        native.vgprs = 16;
+        let system = |name: &str, kind, interp, cols, usage| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp,
+            row: Some(0),
+            col: 0,
+            cols,
+            usage,
+            half: false,
+        };
+        let isg1 = container::signature(&[system("SV_Position", 3, 4, 4, 3)], true);
+        let osg1 = container::signature(&[system("SV_Target", 16, 0, 4, 15)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let ps = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        if let Some(path) = super::validator::Validator::default_path() {
+            let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+            v.validate(&mut ps.dxil.clone()).unwrap();
+        }
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut drawn = Vec::new();
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                continue;
+            };
+            let Ok(root) = host.root_signature_for(&[
+                (&ms, D3D12_SHADER_VISIBILITY_MESH),
+                (&ps, D3D12_SHADER_VISIBILITY_PIXEL),
+            ]) else {
+                continue;
+            };
+            let Ok(pso) = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil) else {
+                eprintln!("no mesh pipeline on {label}; skipped");
+                continue;
+            };
+            let frame = Draw {
+                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                textures: &[],
+                samplers: &[],
+                vertices: &[],
+                stride: 0,
+                size: (size, size),
+                mesh_groups: 1,
+            };
+            let texels = host
+                .draw(&root, &pso, &frame)
+                .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+            drawn.push((label, texels));
+        }
+        drawn
+    }
+
+    /// A wave32 pixel program's own lane number is 0 to 31 also where the
+    /// host runs it in waves of 64, the upper half of them as the lower: each
+    /// number is taken by as many pixels. (The window glass dithers with it;
+    /// 32 in every lane of the upper half made bands.)
+    #[test]
+    #[cfg(windows)]
+    fn a_wave32_pixel_lane_number_stays_below_32() {
+        let words = [
+            0xD765_0004,
+            0x0201_00C1, // v_mbcnt_lo_u32_b32 v4, -1, 0
+            0xD766_0005,
+            0x0202_08C1, // v_mbcnt_hi_u32_b32 v5, -1, v4
+            0x7E08_0D04, // v_cvt_f32_u32 v4, v4
+            0x7E0A_0D05, // v_cvt_f32_u32 v5, v5
+            0x7E0C_02F2, // v_mov_b32 v6, 1.0
+            0xF800_180F,
+            0x0606_0504, // exp mrt0 v4, v5, v6, v6 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        for (label, texels) in pixels_drawn(&words, 64) {
+            let mut taken = [0u32; 65];
+            for t in &texels {
+                assert_eq!(t[0], t[1], "{label}: the high half adds nothing");
+                taken[t[0] as usize] += 1;
+            }
+            assert!(
+                taken[32..].iter().all(|&n| n == 0),
+                "{label}: pixels per lane number {taken:?}"
+            );
+            // (Waves need not all be full, but nearly are. A host wave of
+            // fewer lanes than the console's, as WARP's of 4, has its own
+            // numbers alone.)
+            let lanes = taken.iter().rposition(|&n| n != 0).map_or(0, |n| n + 1);
+            let (least, most) = (taken[..lanes].iter().min(), taken[..lanes].iter().max());
+            assert!(
+                *least.unwrap() * 2 > *most.unwrap(),
+                "{label}: pixels per lane number {taken:?}"
+            );
+        }
+    }
+
+    /// The lane masks a wave32 pixel program reads as numbers hold every lane
+    /// of the host's wave. The program is the one the console's compiler makes
+    /// of "does the whole wave have this value?" (`s_ff1` of EXEC, that lane's
+    /// value by `v_readlane`, a compare, `s_bcnt1` of the lanes that differ):
+    /// where it says yes, the value read is the pixel's own. With the lower 32
+    /// lanes alone in the mask, the upper ones took that branch with the
+    /// lower ones' value.
+    #[test]
+    #[cfg(windows)]
+    fn a_wave32_pixel_mask_counts_the_whole_host_wave() {
+        // (The value: the pixel's row or column in steps of 2 to 16.)
+        for (axis, shift) in (2..4u32).flat_map(|a| (1..5u32).map(move |s| (a, s))) {
+            let words = [
+                0x7E0A_0F00 | axis,  // v_cvt_u32_f32 v5, v2 or v3
+                0x2C0A_0A80 | shift, // v_lshrrev_b32 v5, shift, v5
+                0xBE80_137E,         // s_ff1_i32_b32 s0, exec_lo
+                0xD760_0001,
+                0x0200_0105, // v_readlane_b32 s1, v5, s0
+                0x7D84_0A01, // v_cmp_eq_u32 vcc_lo, s1, v5
+                0x8902_7E6A, // s_xor_b32 s2, vcc_lo, exec_lo
+                0xBE83_0F02, // s_bcnt1_i32_b32 s3, s2
+                0xBE84_0F7E, // s_bcnt1_i32_b32 s4, exec_lo
+                0x7E0A_0D05, // v_cvt_f32_u32 v5, v5
+                0x7E0C_0C01, // v_cvt_f32_u32 v6, s1
+                0x7E0E_0C03, // v_cvt_f32_u32 v7, s3
+                0x7E10_0C04, // v_cvt_f32_u32 v8, s4
+                0xF800_180F,
+                0x0807_0605,         // exp mrt0 v5, v6, v7, v8 done vm
+                0xBF81_0000,         // s_endpgm
+            ];
+            for (label, texels) in pixels_drawn(&words, 64) {
+                let wrong = texels.iter().filter(|t| t[2] == 0.0 && t[0] != t[1]).count();
+                assert_eq!(
+                    wrong, 0,
+                    "{label}: v{axis} >> {shift}: pixels told that the wave is uniform, with another's value"
+                );
+                assert!(
+                    texels.iter().all(|t| t[2] < t[3]),
+                    "{label}: some lane has the value read"
+                );
+            }
+        }
+    }
+
+    /// A scalar compare of a wave32 pixel program, and what it has to say in a
+    /// wave whose lanes all have the same value, or not, and which is full, or
+    /// not (`None`: either).
+    #[cfg(windows)]
+    type MaskCompare = (&'static str, u32, fn(bool, bool) -> Option<bool>);
+
+    /// Draws with `compares` of these, and checks what each says in every
+    /// pixel: vcc_lo, the lanes with the value of the first one, s2, those that
+    /// differ, and s7, lanes 0 to 3 of the console's waves. In s5 and s6, 0 and
+    /// -1 as numbers.
+    #[cfg(windows)]
+    fn masks_compare(compares: &[MaskCompare]) {
+        let (mut uniform, mut mixed) = (0, 0);
+        // (The value: the pixel's row or column in steps of 2 to 16. Some
+        // waves of 64 have one value in the lower half and others above.)
+        for (axis, shift) in (2..4u32).flat_map(|a| (1..5u32).map(move |s| (a, s))) {
+            let mut words = vec![
+                0x7E0A_0F00 | axis,  // v_cvt_u32_f32 v5, v2 or v3
+                0x2C0A_0A80 | shift, // v_lshrrev_b32 v5, shift, v5
+                0xBE80_137E,         // s_ff1_i32_b32 s0, exec_lo
+                0xD760_0001,
+                0x0200_0105, // v_readlane_b32 s1, v5, s0
+                0x7D84_0A01, // v_cmp_eq_u32 vcc_lo, s1, v5
+                0x8902_7E6A, // s_xor_b32 s2, vcc_lo, exec_lo
+                0xBE83_0F02, // s_bcnt1_i32_b32 s3, s2
+                0xBE84_0F7E, // s_bcnt1_i32_b32 s4, exec_lo
+                0xD765_0009,
+                0x0201_00C1, // v_mbcnt_lo_u32_b32 v9, -1, 0
+                0xD4C4_0007,
+                0x0202_1284, // v_cmp_gt_u32 s7, 4, v9
+                0x8185_0404, // s_sub_i32 s5, s4, s4
+                0x8186_8105, // s_sub_i32 s6, s5, 1
+                0x8189_0404, // s_sub_i32 s9, s4, s4
+            ];
+            for &(_, compare, _) in compares {
+                words.extend([compare, 0x8209_0909]); // s_addc_u32 s9, s9, s9 (SCC goes in)
+            }
+            words.extend([
+                0x7E0A_0C09, // v_cvt_f32_u32 v5, s9
+                0x7E0C_0C03, // v_cvt_f32_u32 v6, s3
+                0x7E0E_0C04, // v_cvt_f32_u32 v7, s4
+                0x7E10_02F2, // v_mov_b32 v8, 1.0
+                0xF800_180F,
+                0x0807_0605, // exp mrt0 v5, v6, v7, v8 done vm
+                0xBF81_0000, // s_endpgm
+            ]);
+            for (label, texels) in pixels_drawn(&words, 64) {
+                // (Most waves of a target this size are full.)
+                let lanes = texels.iter().map(|t| t[2] as u32).max().unwrap();
+                for t in &texels {
+                    let same = t[1] == 0.0;
+                    // (No console wave is full in host waves of fewer lanes.)
+                    let full = lanes >= 32 && t[2] as u32 == lanes;
+                    // (Nor need a wave of a few lanes ever hold two values.)
+                    if lanes >= 32 {
+                        *if same { &mut uniform } else { &mut mixed } += 1;
+                    }
+                    for (n, (what, _, want)) in compares.iter().rev().enumerate() {
+                        let got = t[0] as u32 >> n & 1 != 0;
+                        assert!(
+                            want(same, full).is_none_or(|want| want == got),
+                            "{label}: v{axis} >> {shift}: {what} is {got} in a wave of {} lanes \
+                             (the fullest: {lanes}), {} of them different",
+                            t[2],
+                            t[1]
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            uniform + mixed == 0 || uniform > 0 && mixed > 0,
+            "pixels in waves of one value {uniform}, of several {mixed}"
+        );
+    }
+
+    /// Scalar compares of a wave32 pixel program's lane masks, with each other
+    /// and with the code's numbers, ask the whole host wave: 0 is "no lane" and
+    /// -1 "every lane" (of 32 or of 64). Any other number is compared with the
+    /// lower 32 lanes alone (here both halves of a full wave of 64 hold the
+    /// same mask, so that does not show).
+    ///
+    /// Both sizes are worth a run: on a card that has the two,
+    /// `RADV_PERFTEST=pswave32` gives pixels waves of 32.
+    #[test]
+    #[cfg(windows)]
+    fn a_wave32_pixel_mask_is_compared_whole() {
+        masks_compare(&[
+            ("vcc == exec", 0xBF06_7E6A, |same, _| Some(same)),
+            ("vcc != exec", 0xBF07_7E6A, |same, _| Some(!same)),
+            ("differ == 0", 0xBF06_8002, |same, _| Some(same)),
+            ("0 != differ", 0xBF07_0280, |same, _| Some(!same)),
+            ("exec == -1", 0xBF06_C17E, |_, full| Some(full)),
+            ("-1 != exec", 0xBF07_7EC1, |_, full| Some(!full)),
+            ("vcc == -1", 0xBF06_C16A, |same, full| Some(same && full)),
+            ("differ == -1", 0xBF06_C102, |_, _| Some(false)),
+            // (In a wave that is not full, some of the four may be missing.)
+            ("lanes 0 to 3 == 15", 0xBF06_8F07, |_, full| {
+                full.then_some(true)
+            }),
+            ("lanes 0 to 3 == 5", 0xBF06_8507, |_, full| {
+                full.then_some(false)
+            }),
+        ]);
+    }
+
+    /// As [`a_wave32_pixel_mask_is_compared_whole`], with the numbers in SGPRs:
+    /// they have no upper dword that could be read.
+    #[test]
+    #[cfg(windows)]
+    fn a_wave32_pixel_mask_is_compared_with_a_scalar() {
+        masks_compare(&[
+            ("differ == s5 (0)", 0xBF06_0502, |same, _| Some(same)),
+            ("s5 (0) != differ", 0xBF07_0205, |same, _| Some(!same)),
+            ("exec == s6 (-1)", 0xBF06_067E, |_, full| Some(full)),
+            ("vcc == s6 (-1)", 0xBF06_066A, |same, full| {
+                Some(same && full)
+            }),
+            ("s6 (-1) != vcc", 0xBF07_6A06, |same, full| {
+                Some(!(same && full))
+            }),
+        ]);
+    }
+
+    /// A pixel the console kills goes on as a helper while its 2x2 quad has
+    /// a live one: the glass programs' screen-door kill (the live mask loses
+    /// the killed lanes, EXEC becomes its whole quads) and then quad reads of
+    /// a value made after it, here in a loop of each lane's own length so that
+    /// it is nowhere before. Quads lose none to all of their pixels.
+    #[test]
+    #[cfg(windows)]
+    fn a_killed_pixel_is_read_by_its_quad() {
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo (the live mask)
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7E10_0F02, // v_cvt_u32_f32 v8, v2
+            0x7E12_0F03, // v_cvt_u32_f32 v9, v3
+            0x3614_1081, // v_and_b32 v10, 1, v8
+            0x3616_1281, // v_and_b32 v11, 1, v9
+            0xD746_000A,
+            0x0429_030B, // v_lshl_add_u32 v10, v11, 1, v10 (the place in the quad)
+            0xD548_000B,
+            0x020D_0308, // v_bfe_u32 v11, v8, 1, 3 (how many the quad loses)
+            0x7DA2_170A, // v_cmpx_lt_u32 exec_lo, v10, v11
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0014, // s_cbranch_scc0 kill
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0x060E_0502, // v_add_f32 v7, v2, v2
+            0x7E18_0280, // v_mov_b32 v12, 0
+            0xBE98_037E, // s_mov_b32 s24, exec_lo
+            // loop: v7 = 2x + max(y, 1)
+            0x060E_0EF2, // v_add_f32 v7, 1.0, v7
+            0x4A18_1881, // v_add_nc_u32 v12, 1, v12
+            0x7DA2_130C, // v_cmpx_lt_u32 exec_lo, v12, v9
+            0xBF89_FFFC, // s_cbranch_execnz loop
+            0xBEFE_0318, // s_mov_b32 exec_lo, s24
+            0xD8D4_80B1,
+            0x0400_0007, // ds_swizzle_b32 v4, v7 (lanes 1 0 3 2)
+            0xD8D4_804E,
+            0x0500_0007, // ds_swizzle_b32 v5, v7 (lanes 2 3 0 1)
+            0x0808_0F04, // v_sub_f32 v4, v4, v7
+            0x080A_0F05, // v_sub_f32 v5, v5, v7
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_180F,
+            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        TEST_KILL_CONTINUE.set(Some(false));
+        let drawn = pixels_drawn(&words, 64);
+        TEST_KILL_CONTINUE.set(None);
+        for (label, texels) in drawn {
+            let wrong: Vec<_> = (0..64u32)
+                .flat_map(|y| (0..64u32).map(move |x| (x, y)))
+                .filter_map(|(x, y)| {
+                    let got = texels[(y * 64 + x) as usize];
+                    let killed = (y % 2 * 2 + x % 2) < x / 2 % 8;
+                    let made = |x: u32, y: u32| (2 * x + 1 + y.max(1)) as f32;
+                    let want = if killed {
+                        [0.0; 4]
+                    } else {
+                        [
+                            made(x ^ 1, y) - made(x, y),
+                            made(x, y ^ 1) - made(x, y),
+                            x as f32 + 0.5,
+                            y as f32 + 0.5,
+                        ]
+                    };
+                    (got != want).then_some(((x, y), got, want))
+                })
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{label}: {} pixels, the first {:?}",
+                wrong.len(),
+                wrong[0]
+            );
         }
     }
 

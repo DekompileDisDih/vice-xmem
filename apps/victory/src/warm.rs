@@ -15,6 +15,12 @@ use victory_hle::known_pipelines as known;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(45);
 
+/// A worker that has not named its first pipeline by then did not start.
+/// Its start (the catalogue read, the card opened) is no pipeline's time:
+/// ten started at once took 55 s each,
+/// and with one limit for both the first pipeline of each was listed as bad.
+const STARTING: Duration = Duration::from_secs(300);
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -107,8 +113,7 @@ pub fn run(
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs.unwrap_or_else(known::preparation_jobs).max(1);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
         keys.len(),
@@ -423,8 +428,17 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 /// need not mean the process exited. Poll the pipe and the process separately;
 /// the no-progress deadline covers *both* and does not wait for a debugger.
 fn checkpoint_worker(
+    worker: Child,
+    each: impl FnMut(usize, f64, bool),
+) -> Result<Option<(usize, String)>> {
+    checkpoint_worker_within(worker, each, STARTING, LONGEST)
+}
+
+fn checkpoint_worker_within(
     mut worker: Child,
     mut each: impl FnMut(usize, f64, bool),
+    starting: Duration,
+    longest: Duration,
 ) -> Result<Option<(usize, String)>> {
     use std::ffi::c_void;
     use std::io::Read;
@@ -448,6 +462,8 @@ fn checkpoint_worker(
     let mut line = Vec::new();
     let mut made = 0;
     let mut last = Instant::now();
+    // Whether the worker has named a pipeline: until then it is starting.
+    let mut heard = false;
     let mut status = None;
     loop {
         let mut available = 0u32;
@@ -475,6 +491,7 @@ fn checkpoint_worker(
                     match words.next() {
                         Some("at") => {
                             last = Instant::now();
+                            heard = true;
                         }
                         Some("made") => {
                             if let (Some(index), Some(ms), Some(valid)) = (
@@ -485,6 +502,7 @@ fn checkpoint_worker(
                                 each(index, ms, valid == "1");
                                 made += 1;
                                 last = Instant::now();
+                                heard = true;
                             }
                         }
                         _ => (),
@@ -502,15 +520,20 @@ fn checkpoint_worker(
         } else {
             std::thread::sleep(Duration::from_millis(10));
         }
-        if last.elapsed() >= LONGEST {
+        if last.elapsed() >= if heard { longest } else { starting } {
             // No blocking wait after TerminateProcess: a debugger can hold a
             // faulting thread suspended even during its last instructions.
             if worker.try_wait()?.is_none() {
                 worker.kill().context("stopping unresponsive warm worker")?;
             }
+            anyhow::ensure!(
+                heard,
+                "a warm worker did not start in {} s",
+                starting.as_secs()
+            );
             return Ok(Some((
                 made,
-                format!("unresponsive for {} s", LONGEST.as_secs()),
+                format!("unresponsive for {} s", longest.as_secs()),
             )));
         }
     }
@@ -603,6 +626,32 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("stdout"));
+    }
+
+    /// A worker's start is not its first pipeline's time: one that takes
+    /// longer than a pipeline may to say anything is waited for, one that
+    /// stops after naming a pipeline is cut there, and one that never
+    /// starts is an error with no pipeline to blame.
+    #[test]
+    fn a_slow_start_is_not_a_hung_pipeline() {
+        const SECOND: Duration = Duration::from_secs(1);
+        // `ping -n 4` waits three seconds.
+        let slow = "ping -n 4 127.0.0.1 >nul&echo at 7&echo made 7 1.0 1";
+        let done = Mutex::new(Vec::new());
+        let worker = fake_child(slow, Stdio::piped()).unwrap();
+        let ended =
+            checkpoint_worker_within(worker, |n, _, _| lock(&done).push(n), 30 * SECOND, SECOND);
+        assert_eq!(ended.unwrap(), None);
+        assert_eq!(*lock(&done), [7]);
+
+        let hung = "echo at 7&ping -n 4 127.0.0.1 >nul";
+        let worker = fake_child(hung, Stdio::piped()).unwrap();
+        let ended = checkpoint_worker_within(worker, |_, _, _| (), 30 * SECOND, SECOND);
+        assert_eq!(ended.unwrap(), Some((0, "unresponsive for 1 s".into())));
+
+        let worker = fake_child(slow, Stdio::piped()).unwrap();
+        let ended = checkpoint_worker_within(worker, |_, _, _| (), SECOND, 30 * SECOND);
+        assert!(ended.unwrap_err().to_string().contains("did not start"));
     }
 
     #[test]

@@ -39,6 +39,11 @@ pub enum Trigger {
     },
     /// Resistance per zone, 0-8 each.
     MultiFeedback([u8; 10]),
+    /// Vibration per zone, amplitude 0-8 each, at `frequency` Hz.
+    MultiVibration {
+        frequency: u8,
+        amplitudes: [u8; 10],
+    },
     /// Resistance rising (or falling) from `start` to `end`.
     Slope {
         start: u8,
@@ -110,6 +115,19 @@ pub fn encode(effect: Trigger) -> [u8; 11] {
             }
         }
         Trigger::MultiFeedback(s) => zones(&mut out, 0x21, &s),
+        Trigger::MultiVibration {
+            frequency,
+            amplitudes,
+        } => {
+            if frequency == 0 {
+                out[0] = 0x05;
+            } else {
+                zones(&mut out, 0x26, &amplitudes);
+                if out[0] == 0x26 {
+                    out[9] = frequency;
+                }
+            }
+        }
         Trigger::Slope {
             start,
             end,
@@ -438,6 +456,24 @@ mod tests {
         let m = encode(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]));
         assert_eq!(u16::from_le_bytes([m[1], m[2]]), 0b11_1100_0000);
         assert_eq!(encode(Trigger::MultiFeedback([0; 10]))[0], 0x05);
+        // Vibration per zone: zones 7 and 8 at amplitudes 2 and 8, 40 Hz.
+        let mv = encode(Trigger::MultiVibration {
+            frequency: 40,
+            amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0],
+        });
+        assert_eq!(mv[..3], [0x26, 0x80, 0x01]);
+        assert_eq!(
+            u32::from_le_bytes(mv[3..7].try_into().unwrap()),
+            (1 << 21) | (7 << 24)
+        );
+        assert_eq!(mv[9], 40);
+        assert_eq!(
+            encode(Trigger::MultiVibration {
+                frequency: 0,
+                amplitudes: [8; 10]
+            })[0],
+            0x05
+        );
         // A slope from 1 to 8 over zones 0-7.
         let s = encode(Trigger::Slope {
             start: 0,

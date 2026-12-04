@@ -76,8 +76,9 @@ Thumbs.db
 .DS_Store
 
 # Fetched, built or written by setup.sh and run.sh
-/deps/
-/local/
+/deps
+/local
+/saves-backup
 /run.conf
 /probe/
 /bisect/

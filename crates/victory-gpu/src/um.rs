@@ -19,6 +19,8 @@ const K64: usize = 64 << 10;
 
 pub const CELL: usize = 4 << 20;
 pub const SPACE: (usize, usize) = (CELL, 1 << 37);
+// Native BVH bounds add the start and length in 64-byte nodes as a dword.
+const _: () = assert!(SPACE.1 >> 6 <= u32::MAX as usize);
 
 const APPLICATION_INFO: u32 = 0;
 const INSTANCE_CREATE_INFO: u32 = 1;
@@ -30,6 +32,9 @@ const MEMORY_MAP_INFO: u32 = 1_000_271_000;
 const MEMORY_UNMAP_INFO: u32 = 1_000_271_001;
 const MEMORY_ALIAS_INFO_RADV: u32 = 1_000_999_001;
 const API_1_4: u32 = (1 << 22) | (4 << 12);
+const AMD_VENDOR_ID: u32 = 0x1002;
+const INTEGRATED_GPU: u32 = 1;
+const DISCRETE_GPU: u32 = 2;
 const OPAQUE_WIN32: u32 = 2;
 const DEVICE_LOCAL: u32 = 1;
 const HOST_VISIBLE: u32 = 2;
@@ -533,6 +538,17 @@ fn load() -> Option<Um> {
     let map2: Map2 = symbol(library, c"vkMapMemory2")?;
     let unmap2: Unmap2 = symbol(library, c"vkUnmapMemory2")?;
 
+    // The legacy lsfg-vk layer looks up presentation commands on every
+    // device, even this one, which never creates a swapchain. Advertise them
+    // only when the launcher explicitly selected a legacy LSFG profile.
+    let legacy_lsfg = std::env::var("VICTORY_LSFG_V1_BRIDGE").is_ok_and(|value| value == "1");
+    let surface = [
+        c"VK_KHR_surface".as_ptr().cast::<u8>(),
+        c"VK_KHR_win32_surface".as_ptr().cast::<u8>(),
+    ];
+    if legacy_lsfg {
+        tracing::info!("unified memory: exposing WSI for the legacy frame generation layer");
+    }
     let application = ApplicationInfo {
         kind: APPLICATION_INFO,
         next: std::ptr::null(),
@@ -549,8 +565,12 @@ fn load() -> Option<Um> {
         application: &application,
         layers: 0,
         layer_names: std::ptr::null(),
-        extensions: 0,
-        extension_names: std::ptr::null(),
+        extensions: if legacy_lsfg { surface.len() as u32 } else { 0 },
+        extension_names: if legacy_lsfg {
+            surface.as_ptr()
+        } else {
+            std::ptr::null()
+        },
     };
     let mut instance = 0usize;
     if unsafe { create_instance(&instance_info, std::ptr::null(), &mut instance) } != 0 {
@@ -559,23 +579,43 @@ fn load() -> Option<Um> {
     let mut count = 8u32;
     let mut devices = [0usize; 8];
     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
-    let mut picked = None;
-    for &physical in &devices[..count as usize] {
+    let mut discrete = None;
+    let mut integrated = None;
+    for &physical in devices.iter().take(count as usize) {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
-            break;
+        if p.vendor != AMD_VENDOR_ID {
+            continue;
+        }
+        match p.kind {
+            DISCRETE_GPU => {
+                discrete = Some(physical);
+                break;
+            }
+            INTEGRATED_GPU if integrated.is_none() => integrated = Some(physical),
+            _ => {}
         }
     }
-    let physical = picked?;
+    // Preserve the discrete Radeon preference, including on systems with an
+    // eGPU, but allow the integrated Radeon when it is the only AMD adapter.
+    let (physical, is_integrated) = match discrete {
+        Some(physical) => (physical, false),
+        None => (integrated?, true),
+    };
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
     let ram = kinds
         .iter()
         .position(|k| k.flags == HOST_VISIBLE | HOST_COHERENT | HOST_CACHED)? as u32;
-    let vram = card_memory(&memory);
+    let vram = if is_integrated {
+        // RADV exposes device-local heaps on APUs too, but they still draw
+        // from system RAM. Avoid migrating title pages into the VRAM carveout.
+        tracing::info!("unified memory: integrated Radeon, title pages stay in system RAM");
+        None
+    } else {
+        card_memory(&memory)
+    };
 
     let priority = 1.0f32;
     let queue = QueueCreateInfo {
@@ -586,7 +626,10 @@ fn load() -> Option<Um> {
         count: 1,
         priorities: &priority,
     };
-    let extension = c"VK_KHR_external_memory_win32".as_ptr().cast::<u8>();
+    let extensions = [
+        c"VK_KHR_external_memory_win32".as_ptr().cast::<u8>(),
+        c"VK_KHR_swapchain".as_ptr().cast::<u8>(),
+    ];
     let device_info = DeviceCreateInfo {
         kind: DEVICE_CREATE_INFO,
         next: std::ptr::null(),
@@ -595,8 +638,8 @@ fn load() -> Option<Um> {
         queue_infos: &queue,
         layers: 0,
         layer_names: std::ptr::null(),
-        extensions: 1,
-        extension_names: &extension,
+        extensions: 1 + u32::from(legacy_lsfg),
+        extension_names: extensions.as_ptr(),
         features: std::ptr::null(),
     };
     let mut device = 0usize;
@@ -1051,8 +1094,8 @@ pub(crate) fn card_tests_nodes() -> bool {
 }
 
 /// Where the card holds title memory, for a shader that runs the node test
-/// on it (`victory_shader::emit::USER_MEMORY_CARD`): the card's address of
-/// the first title byte it holds in 256-byte units (two dwords), that byte's
+/// on it (`victory_shader::emit::USER_MEMORY_CARD`): a biased BVH64 base
+/// (two dwords) from the GPU address of its first title byte, that byte's
 /// title address in 64-byte nodes, and how many nodes follow it at the
 /// addresses the title's follow at. All 0 until the first mirror is made.
 pub(crate) fn card_words() -> [u32; 4] {
@@ -1082,9 +1125,11 @@ fn card_reaches(state: &State) {
         });
     }
     let end = (SPACE.0 + (chunks - 1) * STRIDE + CHUNK).min(SPACE.1);
-    CARD_WORDS[0].store((first >> 8) as u32, Ordering::Release);
-    CARD_WORDS[1].store((first >> 40) as u32 & 0xff, Ordering::Release);
-    CARD_WORDS[2].store((SPACE.0 >> 6) as u32, Ordering::Release);
+    let first_node = (SPACE.0 >> 6) as u32;
+    let [lo, hi] = victory_shader::emit::bvh64_base_words(first, first_node);
+    CARD_WORDS[0].store(lo, Ordering::Release);
+    CARD_WORDS[1].store(hi, Ordering::Release);
+    CARD_WORDS[2].store(first_node, Ordering::Release);
     CARD_WORDS[3].store(((end - SPACE.0) >> 6) as u32, Ordering::Release);
 }
 

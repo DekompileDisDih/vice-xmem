@@ -238,6 +238,7 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
     // Frame generation on the upscaled frames (ported from Valhalla; diagnostics builds):
     // VICTORY_FIDELITYFX_FRAMEGEN=1 (analytical), =4 (experimental, with the title's camera).
@@ -350,6 +351,7 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         ));
     }
     let mut available = Vec::new();
+    let mut fallback_3_1 = None;
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -359,8 +361,14 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             if is_fsr_4_1(&name) {
                 return Ok((id, name));
             }
+            if name.starts_with("3.1.") {
+                fallback_3_1 = Some((id, name.clone()));
+            }
             available.push(name);
         }
+    }
+    if let Some(provider) = fallback_3_1 {
+        return Ok(provider);
     }
     Err(format!(
         "no FSR 4.1 provider for this adapter (available: {})",
@@ -404,7 +412,7 @@ fn host_state(state: u32) -> Option<u32> {
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
-    memory: *const c_void,
+    _memory: *const c_void,
 ) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
@@ -441,7 +449,7 @@ extern "C" fn ffxCreateContext(
     });
     backend.header.next = &raw mut requested.header;
     // SAFETY: a PC chain; the title's later descriptions live for the call.
-    let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
+    let code = unsafe { (host.create)(context, &mut upscale.header, null()) };
     if code != OK {
         tracing::error!(code, render = ?upscale.max_render, output = ?upscale.max_output, flags = format_args!("{:#x}", upscale.flags), "FidelityFX: the host refused the title's upscaler");
         return code;
@@ -461,7 +469,9 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
+        || !name
+            .as_deref()
+            .is_some_and(|n| is_fsr_4_1(n) || n.starts_with("3.1."))
     {
         tracing::warn!(
             query_code,
@@ -469,7 +479,7 @@ extern "C" fn ffxCreateContext(
             "FidelityFX created a different provider than the requested 4.1"
         );
         // SAFETY: the PC provider just created the context with this allocator.
-        unsafe { (host.destroy)(context, memory) };
+        unsafe { (host.destroy)(context, null()) };
         return NO_PROVIDER;
     }
     // SAFETY: a successful SDK creation wrote an opaque context into this slot.
@@ -496,7 +506,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
-extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+extern "C" fn ffxDestroyContext(context: *mut *mut c_void, _memory: *const c_void) -> u32 {
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -518,7 +528,7 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
     // The guest releases a context after submitting its frames. The host
     // may still be executing their lists, even after guest Execute returns.
     victory_gpu::external::finish_submitted();
-    let code = unsafe { (host.destroy)(context, memory) };
+    let code = unsafe { (host.destroy)(context, null()) };
     if code == OK {
         *live = false;
         let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());

@@ -1,5 +1,6 @@
 #!/bin/bash
 # Merges the latest upstream main into the current branch, then builds.
+# The title's saves are backed up first, outside local/.
 # usage: ./update.sh            (UPSTREAM=remote and BRANCH=name to change them)
 set -euo pipefail
 if (( EUID == 0 )); then
@@ -11,6 +12,7 @@ if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "not a git checkout; download the repository with git first"
   exit 1
 fi
+
 upstream=${UPSTREAM:-origin}
 branch=${BRANCH:-main}
 
@@ -30,6 +32,10 @@ if (( new == 0 )); then
 else
   echo "$new new commits:"
   git log --format='  %h %an: %s' HEAD..FETCH_HEAD
+  if ! "$PWD/tools/backup-saves.sh"; then
+    echo "saves: backup failed; not updating" >&2
+    exit 1
+  fi
   if ! git merge --no-edit FETCH_HEAD; then
     git merge --abort
     echo "conflicts: merge undone, $current is as before. Merge by hand: git merge $upstream/$branch"

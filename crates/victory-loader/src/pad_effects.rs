@@ -81,6 +81,10 @@ fn apply(state: &mut Output, kind: i32, fields: &[u8; 24]) {
             start_strength: v[2],
             end_strength: v[3],
         },
+        9 => Trigger::MultiVibration {
+            frequency: v[0],
+            amplitudes: v[1..11].try_into().unwrap(),
+        },
         _ => return,
     };
     if let Some(i) = trigger {
@@ -93,10 +97,13 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
     // table's second entry returns its kind (as the title's handler calls it),
     // followed by at least 24 bytes of fields.
     unsafe {
+        #[cfg(windows)]
+        crate::vehicle_notch::set_pad(pad);
         if !list.is_null() {
             let list = &*list;
             let show = SHOW.load(Ordering::Relaxed);
             let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let before = state.triggers;
             for i in 0..list.count as usize {
                 let effect = *list.items.add(i);
                 if effect.is_null() {
@@ -107,9 +114,7 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
                 let kind = kind(effect);
                 let mut fields = [0u8; 24];
                 std::ptr::copy_nonoverlapping(effect.add(8), fields.as_mut_ptr(), 24);
-                if show {
-                    apply(&mut state, kind, &fields);
-                }
+                apply(&mut state, kind, &fields);
                 if !LOG.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -121,6 +126,13 @@ extern "system" fn hook(pad: usize, list: *const EffectList) {
                         fields = format_args!("{fields:02x?}"),
                         "pad effect"
                     );
+                }
+            }
+            if LOG.load(Ordering::Relaxed) {
+                for (i, name) in ["L2", "R2"].iter().enumerate() {
+                    if state.triggers[i] != before[i] {
+                        tracing::info!(trigger = name, effect = ?state.triggers[i], "pad effect: trigger changed");
+                    }
                 }
             }
             if show {
@@ -171,6 +183,10 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
     if SHOW.load(Ordering::Relaxed) {
         dualsense::start();
+        // SAFETY: as for this function.
+        unsafe { crate::vehicle_notch::install(base, size, LOG.load(Ordering::Relaxed)) };
+        // SAFETY: as for this function.
+        unsafe { crate::ps5_rumble::install(base, size) };
     }
     tracing::info!(
         sony_pad = SHOW.load(Ordering::Relaxed),
@@ -219,6 +235,20 @@ mod tests {
         assert_eq!(
             s.triggers[0],
             Some(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]))
+        );
+        // R2 vibration per zone (frequency, then 10 amplitudes), as the
+        // PS5 handler passes kind 9 on.
+        apply(
+            &mut s,
+            9,
+            &fields(&[3, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0]),
+        );
+        assert_eq!(
+            s.triggers[1],
+            Some(Trigger::MultiVibration {
+                frequency: 30,
+                amplitudes: [0, 0, 0, 0, 0, 0, 0, 4, 8, 0]
+            })
         );
         // Resets.
         apply(&mut s, 2, &fields(&[3]));

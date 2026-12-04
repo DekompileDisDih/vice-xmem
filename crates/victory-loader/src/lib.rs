@@ -31,6 +31,7 @@ pub mod dualsense;
 pub mod frame_rate;
 pub mod haptics;
 pub mod keyboard_events;
+pub mod memory_budget;
 pub mod pad_effects;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -47,6 +48,10 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+mod ps5_rumble;
+#[cfg(windows)]
+mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
 

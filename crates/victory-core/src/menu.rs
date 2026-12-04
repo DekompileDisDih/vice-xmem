@@ -10,6 +10,10 @@ use std::path::Path;
 /// when nothing sets it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
+    /// What the menu calls it (its `# label:` line, else `name`).
+    pub label: String,
+    /// The section it is listed under (the last `# group:` line; may be empty).
+    pub group: String,
     pub name: String,
     pub help: String,
     pub choices: Vec<String>,
@@ -17,15 +21,21 @@ pub struct Setting {
 }
 
 /// The settings in the text of `run.conf.default`: comment lines above a
-/// `NAME=default` line describe it, and `# choices: a|b|c` lists its values
-/// (else `0|1`). Anything that isn't a plain variable name is skipped.
+/// `NAME=default` line describe it, `# label: Name` is what the menu calls
+/// it, `# group: Name` starts a section, and `# choices: a|b|c` lists its
+/// values (else `0|1`). Anything that isn't a plain variable name is skipped.
 pub fn parse_defs(text: &str) -> Vec<Setting> {
     let mut out = Vec::new();
     let (mut help, mut choices): (Vec<&str>, Option<Vec<String>>) = (Vec::new(), None);
+    let (mut label, mut group): (Option<&str>, &str) = (None, "");
     for line in text.lines().map(str::trim) {
         if let Some(c) = line.strip_prefix('#') {
             let c = c.trim();
-            if let Some(list) = c.strip_prefix("choices:") {
+            if let Some(name) = c.strip_prefix("label:") {
+                label = Some(name.trim());
+            } else if let Some(name) = c.strip_prefix("group:") {
+                group = name.trim();
+            } else if let Some(list) = c.strip_prefix("choices:") {
                 choices = Some(list.split('|').map(|v| v.trim().to_owned()).collect());
             } else if !c.is_empty() {
                 help.push(c);
@@ -37,6 +47,8 @@ pub fn parse_defs(text: &str) -> Vec<Setting> {
             };
             if !name.is_empty() && plain(name, "_") && plain(default, "-_.") {
                 out.push(Setting {
+                    label: label.unwrap_or(name).to_owned(),
+                    group: group.to_owned(),
                     name: name.to_owned(),
                     help: help.join(" "),
                     choices: choices
@@ -46,27 +58,55 @@ pub fn parse_defs(text: &str) -> Vec<Setting> {
                 });
             }
             help.clear();
-            choices = None;
+            (choices, label) = (None, None);
         } else {
             help.clear();
-            choices = None;
+            (choices, label) = (None, None);
         }
     }
     out
 }
 
+/// One line of the menu as drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Line<'a> {
+    Blank,
+    /// The name of the section that starts here.
+    Header(&'a str),
+    /// A setting or an action, by row.
+    Row(usize),
+}
+
 /// The rows below the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    /// Whether the benchmark runs with ray tracing: Left/Right.
+    BenchMode,
+    /// How long the benchmark runs (Left/Right); Enter saves and restarts as
+    /// one.
+    BenchStart,
     /// Save, close the game and start it again.
     Restart,
     /// Save and close the game.
     Quit,
 }
 
+/// The rows below the settings, in order.
+const ACTIONS: [Action; 4] = [
+    Action::BenchMode,
+    Action::BenchStart,
+    Action::Restart,
+    Action::Quit,
+];
+
+/// The lengths a benchmark can be given, in minutes.
+const BENCH_MINUTES: [u32; 5] = [5, 10, 20, 30, 60];
+
 impl Action {
     pub fn label(self) -> &'static str {
         match self {
+            Action::BenchMode => "Benchmark mode",
+            Action::BenchStart => "Start benchmark",
             Action::Restart => "Save and restart game",
             Action::Quit => "Quit game",
         }
@@ -74,10 +114,33 @@ impl Action {
 
     pub fn help(self) -> &'static str {
         match self {
+            Action::BenchMode => {
+                "Left/Right: benchmark with ray tracing or without it. Results are saved in local/benchmark/."
+            }
+            Action::BenchStart => {
+                "Left/Right: length. Enter: runs it, then restarts. Results are saved in local/benchmark/<date>/."
+            }
             Action::Restart => "Enter: closes the game and starts it again with the settings.",
             Action::Quit => "Enter: closes the game. The settings are already saved.",
         }
     }
+}
+
+/// `text` broken at spaces into at most `lines` lines of `width` characters;
+/// the last takes what is left (the drawing cuts it).
+pub fn wrap(text: &str, width: usize, lines: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let full = out.len() >= lines;
+        match out.last_mut() {
+            Some(line) if full || line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => out.push(word.to_owned()),
+        }
+    }
+    out
 }
 
 /// The file whose presence at exit asks `run.sh` to start the game again, in
@@ -138,9 +201,10 @@ pub fn set_open(open: bool) {
     OPEN.store(open, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the menu is enabled (`VICTORY_MENU=0` turns it off; on by default).
+/// Whether the menu is enabled (`VICTORY_MENU=0` turns it off; on by default),
+/// never in a benchmark run: its settings are not the user's.
 pub fn enabled() -> bool {
-    std::env::var("VICTORY_MENU").map_or(true, |v| v.trim() != "0")
+    !crate::bench::running() && std::env::var("VICTORY_MENU").map_or(true, |v| v.trim() != "0")
 }
 
 /// The menu's state: a value (or none) for each setting, and the selected
@@ -156,6 +220,10 @@ pub struct Menu {
     /// Settings the game turned off at this start, and why.
     pub attention: Vec<(String, String)>,
     pub selected: usize,
+    /// The benchmark asked for: without ray tracing, and which of the
+    /// lengths.
+    bench_without_rt: bool,
+    bench_length: usize,
 }
 
 impl Menu {
@@ -171,6 +239,8 @@ impl Menu {
             presets: Vec::new(),
             attention: Vec::new(),
             selected: 0,
+            bench_without_rt: false,
+            bench_length: 0,
         }
     }
 
@@ -262,15 +332,69 @@ impl Menu {
 
     /// The rows: each setting, then the actions.
     pub fn rows(&self) -> usize {
-        self.settings.len() + 2
+        self.settings.len() + ACTIONS.len()
     }
 
     /// The action the selected row is, if it is not a setting.
     pub fn action(&self) -> Option<Action> {
-        match self.selected.checked_sub(self.settings.len()) {
-            Some(0) => Some(Action::Restart),
-            Some(_) => Some(Action::Quit),
-            None => None,
+        self.action_at(self.selected)
+    }
+
+    pub fn action_at(&self, row: usize) -> Option<Action> {
+        ACTIONS.get(row.checked_sub(self.settings.len())?).copied()
+    }
+
+    /// The lines as drawn, top to bottom: rows, each section's name before its
+    /// first row (after a blank line, but for the first), and a blank line
+    /// before the benchmark rows and before restart and quit.
+    pub fn lines(&self) -> Vec<Line<'_>> {
+        let mut lines = Vec::new();
+        let mut group = "";
+        for row in 0..self.rows() {
+            if let Some(setting) = self.settings.get(row)
+                && setting.group != group
+            {
+                group = &setting.group;
+                if !lines.is_empty() {
+                    lines.push(Line::Blank);
+                }
+                lines.push(Line::Header(group));
+            }
+            if matches!(
+                self.action_at(row),
+                Some(Action::BenchMode | Action::Restart)
+            ) {
+                lines.push(Line::Blank);
+            }
+            lines.push(Line::Row(row));
+        }
+        lines
+    }
+
+    /// What is chosen on an action row that takes a value.
+    pub fn action_value(&self, action: Action) -> Option<String> {
+        match action {
+            Action::BenchMode if self.bench_without_rt => Some("ray tracing off".into()),
+            Action::BenchMode => Some("ray tracing on".into()),
+            Action::BenchStart => Some(match BENCH_MINUTES[self.bench_length] {
+                60 => "1 h".into(),
+                m => format!("{m} min"),
+            }),
+            Action::Restart | Action::Quit => None,
+        }
+    }
+
+    /// What Enter does on the selected row: nothing, or leave the game, with
+    /// what the restart flag is to say (none: no restart).
+    pub fn enter(&self) -> Option<Option<String>> {
+        match self.action()? {
+            Action::BenchMode => None,
+            Action::BenchStart => {
+                let rt = if self.bench_without_rt { "nort" } else { "rt" };
+                Some(Some(format!("{rt}:{}", BENCH_MINUTES[self.bench_length])))
+            }
+            Action::Restart => Some(Some(String::new())),
+            Action::Quit => Some(None),
         }
     }
 
@@ -291,7 +415,14 @@ impl Menu {
             .get(self.selected)
             .map(|s| (s.name.clone(), s.choices.clone()))
         else {
-            // The action row takes no value.
+            match self.action() {
+                Some(Action::BenchMode) => self.bench_without_rt = !self.bench_without_rt,
+                Some(Action::BenchStart) => {
+                    let n = BENCH_MINUTES.len() as i32;
+                    self.bench_length = (self.bench_length as i32 + step).rem_euclid(n) as usize;
+                }
+                _ => {}
+            }
             return;
         };
         let at = match &self.values[self.selected] {
@@ -712,22 +843,85 @@ mod tests {
     }
 
     #[test]
+    fn the_benchmark_rows_choose_what_enter_starts() {
+        let mut m = menu("");
+        assert_eq!(m.enter(), None);
+        m.selected = m.settings.len();
+        assert_eq!(m.enter(), None);
+        m.change(1);
+        m.down();
+        m.change(-1);
+        assert_eq!(m.action_value(Action::BenchStart).as_deref(), Some("1 h"));
+        assert_eq!(m.enter(), Some(Some("nort:60".into())));
+        m.change(1);
+        m.change(1);
+        assert_eq!(m.enter(), Some(Some("nort:10".into())));
+        m.down();
+        assert_eq!(m.enter(), Some(Some(String::new())));
+        m.down();
+        assert_eq!(m.enter(), Some(None));
+        let blanks: Vec<usize> = (0..m.lines().len())
+            .filter(|&i| m.lines()[i] == Line::Blank)
+            .collect();
+        assert_eq!(blanks, [3, 6]);
+    }
+
+    #[test]
+    fn sections_are_named_before_their_rows() {
+        let m = menu("");
+        assert_eq!(m.lines()[0], Line::Row(0));
+        let defs = "# group: A\n\n# One.\n# label: First one\nONE=\n\n# Two.\nTWO=\n\n# group: B\n\n# Three.\nTHREE=\n";
+        let m = Menu::new(parse_defs(defs), "");
+        assert_eq!(m.settings[0].label, "First one");
+        assert_eq!(m.settings[1].label, "TWO");
+        assert_eq!(
+            m.lines()[..6],
+            [
+                Line::Header("A"),
+                Line::Row(0),
+                Line::Row(1),
+                Line::Blank,
+                Line::Header("B"),
+                Line::Row(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_real_setting_has_a_name_and_a_section() {
+        let settings = parse_defs(include_str!("../../../run.conf.default"));
+        let mut groups: Vec<&str> = settings.iter().map(|s| s.group.as_str()).collect();
+        groups.dedup();
+        assert_eq!(groups, ["Graphics", "Performance", "Misc", "Menu"]);
+        for s in &settings {
+            assert_ne!(s.label, s.name, "{} has no label", s.name);
+        }
+    }
+
+    #[test]
     fn selection_wraps() {
         let mut m = menu("");
-        m.up();
-        assert_eq!(m.action(), Some(Action::Quit));
-        m.up();
-        assert_eq!(m.action(), Some(Action::Restart));
-        m.change(1);
+        for action in ACTIONS.iter().rev() {
+            m.up();
+            assert_eq!(m.action(), Some(*action));
+        }
         m.reset();
         assert_eq!(m.apply(""), "");
         m.up();
         assert_eq!(m.selected, 2);
-        m.down();
-        m.down();
-        m.down();
+        (0..5).for_each(|_| m.down());
         assert_eq!(m.selected, 0);
         assert_eq!(m.action(), None);
         assert_eq!(restart_flag(Path::new("local")), Path::new("local/restart"));
+    }
+
+    #[test]
+    fn descriptions_break_into_lines() {
+        assert_eq!(wrap("one two three", 7, 2), ["one two", "three"]);
+        assert_eq!(
+            wrap("one two three four five", 7, 2),
+            ["one two", "three four five"]
+        );
+        assert!(wrap("", 7, 2).is_empty());
     }
 }

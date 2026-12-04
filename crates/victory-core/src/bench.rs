@@ -30,10 +30,17 @@ fn enter_down(seconds: f64) -> bool {
     ENTER_SECONDS.contains(&seconds) && seconds.fract() < 0.15
 }
 
-/// Whether a benchmark run holds Enter down now.
+static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This is a first run that gets into the world by itself.
+pub fn set_first_run() {
+    FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a benchmark or a first run holds Enter down now.
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    running()
+    (running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
         && enter_down(
             SINCE
                 .get_or_init(std::time::Instant::now)

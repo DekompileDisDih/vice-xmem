@@ -50,11 +50,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
+
+mod name_gate;
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -429,21 +431,13 @@ unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
-/// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| {
-        h.wrapping_mul(31).wrapping_add(usize::from(b))
-    });
-    LOADING[at % LOADING.len()]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-fn one_call() -> Option<MutexGuard<'static, ()>> {
-    static CALLING: Mutex<()> = Mutex::new(());
-    (&false).then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+/// safety: such a load may change that pipeline's entry). Different names
+/// share only the brief bookkeeping lock, never the driver's load call.
+fn same_name(name: &str) -> name_gate::Guard<'_> {
+    static LOADING: OnceLock<name_gate::NameGate> = OnceLock::new();
+    LOADING
+        .get_or_init(name_gate::NameGate::default)
+        .enter(name)
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -618,7 +612,6 @@ pub(crate) fn pipeline(
     let began = crate::clock::Instant::now();
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
-        let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
@@ -700,8 +693,7 @@ fn writer() -> Option<&'static SyncSender<Write>> {
                             Ok(Write::Store(name, pso)) => {
                                 if let Some(lib) = library() {
                                     let wide = HSTRING::from(name.as_str());
-                                    let _all = one_call();
-                                    let _call = call("store", &name);
+                                                                let _call = call("store", &name);
                                     if unsafe {
                                         lib.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso)
                                     }
@@ -757,7 +749,6 @@ fn write_cache(dir: &std::path::Path) {
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
     // of the library again: run 60's second save).
     let bytes = if let Some(library) = library {
-        let _all = one_call();
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
             return;

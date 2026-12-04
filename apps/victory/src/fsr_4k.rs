@@ -229,14 +229,17 @@ mod tests {
             let preset = FsrPreset::Performance;
             prepare_fsr(&mut image, preset, output).unwrap();
 
-            assert_eq!(
-                *field::<4>(&mut image, 0x0224_352c).unwrap(),
-                output[0].to_le_bytes()
-            );
-            assert_eq!(
-                *field::<4>(&mut image, 0x0224_3537).unwrap(),
-                output[1].to_le_bytes()
-            );
+            let setter = field::<17>(&mut image, 0x0224_352b).unwrap();
+            let (width, height) = if setter.starts_with(&[0x48, 0x8d, 0x8e]) {
+                // The split setter stores a packed width and height.
+                assert_eq!(output, [1920, 1080]);
+                (&setter[9..13], &setter[13..17])
+            } else {
+                assert_eq!(setter[0], 0xb8);
+                (&setter[1..5], &setter[12..16])
+            };
+            assert_eq!(width, output[0].to_le_bytes());
+            assert_eq!(height, output[1].to_le_bytes());
             assert_eq!(*field::<2>(&mut image, 0x0247_af2b).unwrap(), [0xeb, 0x01]);
             assert_eq!(
                 *field::<4>(&mut image, 0x007e_9422).unwrap(),

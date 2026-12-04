@@ -22,7 +22,7 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
       # Based on run.conf.default: its settings come commented out, so nothing
       # changes until a line is uncommented.
       {
-        echo "GAME=$GAME"
+        printf 'GAME=%q\n' "$GAME"
         echo
         sed -E 's/^([A-Za-z0-9_]+=)/#\1/' "$root/run.conf.default" 2>/dev/null
       } > "$root/run.conf"
@@ -33,6 +33,15 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
   done || exit 1
 fi
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
+# One run at a time: two share the prefix and the caches, the second fails
+# with "Access denied (os error 5)" and its exit stops the wineserver under
+# the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
+running=$(systemctl --user list-units --state=active --no-legend 'um-*.scope' 2>/dev/null | awk '{print $1; exit}')
+if [ -n "$running" ]; then
+  echo "already running ($running): it shows no window while it prepares shaders and pipelines."
+  echo "Progress: tail -f $state/run/last.log    Stop it: systemctl --user stop $running"
+  exit 1
+fi
 if [ -z "${EXE:-}" ]; then
   if [ -f "$root/target/x86_64-pc-windows-msvc/release/victory.exe" ]; then
     exe="$root/target/x86_64-pc-windows-msvc/release/victory.exe"
@@ -136,7 +145,12 @@ if [ "${MUTE:-0}" = 1 ]; then source "$root/tools/mute.sh"; mute; fi
 # (lsfg-vk 2.x: LSFGVK_PROFILE=<profile name>) or the entry (lsfg-vk 1.0: LSFG_PROCESS=<exe name>) in the
 # environment, run.conf or as an argument. victory.exe keeps it off in its pipeline workers (run.rs).
 if [ -n "${LSFGVK_PROFILE:-}" ]; then unset DISABLE_LSFGVK; else export DISABLE_LSFGVK=1; fi
-if [ -n "${LSFG_PROCESS:-}" ]; then unset DISABLE_LSFG; else export DISABLE_LSFG=1; fi
+if [ -n "${LSFG_PROCESS:-}" ]; then
+  unset DISABLE_LSFG
+  export VICTORY_LSFG_V1_BRIDGE="${VICTORY_LSFG_V1_BRIDGE:-1}"
+else
+  export DISABLE_LSFG=1
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
@@ -171,8 +185,89 @@ if [ "$mode" = play ]; then
   gtt=$(awk '{if($1>m)m=$1} END{if(m>0)print int(m/1048576)}' /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null)
   if [ -n "$gtt" ] && (( gtt < 10240 )); then
     echo "warning: GPU GTT is ${gtt} MiB (Linux defaults to 50% of RAM); below 10240 MiB the driver runs out of submission memory (0x887A0005)."
-    echo "         Add amdgpu.gttsize=12288 ttm.pages_limit=3145728 to your kernel command line and reboot."
+    echo "         Add amdgpu.gttsize=11264 ttm.pages_limit=3145728 to your kernel command line and reboot."
   fi
+fi
+# The title's memory is the card driver's own (TTM pages), which the MemoryMax
+# cap below does not count. On an APU it is the PC's RAM under the kernel's
+# limit for the driver (amdgpu GTT size, ttm pages_limit: 8 GiB on a 16 GB
+# Steam Deck). A run that reaches it deadlocks the kernel's swap-out of GPU
+# memory and the whole desktop stops, compositor included (play-20261202-112510
+# and -120422: 7757 MB in use while booting, then eDP-1, plasmashell and our
+# threads blocked in ttm_global_swapout; a restart of the machine each time).
+# So a play run is killed short of the limit when asked: VICTORY_GPU_GUARD=1
+# (or its Steam Deck name, VICTORY_STEAMDECK=1), at 85 percent of the limit by
+# default. Off by default: on a host whose driver limit is low this stops runs
+# that would still have fitted. VICTORY_GPU_GUARD_PERCENT sets the line;
+# GPU_GUARD_PERCENT still overrides it for local testing, 0 turns it off.
+gpu=
+for dev in /sys/class/drm/card*/device; do
+  if [ "$(cat "$dev/vendor" 2>/dev/null)" = 0x1002 ] && [ -r "$dev/mem_info_gtt_used" ]; then gpu=$dev; break; fi
+done
+guard=0
+if [ "${VICTORY_GPU_GUARD:-0}" = 1 ] || [ "${VICTORY_STEAMDECK:-0}" = 1 ]; then
+  guard=${VICTORY_GPU_GUARD_PERCENT:-85}
+fi
+guard=${GPU_GUARD_PERCENT:-$guard}
+if [ "$mode" = play ] && [ -n "$gpu" ] && (( guard > 0 )); then
+  gtt=$(( $(cat "$gpu/mem_info_gtt_total") >> 20 ))
+  stop_at=$(( gtt * guard / 100 ))
+  if (( gtt < ${WANT_GPU_RAM:-10240} )); then
+    echo "warning: the kernel gives the card's driver $gtt MiB of this PC's RAM; the title held 7757 MiB of it while still booting."
+    echo "         The run is stopped at $stop_at MiB, before the desktop freezes. More needs a higher amdgpu.gttsize and ttm pages limit."
+  fi
+  used=$(( $(cat "$gpu/mem_info_gtt_used") >> 20 ))
+  if (( used >= stop_at )); then
+    echo "not started: the card driver's memory is at $used of $gtt MiB already (stop at $stop_at). Close what holds it."
+    exit 1
+  fi
+  # With a higher limit the card's driver can hold most of the PC's RAM, and
+  # what is left runs out instead: the run is also killed when everything
+  # stood still for memory for VICTORY_RAM_GUARD_STALL percent of the last
+  # 10 s (/proc/pressure/memory, "full"; 0 turns this off).
+  stall=${VICTORY_RAM_GUARD_STALL:-${RAM_GUARD_STALL:-40}}
+  psi=${PSI_FILE:-/proc/pressure/memory}
+  (
+    why=
+    n=0
+    while [ -d "/proc/$$" ]; do
+      read -r used < "$gpu/mem_info_gtt_used" || break
+      n=$((n + 1))
+      # Every 5 s, where the memory stands: a stop then has its curve in the log.
+      if (( n % 100 == 0 )); then
+        avail=0 swap_total=0 swap_free=0
+        while read -r key kb _; do
+          case $key in
+            MemAvailable:) avail=$kb;;
+            SwapTotal:) swap_total=$kb;;
+            SwapFree:) swap_free=$kb;;
+          esac
+        done < /proc/meminfo
+        echo "memory: card driver $((used >> 20)) of $gtt MiB (stop at $stop_at); RAM available $((avail >> 10)) MiB, swap used $(((swap_total - swap_free) >> 10)) MiB"
+      fi
+      if [ -z "$why" ]; then
+        if [ -n "${UM_LAUNCHER_PID:-}" ] && [ ! -d "/proc/$UM_LAUNCHER_PID" ]; then
+          # The run is a scope of its own and outlives what started it.
+          why="what started it is gone (its window was closed, or Steam's Exit game)."
+        elif (( (used >> 20) >= stop_at )); then
+          why="the card driver's memory reached $((used >> 20)) of $gtt MiB (stop at $stop_at). Past the limit the whole desktop freezes."
+        elif (( stall > 0 && n % 10 == 0 )) && { read -r _; read -r _ full _; } 2>/dev/null < "$psi" \
+          && [[ $full =~ ^avg10=([0-9]+) ]] && (( BASH_REMATCH[1] >= stall )); then
+          why="everything stood still for memory ${BASH_REMATCH[1]}% of the last 10 s (stop at $stall%): RAM and swap are used up."
+        fi
+        # Said before the kill: the terminal goes with the run.
+        if [ -n "$why" ]; then
+          echo
+          echo "stopped: $why"
+        fi
+      fi
+      if [ -n "$why" ]; then
+        systemctl --user kill -s KILL "um-$mode-$$.scope" 2>/dev/null && break
+      fi
+      sleep 0.05
+    done
+  ) &
+  guard_pid=$!
 fi
 cd "$root"
 case "$mode" in
@@ -194,6 +289,8 @@ else
     unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?
+# The guard watches this process, which the restart below keeps: it ends here.
+if [ -n "${guard_pid:-}" ]; then kill "$guard_pid" 2>/dev/null; fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

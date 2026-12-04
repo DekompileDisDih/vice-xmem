@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
+
+mod batch;
 
 const PAGE: usize = 65536;
 pub(super) const LIMIT: usize = 64;
@@ -109,11 +111,21 @@ pub(crate) fn record(host: &crate::host::HostList, list: &ID3D12GraphicsCommandL
     let Some(k) = (!jobs.is_empty()).then(kernel).flatten() else {
         return;
     };
+    static BATCH: OnceLock<bool> = OnceLock::new();
+    let batching =
+        *BATCH.get_or_init(|| std::env::var_os("VICTORY_BVH_ARENA_BATCH").is_none_or(|v| v != "0"));
+    let mut batch = batch::Batch::default();
     unsafe {
         list.SetComputeRootSignature(&k.0);
         list.SetPipelineState(&k.1);
-        for j in jobs {
-            list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+        // Each source is an upload allocation or a mirror of guest memory.
+        // Neither can alias a destination allocated by page(). Adjacent jobs
+        // need ordering only where they access the same destination dword
+        // (also in the second, previous-content half of that allocation).
+        for (i, j) in jobs.iter().enumerate() {
+            if !batching || batch.push(j.dst.as_raw() as usize, j.args[0], j.args[1]) || i == 0 {
+                list.ResourceBarrier(&[crate::indirect::uav_barrier()]);
+            }
             list.SetComputeRootShaderResourceView(0, j.src.GetGPUVirtualAddress() + j.offset);
             list.SetComputeRootUnorderedAccessView(1, j.dst.GetGPUVirtualAddress());
             list.SetComputeRoot32BitConstants(2, 3, j.args.as_ptr().cast(), 0);

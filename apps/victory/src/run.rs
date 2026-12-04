@@ -27,6 +27,34 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// The largest output the Series S profile's title takes. Its display
+/// buffers come from a block it sizes for 1080p: at 2560x1440 the second
+/// swap chain buffer (15 MiB) found 3.25 MiB left and the title stopped at
+/// its own check during System Init (#66); 1920x1080 and 1280x720 start.
+#[cfg(any(windows, test))]
+const SERIES_S_LARGEST_OUTPUT: (u32, u32) = (1920, 1080);
+
+/// For the Series S profile: the output size to set when none was asked
+/// for (`Ok(Some)`), nothing to change (`Ok(None)`), or why an asked size
+/// will not start (`Err`).
+#[cfg(any(windows, test))]
+fn series_s_output(asked: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let (largest_w, largest_h) = SERIES_S_LARGEST_OUTPUT;
+    let Some(asked) = asked.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(Some(format!("{largest_w}x{largest_h}")));
+    };
+    let size = asked
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
+    match size {
+        Some((w, h)) if w > largest_w || h > largest_h => Err(format!(
+            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes \
+             ({largest_w}x{largest_h}): the title stops at its own check while it starts"
+        )),
+        _ => Ok(None),
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -68,6 +96,18 @@ pub fn run(
     }
     if execute {
         check_cpu_features()?;
+        if matches!(console, Console::SeriesS) {
+            match series_s_output(std::env::var("VICTORY_OUTPUT").ok().as_deref()) {
+                Ok(Some(size)) => {
+                    println!("output         {size} (the Series S profile's largest)");
+                    // SAFETY: no thread of ours has started and no title
+                    // code has run.
+                    unsafe { std::env::set_var("VICTORY_OUTPUT", &size) };
+                }
+                Ok(None) => {}
+                Err(why) => eprintln!("VIctory: {why}"),
+            }
+        }
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
@@ -113,8 +153,10 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
-    let image = if let Some(preset) = fsr {
-        let output = fsr_4k::requested_output()?;
+    let fsr = fsr
+        .map(|preset| fsr_4k::requested_output().map(|output| (preset, output)))
+        .transpose()?;
+    let image = if let Some((preset, output)) = fsr {
         fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
@@ -204,6 +246,20 @@ pub fn run(
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
     println!("console        {}", victory_hle::console::current().name());
+    // Series S: the title's upscaler picker chooses its console FidelityFX
+    // (`amd_fidelityfx_upscaler_xbox.dll`), which the host policy refuses, so
+    // the FSR passes fail: the interface draws but the 3D scene stays black
+    // (#39, #92). Keep the title's own upscaler (6; 720p -> 1080p at a 1080p
+    // output) unless run.conf or the command line chose another.
+    // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
+    // `VICTORY_UPSCALER` always wins over this default.
+    if matches!(console, Console::SeriesS)
+        && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
+    {
+        // SAFETY: no title code has run yet.
+        unsafe { std::env::set_var("VICTORY_UPSCALER", "6") };
+        println!("series s       upscaler: the title's own (6); the console's FidelityFX is refused on the host");
+    }
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -343,10 +399,14 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
-            if fsr.is_none() {
-                victory_loader::resolution::apply_asked(image.base(), size)
-            } else {
-                victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+            match fsr {
+                None => victory_loader::resolution::apply_asked(image.base(), size),
+                Some((_, fsr_4k::STOCK_OUTPUT)) => {
+                    victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
+                }
+                Some(_) => {
+                    victory_loader::resolution::apply_prepared_ui_defaults(image.base(), size)
+                }
             }
         };
     }
@@ -375,6 +435,14 @@ pub fn run(
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+    }
+    // The title's Series X streaming heap (VICTORY_TILE_HEAP_MB, off without
+    // it): smaller, for 16 GB of RAM.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::memory_budget::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -827,4 +895,29 @@ mod cpu_check_tests {
 #[cfg(not(windows))]
 pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
+}
+
+#[cfg(test)]
+mod series_s_output_tests {
+    use super::series_s_output;
+
+    #[test]
+    fn unset_gets_1080p() {
+        assert_eq!(series_s_output(None), Ok(Some("1920x1080".into())));
+        assert_eq!(series_s_output(Some(" ")), Ok(Some("1920x1080".into())));
+    }
+
+    #[test]
+    fn sizes_up_to_1080p_are_left_alone() {
+        for asked in ["1920x1080", "1664x936", "1280x720"] {
+            assert_eq!(series_s_output(Some(asked)), Ok(None), "{asked}");
+        }
+    }
+
+    #[test]
+    fn larger_sizes_are_named() {
+        for asked in ["2560x1440", "3840x2160"] {
+            assert!(series_s_output(Some(asked)).is_err(), "{asked}");
+        }
+    }
 }

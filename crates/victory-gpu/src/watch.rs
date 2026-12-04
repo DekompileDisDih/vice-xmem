@@ -2147,10 +2147,17 @@ fn guard_shared(
     came: &[(usize, bool)],
     rest: std::time::Duration,
 ) -> Vec<usize> {
-    if !came.is_empty() {
+    // A remap brings its blocks at once, and a thousand of them walked under
+    // the lock alone freezes every thread that faults meanwhile: one hold of
+    // 167 ms was measured with a whole remap under it. Taken in parts, so a
+    // fault waits for a part and not for the whole (the sets change no
+    // block's protection, and a block is only touched by the thread mapping
+    // it, so parts may be taken apart).
+    const PER_HOLD: usize = 256;
+    for part in came.chunks(PER_HOLD) {
         // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
-        for &(block, view) in came {
+        for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
@@ -2507,17 +2514,19 @@ fn open_given(g: &Guards, start: usize, end: usize, given: Option<&[usize]>) -> 
                     .map(|p| p / BLOCK)
                     .collect(),
             };
+            #[cfg(feature = "diagnostics")]
+            let mut opened = 0u64;
             for other in others {
+                #[cfg(feature = "diagnostics")]
+                if g.clean.contains(other) {
+                    opened += 1;
+                }
                 g.clean.remove(other);
                 PUBLISHED.clear(other);
-                continue;
             }
+            #[cfg(feature = "diagnostics")]
+            ALIASES[1].fetch_add(opened, std::sync::atomic::Ordering::Relaxed);
         }
-        #[cfg(feature = "diagnostics")]
-        ALIASES[1].fetch_add(
-            (blocks.len() - here) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
     unguard(g, &blocks);
     here

@@ -165,7 +165,7 @@ const MAP_ACCEPT_ACTION: u32 = 0x8ddd_c16e; // INPUT_MAP_MENU_ACCEPT
 /// walking is off. In the first mission's boat, looking through the binoculars (run
 /// play-1201-1845), the keys found `INPUT_AIM`, `INPUT_SKIP_CUTSCENE` and `INPUT_SCRIPT_PAD_*`
 /// active and every one of these not.
-const MENU_ACTIONS: [u32; 12] = [
+const MENU_ACTIONS: [u32; 14] = [
     joaat("INPUT_FRONTEND_ACCEPT"),
     joaat("INPUT_FRONTEND_CANCEL"),
     joaat("INPUT_FRONTEND_UP"),
@@ -178,6 +178,8 @@ const MENU_ACTIONS: [u32; 12] = [
     joaat("INPUT_MAP_MENU_CANCEL"),
     joaat("INPUT_CURSOR_ACCEPT"),
     joaat("INPUT_FRONTEND_MAP_MOVE_LR"),
+    joaat("INPUT_FRONTEND_RDOWN"),
+    joaat("INPUT_FRONTEND_RRIGHT"),
 ];
 /// The arrow keys' virtual keys: left, up, right, down.
 const ARROWS: [u32; 4] = [0x25, 0x26, 0x27, 0x28];
@@ -947,6 +949,61 @@ fn is_axis(source: u32) -> bool {
 /// `INPUT_SELECT_ITEM_WHEEL` = `RB + DDown`): ALL pad sources in `desc` must be held together.
 const CHORD_ENTRY_VTABLE: usize = 0x65b_4e00;
 
+/// Plane-specific actions that the title may keep flagged active across all vehicles.
+/// Gated by [`in_plane_now`] so `A`/`D`/`I`/`J`/`K`/`L` only trigger them in planes, never in
+/// cars, bikes, boats, helicopters, or on foot.
+const PLANE_ONLY_ACTIONS: [u32; 8] = [
+    joaat("INPUT_VEH_PLANE_YAW_LEFT"),
+    joaat("INPUT_VEH_PLANE_YAW_RIGHT"),
+    joaat("INPUT_VEH_PLANE_ROLL_LEFT_ONLY"),
+    joaat("INPUT_VEH_PLANE_ROLL_RIGHT_ONLY"),
+    joaat("INPUT_VEH_PLANE_ROLL_LR"),
+    joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY"),
+    joaat("INPUT_VEH_PLANE_PITCH_DOWN_ONLY"),
+    joaat("INPUT_VEH_PLANE_PITCH_UD"),
+];
+
+const PLANE_CHECK_ACTION: u32 = joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY");
+
+const NON_PLANE_VEH_ACTIONS: [u32; 6] = [
+    joaat("INPUT_VEH_CAR_ACCELERATE"),
+    joaat("INPUT_VEH_CAR_TURN_LEFT_ONLY"),
+    joaat("INPUT_VEH_PUSHBIKE_PEDAL"),
+    joaat("INPUT_VEH_BOAT_ACCELERATE"),
+    joaat("INPUT_VEH_BOAT_TURN_LEFT_ONLY"),
+    joaat("INPUT_VEH_HELI_STRAFE"),
+];
+
+fn is_plane_context(veh: bool, plane_pitch_up: bool, non_plane_veh: bool) -> bool {
+    veh && plane_pitch_up && !non_plane_veh
+}
+
+fn in_plane_now(base: usize) -> bool {
+    // SAFETY (both): the title's action array and its objects, read only.
+    let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
+    let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
+    let count = read32(base + ACTION_COUNT) as usize;
+    let array = read(base + ACTION_ARRAY);
+    if count == 0 || array == 0 {
+        return false;
+    }
+    let (mut veh, mut plane_pitch_up, mut non_plane_veh) = (false, false, false);
+    for a in (0..count).map(|i| array + i * 0x160) {
+        if read32(a + 0x158) & 2 == 0 {
+            continue;
+        }
+        let id = read32(a + 0x128);
+        if id == VEH_ACCEL_ACTION {
+            veh = true;
+        } else if id == PLANE_CHECK_ACTION {
+            plane_pitch_up = true;
+        } else if NON_PLANE_VEH_ACTIONS.contains(&id) {
+            non_plane_veh = true;
+        }
+    }
+    is_plane_context(veh, plane_pitch_up, non_plane_veh)
+}
+
 /// Finds the first active action in `actions` that has pad binding record(s) (`0x3000..=0x3013`).
 /// Returns `(action_id, vec![(pad_source, is_axis, value), ...])` — 1 source for normal OR entries,
 /// or all sources in the chord for `CHORD_ENTRY_VTABLE` entries so holding the PC key holds the full chord.
@@ -959,7 +1016,11 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
     if count == 0 || array == 0 {
         return None;
     }
+    let mut in_plane: Option<bool> = None;
     for &id in actions {
+        if PLANE_ONLY_ACTIONS.contains(&id) && !*in_plane.get_or_insert_with(|| in_plane_now(base)) {
+            continue;
+        }
         let Some(action) = (0..count)
             .map(|i| array + i * 0x160)
             .find(|&a| read32(a + 0x128) == id)
@@ -1645,5 +1706,90 @@ mod tests {
                 (0x300a, 11, 0.0),
             ]
         );
+    }
+
+    #[test]
+    fn default_native_keys_bind_plane_controls() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let find_play = |vk: u32| {
+            map.iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, play, _)| play.as_slice())
+                .expect("key missing from default native keys")
+        };
+        assert_eq!(find_play(b'A' as u32)[0], joaat("INPUT_VEH_PLANE_YAW_LEFT"));
+        assert_eq!(find_play(b'D' as u32)[0], joaat("INPUT_VEH_PLANE_YAW_RIGHT"));
+        assert_eq!(find_play(b'I' as u32)[0], joaat("INPUT_VEH_PLANE_PITCH_DOWN_ONLY"));
+        assert_eq!(find_play(b'I' as u32)[1], joaat("INPUT_VEH_PLANE_PITCH_UD"));
+        assert_eq!(find_play(b'J' as u32)[0], joaat("INPUT_VEH_PLANE_ROLL_LEFT_ONLY"));
+        assert_eq!(find_play(b'K' as u32)[0], joaat("INPUT_VEH_PLANE_PITCH_UP_ONLY"));
+        assert_eq!(find_play(b'L' as u32)[0], joaat("INPUT_VEH_PLANE_ROLL_RIGHT_ONLY"));
+        assert_eq!(find_play(b'L' as u32)[1], joaat("INPUT_VEH_PLANE_ROLL_LR"));
+    }
+
+    #[test]
+    fn default_native_keys_include_script_stick_clicks() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let find = |vk: u32| {
+            map.iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, play, menu)| (play.as_slice(), menu.as_slice()))
+                .expect("key missing from default native keys")
+        };
+        for vk in [0xa2u32, 0xa3] {
+            let (play, menu) = find(vk);
+            assert!(play.contains(&joaat("INPUT_SCRIPT_LS")));
+            assert_eq!(menu[0], joaat("INPUT_SCRIPT_LS"));
+            assert_eq!(menu[1], joaat("INPUT_MAP_MENU_LS"));
+        }
+        for vk in [b'C' as u32, b'H' as u32, 0x7e, 0x14] {
+            let (play, _) = find(vk);
+            assert!(play.contains(&joaat("INPUT_SCRIPT_RS")));
+        }
+        assert_eq!(find(0x14).0[0], joaat("INPUT_SPECIAL_ABILITY"));
+        assert_eq!(find(0x14).1[0], joaat("INPUT_SPECIAL_ABILITY"));
+
+        let (lmb_play, lmb_menu) = find(0x7c);
+        let script_rt = lmb_play.iter().position(|&a| a == joaat("INPUT_SCRIPT_RT")).unwrap();
+        let skip_cutscene = lmb_play.iter().position(|&a| a == joaat("INPUT_SKIP_CUTSCENE")).unwrap();
+        assert!(script_rt < skip_cutscene);
+        assert_eq!(lmb_menu[0], joaat("INPUT_SCRIPT_RT"));
+
+        let (rmb_play, rmb_menu) = find(0x7d);
+        assert!(rmb_play.contains(&joaat("INPUT_SCRIPT_LT")));
+        assert_eq!(rmb_menu[0], joaat("INPUT_SCRIPT_LT"));
+    }
+
+    #[test]
+    fn plane_context_excludes_foot_and_non_plane_vehicles() {
+        assert!(is_plane_context(true, true, false));
+        assert!(!is_plane_context(false, true, false));
+        assert!(!is_plane_context(true, true, true));
+        assert!(!is_plane_context(true, false, false));
+    }
+
+    #[test]
+    fn default_native_keys_allow_confirm_cancel_in_play_footers() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let find_play = |vk: u32| {
+            map.iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, play, _)| play.as_slice())
+                .expect("key missing from default native keys")
+        };
+        for vk in [0x20u32, 0x0d] {
+            let play = find_play(vk);
+            assert!(play.contains(&joaat("INPUT_FRONTEND_ACCEPT")));
+            assert!(play.contains(&joaat("INPUT_FRONTEND_RDOWN")));
+            assert!(play.contains(&joaat("INPUT_GAME_MENU_ACCEPT")));
+        }
+        for vk in [0x08u32, 0x1b] {
+            let play = find_play(vk);
+            assert!(play.contains(&joaat("INPUT_FRONTEND_CANCEL")));
+            assert!(play.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
+            assert!(play.contains(&joaat("INPUT_GAME_MENU_CANCEL")));
+        }
+        assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RDOWN")));
+        assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
     }
 }

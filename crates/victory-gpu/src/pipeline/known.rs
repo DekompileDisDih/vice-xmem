@@ -63,6 +63,62 @@ struct Recorder {
 
 static BOOK: OnceLock<Option<Recorder>> = OnceLock::new();
 
+/// Fewer pipelines than this known at the start: a first run. Reading the game
+/// files finds under 3,000; one run of the title declares over 90,000.
+const FIRST_RUN_BELOW: usize = 20_000;
+
+/// A first run ends once this long passes without a new pipeline.
+pub(crate) const FIRST_RUN_QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a first run can end and start again by itself: under `run.sh`,
+/// which answers the restart flag, with preparation on, and not a benchmark.
+fn restarts_itself() -> bool {
+    victory_core::menu::state_dir().is_some()
+        && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0")
+        && !victory_core::bench::running()
+}
+
+/// Whether the first run has seen what it is for: the title's own pipelines,
+/// and none new for a while.
+pub(crate) fn first_run_over(known: usize, idle: std::time::Duration) -> bool {
+    known >= FIRST_RUN_BELOW && idle >= FIRST_RUN_QUIET
+}
+
+/// Saves what the first run learned and ends the game, asking `run.sh` to
+/// start it again: that start prepares the pipelines. Returns only if the
+/// request cannot be written.
+pub(crate) fn end_first_run() {
+    let Some(state) = victory_core::menu::state_dir() else {
+        return;
+    };
+    flush();
+    let asked = std::fs::create_dir_all(&state)
+        .and_then(|()| std::fs::write(victory_core::menu::restart_flag(&state), ""));
+    if let Err(e) = asked {
+        tracing::warn!(error = %e, "first run: no restart, the request was not written");
+        *LEARNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return;
+    }
+    tracing::info!("first run: pipelines learned, restarting to prepare them");
+    std::process::exit(0);
+}
+
+/// In a first run: the pipelines known, and when the last new one came.
+static LEARNING: Mutex<Option<(usize, std::time::Instant)>> = Mutex::new(None);
+
+fn learned(known: usize, first: bool) {
+    let mut learning = LEARNING.lock().unwrap_or_else(|e| e.into_inner());
+    if first || learning.is_some() {
+        *learning = Some((known, std::time::Instant::now()));
+    }
+}
+
+/// In a first run: the pipelines known, and the time since the last new one.
+pub(crate) fn learning() -> Option<(usize, std::time::Duration)> {
+    let learning = *LEARNING.lock().unwrap_or_else(|e| e.into_inner());
+    learning.map(|(known, at)| (known, at.elapsed()))
+}
+
 fn book() -> Option<&'static Recorder> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder()?;
@@ -90,6 +146,11 @@ fn book() -> Option<&'static Recorder> {
             shaders = shaders.len(),
             "title pipelines known from earlier runs"
         );
+        let first = keys.len() < FIRST_RUN_BELOW && restarts_itself();
+        if first {
+            victory_core::bench::set_first_run();
+        }
+        learned(keys.len(), first);
         Some(Recorder {
             writer: writer::Writer::start(flush).ok()?,
             book: Mutex::new(Book {
@@ -118,6 +179,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
+    learned(book.keys.len(), false);
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
@@ -175,7 +237,7 @@ fn flush_book(book: &Mutex<Book>) {
     // allowing the title to note more pipelines during disk I/O.
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-    let (dir, mut new, added) = {
+    let (dir, mut new, added, total) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
         if book.added == 0 && book.new[0].is_empty() {
             return;
@@ -184,6 +246,7 @@ fn flush_book(book: &Mutex<Book>) {
             book.dir.clone(),
             std::mem::take(&mut book.new),
             std::mem::take(&mut book.added),
+            book.keys.len(),
         )
     };
     for (file, bytes) in [SHADERS, PIPELINES].into_iter().zip(&mut new) {
@@ -212,7 +275,7 @@ fn flush_book(book: &Mutex<Book>) {
             return;
         }
     }
-    tracing::info!(pipelines = added, "title pipelines written down");
+    tracing::info!(pipelines = added, total, "title pipelines written down");
 }
 
 /// A failed append may already have written a prefix of a record.
@@ -510,6 +573,11 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     })
 }
 
+/// Worker count shared by standalone and pre-game pipeline preparation.
+pub fn preparation_jobs() -> usize {
+    super::prepared::jobs()
+}
+
 pub fn prepare_start() -> std::io::Result<()> {
     super::prepared::warm()?;
     Ok(())
@@ -575,6 +643,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
+    if entries.is_empty() {
+        return;
+    }
+    // The card is opened before the first pipeline is named: opening it is
+    // not that pipeline's time (`victory warm` limits each one's).
+    let _ = crate::host::host();
     for n in which {
         let Some(entry) = entries.get(n) else {
             continue;

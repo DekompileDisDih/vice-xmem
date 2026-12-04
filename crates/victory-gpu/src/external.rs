@@ -3,11 +3,15 @@
 //! device, a title texture's host copy in the state the library is told,
 //! and the host list itself.
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 
 use crate::object::This;
+
+static UPSCALER_VERSION: OnceLock<String> = OnceLock::new();
 
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
@@ -114,4 +118,17 @@ pub struct FrameInputs {
 /// in `dir`: the DLL's path, or why not. Before the first present.
 pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
     crate::framegen::load(dir)
+}
+
+/// Records the active FidelityFX upscaler version string (e.g. `"4.1.2"` or `"3.1.6"`).
+pub fn set_upscaler_version(version: String) {
+    let _ = UPSCALER_VERSION.set(version);
+}
+
+/// Returns `"FSR 3"` if a 3.x host upscaler was selected, otherwise `"FSR 4"`.
+pub(crate) fn upscaler_label() -> (&'static str, &'static str) {
+    match UPSCALER_VERSION.get() {
+        Some(v) if v.starts_with("3.") => ("FSR 3", "FSR3"),
+        _ => ("FSR 4", "FSR4"),
+    }
 }
