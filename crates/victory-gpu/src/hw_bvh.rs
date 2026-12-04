@@ -45,6 +45,76 @@ pub(crate) fn opaque_split() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_OPAQUE_SPLIT").is_some_and(|v| v == "1"))
 }
 
+/// Per-BLAS opacity classification used by `build_blas_direct` so all-opaque
+/// and all-non-opaque BLASes use a compact single-geometry (`NumDescs = 1`)
+/// build instead of inflating VRAM ~1.7x with a 2-geometry split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlasOpacity {
+    /// Every valid triangle node is opaque -> single `OPAQUE` geometry.
+    AllOpaque,
+    /// Every valid triangle node is non-opaque -> single `NONE` geometry.
+    AllNonOpaque,
+    /// Contains both opaque and non-opaque nodes -> 2-geometry split.
+    Mixed,
+}
+
+/// Scans an Xbox BVH4 BLAS's triangle nodes in unified memory once at build
+/// time, matching `BVH4_EXTRACT_TRIANGLES`'s exact per-node opacity predicate.
+fn classify_blas_opacity(blas_nodes_addr: u64, node_count: u32) -> BlasOpacity {
+    if !victory_shader::emit::hw_bvh_alpha() {
+        return BlasOpacity::AllOpaque;
+    }
+    if !opaque_split() {
+        return BlasOpacity::AllNonOpaque;
+    }
+    let mut buf = [0u8; 4096];
+    let mut saw_opaque = false;
+    let mut saw_non_opaque = false;
+    let mut done = 0u32;
+    while done < node_count {
+        let chunk = (node_count - done).min(64);
+        let bytes = (chunk as usize) * 64;
+        let src = (blas_nodes_addr + u64::from(done) * 64) as *const u8;
+        crate::host::copy_mapped(buf.as_mut_ptr(), src, bytes, false);
+        for i in 0..(chunk as usize) {
+            let node = &buf[i * 64..(i + 1) * 64];
+            let id_word = u32::from_le_bytes(node[60..64].try_into().unwrap());
+            let mut has_any = false;
+            for k in 0..4u32 {
+                let id_k = (id_word >> (8 * k)) & 0xFF;
+                let bi = id_k & 3;
+                let bj = (id_k >> 2) & 3;
+                if bi < 3 && bj < 3 && bi != bj {
+                    has_any = true;
+                    break;
+                }
+            }
+            if !has_any {
+                continue;
+            }
+            let id2 = (id_word >> 16) & 0xFF;
+            let id3 = (id_word >> 24) & 0xFF;
+            let has_v4 = ((id2 & 3) < 3 && ((id2 >> 2) & 3) < 3 && (id2 & 3) != ((id2 >> 2) & 3))
+                || ((id3 & 3) < 3 && ((id3 >> 2) & 3) < 3 && (id3 & 3) != ((id3 >> 2) & 3));
+            let v4_x = u32::from_le_bytes(node[48..52].try_into().unwrap());
+            if !has_v4 && (v4_x & 1) != 0 {
+                saw_opaque = true;
+            } else {
+                saw_non_opaque = true;
+            }
+            if saw_opaque && saw_non_opaque {
+                return BlasOpacity::Mixed;
+            }
+        }
+        done += chunk;
+    }
+    if saw_non_opaque && !saw_opaque {
+        BlasOpacity::AllNonOpaque
+    } else {
+        BlasOpacity::AllOpaque
+    }
+}
+
 /// Xbox BVH4 header size in bytes (16 dwords).
 pub(crate) const BVH4_HEADER_BYTES: u64 = 64;
 /// Xbox BVH4 triangle / 16-bit box node size in bytes.
@@ -798,6 +868,10 @@ pub(crate) struct HwBvhManager {
     inst_scan_seen: std::collections::HashSet<u64>,
     /// Last frame's reported GPU missing-BLAS count (for diagnostics).
     last_miss_count: u32,
+    /// Counts of built BLASes by opacity class (single-geom vs 2-geom split).
+    blas_all_opaque: u32,
+    blas_all_non_opaque: u32,
+    blas_mixed: u32,
 }
 
 // SAFETY: D3D12 device and resource COM interfaces are free-threaded.
@@ -839,6 +913,9 @@ impl HwBvhManager {
             build_scratch: None,
             inst_scan_seen: std::collections::HashSet::new(),
             last_miss_count: 0,
+            blas_all_opaque: 0,
+            blas_all_non_opaque: 0,
+            blas_mixed: 0,
         })
     }
 
@@ -888,6 +965,9 @@ impl HwBvhManager {
             build_scratch: None,
             inst_scan_seen: std::collections::HashSet::new(),
             last_miss_count: 0,
+            blas_all_opaque: 0,
+            blas_all_non_opaque: 0,
+            blas_mixed: 0,
         })
     }
 
@@ -1376,7 +1456,7 @@ impl HwBvhManager {
         let geoms = [
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: if split_opaque || !victory_shader::emit::hw_bvh_alpha() {
+                Flags: if !victory_shader::emit::hw_bvh_alpha() {
                     D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
                 } else {
                     D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
@@ -1731,6 +1811,7 @@ impl HwBvhManager {
         src_offset: u64,
         node_count: u32,
         node_base_offset: u32,
+        opacity: BlasOpacity,
     ) -> Option<u64> {
         if node_count == 0 {
             return None;
@@ -1746,7 +1827,7 @@ impl HwBvhManager {
         let passes = passes(&self.device)?;
         let tri_count = node_count.checked_mul(4)?;
         let verts_bytes = u64::from(tri_count) * 36;
-        let split_opaque = opaque_split() && victory_shader::emit::hw_bvh_alpha();
+        let split_opaque = opacity == BlasOpacity::Mixed;
         let alloc_verts_bytes = if split_opaque {
             verts_bytes.checked_mul(2)?
         } else {
@@ -1822,7 +1903,7 @@ impl HwBvhManager {
         let geoms = [
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: if split_opaque || !victory_shader::emit::hw_bvh_alpha() {
+                Flags: if opacity != BlasOpacity::AllNonOpaque {
                     D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
                 } else {
                     D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
@@ -2688,7 +2769,9 @@ pub(crate) fn sync_frame_in_place(
         let blas_nodes_addr = blas_addr + u64::from(elem_offset);
         if crate::um::resident(blas_nodes_addr as usize, byte_len as usize)
             && let Some((src_buf, src_off)) = crate::um::mirror_at(blas_nodes_addr, byte_len)
-            && mgr
+        {
+            let opacity = classify_blas_opacity(blas_nodes_addr, elem_count);
+            if mgr
                 .build_blas_direct(
                     host_list,
                     &list4,
@@ -2699,10 +2782,17 @@ pub(crate) fn sync_frame_in_place(
                     src_off,
                     elem_count,
                     elem_offset,
+                    opacity,
                 )
                 .is_some()
-        {
-            built_this_frame += 1;
+            {
+                match opacity {
+                    BlasOpacity::AllOpaque => mgr.blas_all_opaque += 1,
+                    BlasOpacity::AllNonOpaque => mgr.blas_all_non_opaque += 1,
+                    BlasOpacity::Mixed => mgr.blas_mixed += 1,
+                }
+                built_this_frame += 1;
+            }
         }
     }
 
@@ -2777,6 +2867,9 @@ pub(crate) fn sync_frame_in_place(
                     tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
                     blas_mb,
+                    blas_opaque = mgr.blas_all_opaque,
+                    blas_non_opaque = mgr.blas_all_non_opaque,
+                    blas_mixed = mgr.blas_mixed,
                     inst_count,
                     missed = mgr.last_miss_count,
                     "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
