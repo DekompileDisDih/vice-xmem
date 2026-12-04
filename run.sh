@@ -78,7 +78,18 @@ if [ -f "$root/local/menu.conf" ]; then
   mv "$root/local/menu.conf" "$root/local/menu.conf.moved"
   echo "Moved the menu's settings from local/menu.conf into run.conf."
 fi
+# vice-xmem default performance & stability flags (applied before presets,
+# run.conf, and CLI VAR=value overrides so any flag can be turned off with =0).
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+export VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1 VICTORY_HW_BVH_OPAQUE_SPLIT=1 \
+  VICTORY_HW_BVH_VRAM_MB=2560 VICTORY_RT_FAST_MATH=1
+export VICTORY_ASYNC_COMPUTE=1
+export VICTORY_ASYNC_MAP=1 VICTORY_ASYNC_LAND=1 VICTORY_SHARED_PRELUDE_ALLOC=1 \
+  VICTORY_MAP_GROUP=512 VICTORY_KEEP_HOST_BUFFERS=1 VICTORY_KEEP_SHOWN=2 \
+  VICTORY_PARTLY_CLAMP=1 VICTORY_PLACED_SHARDS=1 VICTORY_ROOM_PERCENT=86 \
+  VICTORY_TITLE_AFFINITY=spread
+export VICTORY_OCCLUSION_FAR=1 VICTORY_PLACED_BY_VIEW=1 \
+  VICTORY_SNAPSHOT_UAV_TABLES=1 VICTORY_VIEW_EVICT=1
 # A preset is a base below run.conf and the command line.
 preset=
 if [ -f "$root/run.conf" ]; then

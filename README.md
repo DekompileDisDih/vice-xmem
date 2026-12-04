@@ -1,15 +1,15 @@
-# VIctory xmem
+# vice-xmem
 
-[VIctory](https://github.com/Marvisak/VIctory) on Linux with an AMD card.
-A patched RADV maps the title's memory straight into the GPU, the way the
-console shares it, so nothing is copied back and forth every frame.
+**vice-xmem** is a Linux / AMD GPU performance fork built on top of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) and [VIctory](https://github.com/Marvisak/VIctory), using a patched RADV unified-memory stack (`vkd3d-proton` + Proton/Wine) to run natively without per-frame memory copies.
+
+### What vice-xmem adds on top of VIctory-xmem
+- **Hardware DXR 1.1 Ray Tracing (`VICTORY_HW_BVH=1`):** Lifts Xbox software BVH4 ray-tracing loops (`454+` loops, including `InlineAHS` alpha-tested traversal via `VICTORY_HW_BVH_ALPHA=1` and compact single-geometry opaque/non-opaque BLAS splitting via `VICTORY_HW_BVH_OPAQUE_SPLIT=1`) directly onto AMD hardware RT cores (`RayQuery` / native DXR 1.1 BLAS & TLAS).
+- **True Async Compute (`VICTORY_ASYNC_COMPUTE=1`):** Routes title compute command lists onto a dedicated host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue with exact per-producer GPU fence synchronization, overlapping compute work with graphics rasterization on AMD CUs.
+- **Submission & Unified-Memory Streaming Pipeline:** Frame-scoped prelude allocators (`VICTORY_SHARED_PRELUDE_ALLOC=1`), non-draining async page mapping (`VICTORY_ASYNC_MAP=1`, `VICTORY_MAP_GROUP=512`), off-thread command-list recycling (`VICTORY_ASYNC_LAND=1`), tight texture alignment, send-buffer reuse, and ReVIctory anti-flicker & stability fixes — all enabled by default in `./run.sh`.
 
 This repository contains source code only. Use only a lawfully obtained copy of
 the game; the project does not help obtain it and does not support unlawfully
 obtained copies.
-
-**Status:** VIctory xmem is maintained. A rewrite is being developed in a
-separate private repository.
 
 ## Quick start
 
@@ -54,7 +54,16 @@ single-step rebuild commands.
 |---|---|
 | `./run.sh shaders` | Translates every shader in `shaders.rpf` into the shader cache |
 | `./run.sh warm` | Prepares pipelines |
-| `./run.sh play` | Runs the game, preparing pipelines first unless `VICTORY_WARM=0` |
+| `./run.sh play` | Runs the game with vice-xmem's default performance flags, preparing pipelines first unless `VICTORY_WARM=0` |
+
+### Default performance flags (`./run.sh`)
+
+`./run.sh` enables the verified vice-xmem optimizations out of the box (any flag can be overridden in `run.conf` or on the command line, e.g. `./run.sh play VICTORY_ASYNC_COMPUTE=0`):
+
+- **Hardware Ray Tracing (DXR 1.1):** `VICTORY_HW_BVH=1`, `VICTORY_HW_BVH_ALPHA=1` (InlineAHS), `VICTORY_HW_BVH_OPAQUE_SPLIT=1` (compact single-geometry all-opaque BLASes), `VICTORY_HW_BVH_VRAM_MB=2560`, `VICTORY_RT_FAST_MATH=1`
+- **True Async Compute:** `VICTORY_ASYNC_COMPUTE=1` (dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue with per-producer GPU fence sync)
+- **Unified Memory & Submission Throughput:** `VICTORY_ASYNC_MAP=1`, `VICTORY_ASYNC_LAND=1`, `VICTORY_SHARED_PRELUDE_ALLOC=1`, `VICTORY_MAP_GROUP=512`, `VICTORY_KEEP_HOST_BUFFERS=1`, `VICTORY_KEEP_SHOWN=2`, `VICTORY_PARTLY_CLAMP=1`, `VICTORY_PLACED_SHARDS=1`, `VICTORY_ROOM_PERCENT=86`, `VICTORY_TITLE_AFFINITY=spread`
+- **Visual Stability & Memory:** `VICTORY_OCCLUSION_FAR=1`, `VICTORY_PLACED_BY_VIEW=1`, `VICTORY_SNAPSHOT_UAV_TABLES=1`, `VICTORY_VIEW_EVICT=1` (plus tight texture alignment and send-buffer reuse)
 
 The launcher warns when GPU-accessible memory (GTT) is below 10240 MiB.
 `KEEP_FREE` leaves 8192 MiB of RAM to the system by default, or 2048 MiB on
