@@ -75,6 +75,8 @@ pub(crate) struct Staging {
     /// uploaded it, and whether one has uploaded it at all: a list's prelude
     /// records `CopyTextureRegion` at submission time (after `refresh()`)
     /// only when `!uploaded || dirty`.
+    /// A refresh has finished preparing the staging image and any GPU copies.
+    staged: std::sync::atomic::AtomicBool,
     dirty: std::sync::atomic::AtomicBool,
     dirty_levels: std::sync::atomic::AtomicU32,
     uploaded: std::sync::atomic::AtomicBool,
@@ -1510,18 +1512,18 @@ fn part_sent(i: usize, levels: u32, spared: u64) -> bool {
     (i >= 32 || levels & (1 << i) != 0) && (i >= 64 || spared & (1 << i) == 0)
 }
 
-/// Pure claim helper for [`PreludeUpload::finish_refresh`]: returns
-/// `Some(first_upload)` when the host texture has never been uploaded or the
-/// staging buffer was detiled since the last upload, and `None` when the host
-/// texture already holds the staging buffer's current contents.
+/// Claims a prepared staging image. A deferred first read leaves pooled
+/// staging untouched, even if a level change already marked it dirty.
 fn claim_upload(
+    staged: &std::sync::atomic::AtomicBool,
     uploaded: &std::sync::atomic::AtomicBool,
     dirty: &std::sync::atomic::AtomicBool,
 ) -> Option<bool> {
     use std::sync::atomic::Ordering::AcqRel;
-    let was_uploaded = uploaded.swap(true, AcqRel);
-    let was_dirty = dirty.swap(false, AcqRel);
-    (!was_uploaded || was_dirty).then_some(!was_uploaded)
+    if !staged.load(std::sync::atomic::Ordering::Acquire) || !dirty.swap(false, AcqRel) {
+        return None;
+    }
+    Some(!uploaded.swap(true, AcqRel))
 }
 
 /// A title texture deferred to submission time so `staging.refresh()` runs
@@ -1572,7 +1574,11 @@ impl PreludeUpload {
             spared_upload(self, parts, parts);
             return None;
         }
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let Some(first_upload) = claim_upload(
+            &self.staging.staged,
+            &self.staging.uploaded,
+            &self.staging.dirty,
+        ) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -1833,9 +1839,10 @@ impl Staging {
             if dirty.count_ones() < self.footprints.len() as u32 {
                 VERSION_COUNTS[1].fetch_add(1, Relaxed);
             }
-            self.dirty_levels
-                .fetch_or(dirty, std::sync::atomic::Ordering::Release);
-            self.dirty.store(true, std::sync::atomic::Ordering::Release);
+            use std::sync::atomic::Ordering::Release;
+            self.dirty_levels.fetch_or(dirty, Release);
+            self.dirty.store(true, Release);
+            self.staged.store(true, Release);
         }
         VERSION_COUNTS[3].fetch_add(bytes as u64, Relaxed);
         Levels::Done(bytes)
@@ -2008,12 +2015,17 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
-                last.hash = Some(hash);
-                last.print = print_of(read, Some(hash)).0;
                 if read.iter().all(|&b| b == 0) {
+                    // This read did not replace the staged image. Keep its
+                    // hash so a later fully mapped zero image can upload.
+                    if last.hash.is_none() {
+                        last.asked = 0;
+                    }
                     return false;
                 }
                 self.detile(read);
+                last.hash = Some(hash);
+                last.print = print_of(read, Some(hash)).0;
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -2069,9 +2081,6 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
-        self.dirty_levels
-            .store(u32::MAX, std::sync::atomic::Ordering::Release);
-        self.dirty.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2085,6 +2094,10 @@ impl Staging {
                 return;
             }
         }
+        use std::sync::atomic::Ordering::Release;
+        self.dirty_levels.store(u32::MAX, Release);
+        self.dirty.store(true, Release);
+        self.staged.store(true, Release);
     }
 
     fn detile_part(
@@ -2607,7 +2620,8 @@ fn staging(
         shape: desc.shape(),
         memory,
         last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
+        staged: std::sync::atomic::AtomicBool::new(false),
+        dirty: std::sync::atomic::AtomicBool::new(false),
         dirty_levels: std::sync::atomic::AtomicU32::new(u32::MAX),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
@@ -2766,30 +2780,36 @@ mod prelude_upload_tests {
 
     #[test]
     fn first_upload_clean_skip_and_immediate_same_frame_reupload() {
+        let staged = AtomicBool::new(false);
         let uploaded = AtomicBool::new(false);
+        // A level change can mark staging dirty before any image was prepared.
         let dirty = AtomicBool::new(true);
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), None);
+        assert!(!uploaded.load(std::sync::atomic::Ordering::Acquire));
 
         // Frame 1: first upload runs after refresh() detiled into staging.
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(true));
+        staged.store(true, Release);
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), Some(true));
         // Second list in the same submission skips redundant copy.
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), None);
 
         // Frame 2: texture unchanged — refresh() does not detile, prelude skips.
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), None);
 
         // Frame 3: texture changed — refresh()/detile() runs BEFORE claim_upload,
         // so upload is claimed on the exact same frame (0 frames late).
         dirty.store(true, Release);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), Some(false));
 
         // Frame 4: consecutive change (e.g. refresh_front() on every frame)
         // must also upload immediately, never alternating upload/skip.
         dirty.store(true, Release);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+        assert_eq!(claim_upload(&staged, &uploaded, &dirty), Some(false));
     }
 
     #[test]
     fn three_buffer_ring_never_displays_stale_frame() {
+        let staged = AtomicBool::new(true);
         let ring: [(AtomicBool, AtomicBool); 3] =
             std::array::from_fn(|_| (AtomicBool::new(false), AtomicBool::new(true)));
         let mut gpu_frame = [0u32; 3];
@@ -2816,7 +2836,7 @@ mod prelude_upload_tests {
             if changed {
                 dirty.store(true, Release);
             }
-            if claim_upload(uploaded, dirty).is_some() {
+            if claim_upload(&staged, uploaded, dirty).is_some() {
                 gpu_frame[slot] = video_frame;
             }
             assert_eq!(

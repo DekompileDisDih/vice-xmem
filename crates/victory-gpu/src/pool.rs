@@ -950,6 +950,21 @@ pub(crate) fn allocation_info(
     info
 }
 
+/// Whether small textures (top mip 64 KiB or less) are placed at multiples of
+/// 4 KiB (`D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT`) in their pool block where
+/// the host allows it (`VICTORY_POOL_SMALL=1`, off by default: 64 KiB steps
+/// otherwise).
+fn small_placement() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_POOL_SMALL").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("VICTORY_POOL_SMALL=1: small textures placed at 4 KiB steps");
+        }
+        on
+    })
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
@@ -957,13 +972,17 @@ pub(crate) unsafe fn texture_with_growth(
     grow: bool,
 ) -> Option<ID3D12Resource> {
     // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
+    // (the top mip is 64 KiB at most) and [`small_placement`] says so:
+    // 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = 0;
-    // SAFETY: plain queries.
+    d.Alignment = if small_placement() {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else {
+        0
+    };
     let mut info = allocation_info(device, d);
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = allocation_info(device, d);
     }
@@ -1070,6 +1089,19 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         assert!(pool.take(24080, 512, 1012, || Some(1)).is_some());
+    }
+
+    #[test]
+    fn small_4kib_steps_pack_and_coalesce() {
+        let mut r = Ranges::new(64 << 10);
+        for i in 0..16u64 {
+            assert_eq!(r.take(4096, 4096), Some(i * 4096));
+        }
+        assert_eq!(r.take(4096, 4096), None);
+        for i in 0..16u64 {
+            r.give(i * 4096, 4096);
+        }
+        assert!(r.whole(64 << 10));
     }
 
     #[test]

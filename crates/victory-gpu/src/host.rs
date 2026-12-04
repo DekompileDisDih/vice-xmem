@@ -184,9 +184,9 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const GENTLE_MS: u64 = 4_000;
-    const ACTIVE_MS: u64 = 2_000;
-    const URGENT_MS: u64 = 1_200;
+    const GENTLE_MS: u64 = 6_000;
+    const ACTIVE_MS: u64 = 2_500;
+    const URGENT_MS: u64 = 1_000;
     const GENTLE_CAP: u64 = 192 << 20;
     const ACTIVE_CAP: u64 = 384 << 20;
     const URGENT_CAP: u64 = 512 << 20;
@@ -196,9 +196,9 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     let share = |percent: u64| budget / 100 * percent;
     if used < share(80) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(86) {
+    } else if used < share(90) {
         (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
-    } else if used < share(92) {
+    } else if used < share(95) {
         (ACTIVE_MS, (used - share(78)).min(ACTIVE_CAP))
     } else {
         (URGENT_MS, (used - share(80)).min(URGENT_CAP))
@@ -827,6 +827,13 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+pub(crate) fn timestamp_frequency() -> u64 {
+    // SAFETY: `queue` is a live D3D12 command queue for the lifetime of `Host`.
+    host().map_or(0, |h| {
+        unsafe { h.queue.GetTimestampFrequency() }.unwrap_or(0)
+    })
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1323,6 +1330,8 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// Per-shader GPU timestamp/pipeline-statistics state (`VICTORY_CARD_RANK`).
+    rank: crate::cardrank::ListRank,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -2596,10 +2605,21 @@ mod relay_tests {
     }
 }
 
-/// The most host lists in the air before the flights are settled: their dynamic
-/// descriptor slots, upload memory and scratch chunks are held until then, and
-/// a frame's lists held all at once ran the slots out before (run 45).
-const LATE_MOST: usize = 256;
+/// The most host lists in the air before the flights are settled
+/// (`VICTORY_LATE_WAIT_LISTS`, default `512`, minimum `1`; `=256` was the
+/// value before, which barely held a single 210–250 list frame and stalled
+/// the submitting thread waiting on `lists in the air`). Dynamic descriptor
+/// slots comfortably hold two frames in flight.
+fn late_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+            .max(1)
+    })
+}
 
 struct PlacedFlight {
     number: u64,
@@ -2764,7 +2784,7 @@ struct Sent {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 4. the title blocks on a fence without an event;
-/// 5. the flights hold [`LATE_MOST`] host lists.
+/// 5. the flights hold [`late_most`] host lists.
 ///
 /// The present is none of them: the copy to the back buffer is sent as a
 /// flight of its own (`Host::execute_own`, a list of its own for each
@@ -3522,7 +3542,7 @@ fn late_threads() {
             fail(format_args!("no thread to reset the lists of submissions sent ahead: {e}"));
         }
         tracing::info!(
-            most = LATE_MOST,
+            most = late_most(),
             "submissions are sent to the card without a wait for each, and landed by a thread of its own"
         );
     });
@@ -3708,7 +3728,7 @@ fn late_line(frames: f64) {
         ms[WHY_READ],
         waits[WHY_RUN],
         ms[WHY_RUN],
-        LATE_MOST,
+        late_most(),
         waits[WHY_MOST],
         ms[WHY_MOST],
         waits[WHY_FENCE],
@@ -4138,6 +4158,7 @@ impl Host {
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
+                rank: crate::cardrank::ListRank::default(),
                 #[cfg(feature = "diagnostics")]
                 notes,
             })
@@ -4479,7 +4500,7 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -4488,7 +4509,8 @@ impl Host {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let limit = late_most();
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -5403,11 +5425,24 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.rank.close(&self.list);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
+        }
+    }
+
+    pub(crate) fn rank_mark(
+        &self,
+        key: usize,
+        kind: u8,
+        size: [u32; 3],
+        name: impl FnOnce() -> String,
+    ) {
+        if crate::cardrank::on() {
+            self.rank.mark(&self.list, key, kind, size, name);
         }
     }
 
@@ -5459,6 +5494,7 @@ impl HostList {
         let started = crate::clock::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        self.rank.reset();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states
@@ -8226,6 +8262,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::cardrank::presented();
         crate::texture::action_memory::line();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -8348,6 +8385,7 @@ impl Meter {
             if !five {
                 return;
             }
+            crate::cardrank::line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -10629,10 +10667,12 @@ mod batch {
         use super::vram_keep;
         let gib = 1 << 30;
         assert_eq!(vram_keep(100 * gib, 79 * gib).0, 600_000);
-        // Past 80%: gentle/active/urgent capped sweeps below the admission line.
-        assert_eq!(vram_keep(100 * gib, 82 * gib), (4_000, 192 << 20));
-        assert_eq!(vram_keep(100 * gib, 88 * gib), (2_000, 384 << 20));
-        assert_eq!(vram_keep(100 * gib, 95 * gib), (1_200, 512 << 20));
+        // Past 80%: eased 6 s below 90%, 2.5 s at 90–94%, 1 s at >= 95%.
+        assert_eq!(vram_keep(100 * gib, 82 * gib), (6_000, 192 << 20));
+        assert_eq!(vram_keep(100 * gib, 89 * gib), (6_000, 192 << 20));
+        assert_eq!(vram_keep(100 * gib, 90 * gib), (2_500, 384 << 20));
+        assert_eq!(vram_keep(100 * gib, 94 * gib), (2_500, 384 << 20));
+        assert_eq!(vram_keep(100 * gib, 95 * gib), (1_000, 512 << 20));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 
@@ -10646,16 +10686,15 @@ mod batch {
         };
         // Under 80 % of the card: kept for minutes, nothing goes back.
         assert_eq!(plan(79, 0, true), (600_000, 0, 600_000, u64::MAX));
-        // The card at 88 %, textures at 76 %: blocks go back as before, no
-        // texture goes for room.
-        assert_eq!(plan(88, 12, true), (2_000, 384 << 20, 2_000, 0));
-        // Textures at 82 %: room is made of what was idle 4 s, not 2.
-        assert_eq!(plan(88, 6, true), (2_000, 384 << 20, 4_000, 192 << 20));
+        // The card at 92 %, textures at 78 %: blocks go back, no texture goes for room.
+        assert_eq!(plan(92, 14, true), (2_500, 384 << 20, 2_500, 0));
+        // Textures at 86 %: room is made of what was idle 6 s, not 2.5 s.
+        assert_eq!(plan(92, 6, true), (2_500, 384 << 20, 6_000, 192 << 20));
         // No free space in blocks: the card's share and the textures' agree.
-        assert_eq!(plan(88, 0, true), (2_000, 384 << 20, 2_000, 384 << 20));
+        assert_eq!(plan(92, 0, true), (2_500, 384 << 20, 2_500, 384 << 20));
         // Admissions closed: by the card alone, free space or not.
-        assert_eq!(plan(88, 12, false), (2_000, 384 << 20, 2_000, 384 << 20));
-        assert_eq!(plan(95, 12, false), (1_200, 512 << 20, 1_200, 512 << 20));
+        assert_eq!(plan(92, 12, false), (2_500, 384 << 20, 2_500, 384 << 20));
+        assert_eq!(plan(95, 12, false), (1_000, 512 << 20, 1_000, 512 << 20));
         // Never sooner for room than for the card, whatever is asked.
         for used in 70..100 {
             for free in 0..30 {

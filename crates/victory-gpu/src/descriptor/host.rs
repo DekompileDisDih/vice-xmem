@@ -983,12 +983,6 @@ fn index_waiting(
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
-    /// Slots indexed by `(due_frame, slot_index)` so `all_due` and `census` only
-    /// visit due slots instead of scanning all ~30,000 queued slots every frame.
-    by_due: std::collections::BTreeSet<(u64, u32)>,
-    /// Counts per [`waiting_kind`] (`[never_looked, waiting_for_memory, partly_uploaded]`),
-    /// kept up to date on every insert/remove/edit so `census` is O(due).
-    kinds: [u64; 3],
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was

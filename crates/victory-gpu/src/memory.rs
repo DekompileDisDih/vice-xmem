@@ -164,7 +164,7 @@ fn fault_lookahead() -> bool {
 /// entry is the empty sentinel for out-of-range addresses.
 fn following_cell(page: u64) -> Option<u64> {
     let next = (page / CELL + 1) * CELL;
-    let stretch = STRETCH / PAGE;
+    let stretch = stretch_bytes() / PAGE;
     (next < u64::from(MEMORY_PAGES) - 1 && page / stretch == next / stretch).then_some(next)
 }
 

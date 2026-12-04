@@ -616,6 +616,10 @@ impl State {
     }
 }
 
+fn rank_name(p: &HostPipeline) -> String {
+    p.name.clone()
+}
+
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -4588,6 +4592,12 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
+        list.rank_mark(
+            p.pso.as_raw() as usize,
+            crate::cardrank::COMPUTE,
+            [x, y, z],
+            || rank_name(p),
+        );
         unsafe { list.list.Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         drop(_sample);
@@ -5290,6 +5300,7 @@ impl State {
                     if let Some(p) = self.draw_pipeline() {
                         self.tiled(list, p, false, false, None);
                     }
+                    self.rank_here(list, self.draw_pipeline(), [x.min(65_535), 1, 1]);
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
@@ -5575,6 +5586,7 @@ impl State {
             if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, false, None);
             }
+            self.rank_here(list, self.draw_pipeline(), self.viewport_size());
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
@@ -5683,6 +5695,7 @@ impl State {
             if let Some(p) = self.draw_pipeline() {
                 self.tiled(list, p, false, true, None);
             }
+            self.rank_here(list, self.draw_pipeline(), self.viewport_size());
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -5708,6 +5721,29 @@ impl State {
             Some(batch) => batch.wrote |= crate::waits::COMPUTE,
             batch => *batch = None,
         }
+    }
+
+    fn rank_here(&self, list: &HostList, p: Option<&HostPipeline>, size: [u32; 3]) {
+        if !crate::cardrank::on() {
+            return;
+        }
+        let Some(p) = p else {
+            return;
+        };
+        let kind = if p.compute {
+            crate::cardrank::COMPUTE
+        } else if p.mesh {
+            crate::cardrank::MESH
+        } else {
+            crate::cardrank::GRAPHICS
+        };
+        list.rank_mark(p.pso.as_raw() as usize, kind, size, || rank_name(p));
+    }
+
+    fn viewport_size(&self) -> [u32; 3] {
+        self.viewports
+            .first()
+            .map_or([0; 3], |v| [v.Width as u32, v.Height as u32, 0])
     }
 
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
@@ -6046,6 +6082,7 @@ impl State {
             kind == INDEXED,
             Some((kind, stride, max, arguments, count)),
         );
+        self.rank_here(list, Some(p), [0; 3]);
         unsafe {
             list.list.ExecuteIndirect(
                 &signature,
