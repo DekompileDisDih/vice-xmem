@@ -514,36 +514,12 @@ fn resolve_unique_exit(p: &Program, body: &HashSet<usize>, exits: &HashSet<usize
     None
 }
 
-/// Returns `true` if `inst` is a pure `+1` integer increment (`v_add_nc_u32(target, 1)`
-/// or `v_add_nc_u32(1, target)`) with no other non-constant inputs.
-fn is_inc_of(inst: &Inst, target: Value) -> bool {
-    if !inst.name().starts_with("v_add_nc_u32") {
-        return false;
-    }
-    let Fields::Valu(val) = &inst.fields else {
-        return false;
-    };
-    if val.src.len() < 2 {
-        return false;
-    }
-    let is_one = |op: Operand| match op {
-        Operand::Literal(1) => true,
-        Operand::Const(c) => crate::resource::inline(c) == Some(1),
-        _ => false,
-    };
-    let reads_target = |op: Operand| match op {
-        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)) == Some(target),
-        _ => false,
-    };
-    (reads_target(val.src[0]) && is_one(val.src[1]))
-        || (reads_target(val.src[1]) && is_one(val.src[0]))
-}
-
 /// Checks whether a live-out `v` is a pure software BVH traversal step counter:
-/// every instruction reaching `v` inside `body` is a `phi`, `v_mov`, `v_cndmask`,
-/// or `v_add_nc_u32(x, 1)` (with at least one `+1` increment and at most one
-/// outside-body initial value). Any non-`+1` add (e.g. a real accumulator)
-/// returns `false`.
+/// every instruction reaching `v` inside `body` is a `phi`, `v_mov`/`s_mov`,
+/// `v_cndmask`/`s_cselect`, or `+1` increment (`v_add_nc_u32`, `s_add_i32`,
+/// `s_add_u32`, `s_addk_i32`) with at least one `+1` increment and at most one
+/// outside-body initial value. Any non-`+1` add (e.g. a real accumulator or
+/// stack pointer) returns `false`.
 fn is_step_counter(
     p: &Program,
     _header: usize,
@@ -558,9 +534,9 @@ fn is_step_counter(
         Operand::Const(c) => crate::resource::inline(c) == Some(1),
         _ => false,
     };
-    let is_zero = |op: Operand| match op {
-        Operand::Literal(0) => true,
-        Operand::Const(c) => crate::resource::inline(c) == Some(0),
+    let is_zero_or_one = |op: Operand| match op {
+        Operand::Literal(0 | 1) => true,
+        Operand::Const(c) => matches!(crate::resource::inline(c), Some(0 | 1)),
         _ => false,
     };
     let mut stack = vec![v];
@@ -600,11 +576,13 @@ fn is_step_counter(
                     let next = if is_one(val.src[1]) {
                         match val.src[0] {
                             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
                             _ => None,
                         }
                     } else if is_one(val.src[0]) {
                         match val.src[1] {
                             Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
                             _ => None,
                         }
                     } else {
@@ -615,12 +593,45 @@ fn is_step_counter(
                     };
                     saw_inc = true;
                     stack.push(nv);
+                } else if (nm.starts_with("s_add_i32") || nm.starts_with("s_add_u32"))
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && src.len() >= 2
+                {
+                    let next = if is_one(src[1]) {
+                        match src[0] {
+                            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+                            _ => None,
+                        }
+                    } else if is_one(src[0]) {
+                        match src[1] {
+                            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(nv) = next else {
+                        return false;
+                    };
+                    saw_inc = true;
+                    stack.push(nv);
+                } else if nm.starts_with("s_addk_i32")
+                    && let Fields::Sop { src, imm, .. } = &inst.fields
+                    && *imm == Some(1)
+                    && let Some(Operand::Scalar { code, .. }) = src.first().copied()
+                    && code < 106
+                {
+                    let Some(nv) = inst.read(Reg::S(code)) else {
+                        return false;
+                    };
+                    saw_inc = true;
+                    stack.push(nv);
                 } else if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
                     && let Fields::Valu(val) = &inst.fields
                 {
                     let tn = if nm.starts_with("v_cndmask") { 2 } else { 1 };
                     for op in val.src.iter().take(tn).copied() {
-                        if is_zero(op) {
+                        if is_zero_or_one(op) {
                             continue;
                         }
                         match op {
@@ -630,6 +641,24 @@ fn is_step_counter(
                                 };
                                 stack.push(r);
                             }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                let Some(r) = inst.read(Reg::S(code)) else {
+                                    return false;
+                                };
+                                stack.push(r);
+                            }
+                            _ => return false,
+                        }
+                    }
+                } else if (nm.starts_with("s_mov_b32") || nm.starts_with("s_cselect_b32"))
+                    && let Fields::Sop { src, .. } = &inst.fields
+                {
+                    let tn = if nm.starts_with("s_cselect") { 2 } else { 1 };
+                    for op in src.iter().take(tn).copied() {
+                        if is_zero_or_one(op) {
+                            continue;
+                        }
+                        match op {
                             Operand::Scalar { code, .. } if code < 106 => {
                                 let Some(r) = inst.read(Reg::S(code)) else {
                                     return false;
@@ -725,6 +754,184 @@ fn trace_readlane_source(
         }
     }
     found
+}
+
+/// Extracts `(exec_before, mask, taken, not_taken)` if block `b` ends with
+/// `s_and_saveexec_b32`/`s_and_saveexec_b64` followed by `s_cbranch_execz`.
+/// `exec_before` is `[exec_lo, exec_hi]` (`exec_hi = None` for wave32) and
+/// `mask` is `[mask_lo, mask_hi]`.
+fn saveexec_branch_info(
+    p: &Program,
+    b: usize,
+) -> Option<([Option<Value>; 2], [Option<Value>; 2], usize, usize)> {
+    let blk = &p.blocks[b];
+    if !blk.insts.last().is_some_and(|ins| ins.name() == "s_cbranch_execz") {
+        return None;
+    }
+    let crate::ir::Exit::Branch { taken, not_taken } = blk.exit else {
+        return None;
+    };
+    let ins = blk
+        .insts
+        .iter()
+        .rev()
+        .find(|ins| ins.writes.iter().any(|&(wr, _)| wr == Reg::S(126)))?;
+    let is_64 = match ins.name() {
+        "s_and_saveexec_b32" => false,
+        "s_and_saveexec_b64" => true,
+        _ => return None,
+    };
+    let Fields::Sop { src, .. } = &ins.fields else {
+        return None;
+    };
+    let Operand::Scalar { code, .. } = *src.first()? else {
+        return None;
+    };
+    if code >= 106 {
+        return None;
+    }
+    let exec_lo = ins.read(Reg::S(126))?;
+    let mask_lo = ins.read(Reg::S(code))?;
+    let (exec_hi, mask_hi) = if is_64 {
+        (Some(ins.read(Reg::S(127))?), Some(ins.read(Reg::S(code + 1))?))
+    } else {
+        (None, None)
+    };
+    Some(([Some(exec_lo), exec_hi], [Some(mask_lo), mask_hi], taken, not_taken))
+}
+
+/// Traces a single 32-bit EXEC/saved-EXEC SSA value through `s_mov_b32`/`s_mov_b64`,
+/// the saved-EXEC destination of `s_*_saveexec_b*`, and trivial single-root `phi`s.
+fn exec_word_root(
+    p: &Program,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    mut v: Value,
+) -> Value {
+    for _ in 0..24 {
+        let Some(&(b, idx)) = def_inst.get(&v) else {
+            break;
+        };
+        match idx {
+            None => {
+                let Some(ph) = p.blocks[b].phis.iter().find(|ph| ph.value == v) else {
+                    break;
+                };
+                // Unwrap trivial phis whose non-self args all match.
+                let mut uniq: Option<Value> = None;
+                let mut ok = true;
+                for &a in &ph.args {
+                    if a == v {
+                        continue;
+                    }
+                    match uniq {
+                        None => uniq = Some(a),
+                        Some(u) if u == a => {}
+                        Some(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && let Some(u) = uniq {
+                    v = u;
+                } else {
+                    break;
+                }
+            }
+            Some(i) => {
+                let inst = &p.blocks[b].insts[i];
+                let nm = inst.name();
+                if matches!(nm, "s_mov_b32" | "s_mov_b64")
+                    && let Fields::Sop { dst, src, .. } = &inst.fields
+                    && let (Some(Operand::Scalar { code: dc, .. }), Some(Operand::Scalar { code: sc, .. })) =
+                        (dst.as_ref(), src.first())
+                {
+                    let word_off = inst
+                        .writes
+                        .iter()
+                        .find_map(|&(r, w)| match r {
+                            Reg::S(rc) if w == v => Some(rc.saturating_sub(*dc)),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if let Some(prev) = inst.read(Reg::S(sc + word_off)) {
+                        v = prev;
+                        continue;
+                    }
+                } else if nm.contains("_saveexec_")
+                    && let Fields::Sop { dst: Some(Operand::Scalar { code: dc, .. }), .. } = &inst.fields
+                {
+                    // Writing to the saved-EXEC destination (not S(126|127)) copies old EXEC.
+                    if let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                        Reg::S(rc) if w == v && !matches!(rc, 126 | 127) => {
+                            Some(rc.saturating_sub(*dc))
+                        }
+                        _ => None,
+                    }) && let Some(prev) = inst.read(Reg::S(126 + word_off))
+                    {
+                        v = prev;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    v
+}
+
+/// Returns `true` if `exec_b` is guaranteed to be a bitwise subset of `exec_a`
+/// (either equal roots, or `exec_b` is narrowed from `exec_a` via `s_and_saveexec`/`s_and`).
+fn exec_word_subset_of(
+    p: &Program,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    exec_b: Value,
+    exec_a: Value,
+) -> bool {
+    let target = exec_word_root(p, def_inst, exec_a);
+    let mut cur = exec_word_root(p, def_inst, exec_b);
+    for _ in 0..8 {
+        if cur == target {
+            return true;
+        }
+        let Some(&(b, Some(i))) = def_inst.get(&cur) else {
+            return false;
+        };
+        let inst = &p.blocks[b].insts[i];
+        let nm = inst.name();
+        if matches!(nm, "s_and_saveexec_b32" | "s_and_saveexec_b64")
+            && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
+                _ => None,
+            })
+            && let Some(prev) = inst.read(Reg::S(126 + word_off))
+        {
+            cur = exec_word_root(p, def_inst, prev);
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Returns `true` if `[exec_b_lo, exec_b_hi]` is a bitwise subset of `[exec_a_lo, exec_a_hi]`.
+fn exec_subset_of(
+    p: &Program,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    exec_b: [Option<Value>; 2],
+    exec_a: [Option<Value>; 2],
+) -> bool {
+    let (Some(bl), Some(al)) = (exec_b[0], exec_a[0]) else {
+        return false;
+    };
+    if !exec_word_subset_of(p, def_inst, bl, al) {
+        return false;
+    }
+    match (exec_b[1], exec_a[1]) {
+        (None, None) => true,
+        (Some(bh), Some(ah)) => exec_word_subset_of(p, def_inst, bh, ah),
+        _ => false,
+    }
 }
 
 /// If `v` is only threaded through `phi`s / `v_mov_b32` / `s_mov_b32` /
@@ -2621,18 +2828,37 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         // and separately track reads in `active_blocks` (`real_live_active`).
         let mut live_out: Vec<Value> = Vec::new();
         let mut live_seen: HashSet<Value> = HashSet::new();
-        let mut outside_phis: HashMap<Value, &[Value]> = HashMap::new();
+        let mut outside_phis: HashMap<Value, (usize, &[Value])> = HashMap::new();
         let mut live_work: Vec<(Value, &'static str)> = Vec::new();
         let mut live_visited: HashSet<Value> = HashSet::new();
-        let mut active_work: Vec<(Value, (usize, &'static str))> = Vec::new();
-        let mut active_visited: HashSet<Value> = HashSet::new();
+        type ExecGuard = ([Option<Value>; 2], [Option<Value>; 2]);
+        let mut active_work: Vec<(Value, (usize, &'static str), Option<ExecGuard>)> = Vec::new();
+        let mut active_visited: HashSet<(Value, Option<ExecGuard>)> = HashSet::new();
+        let block_guard = |start: usize| -> Option<ExecGuard> {
+            let mut cur = start;
+            for _ in 0..8 {
+                let preds = &p.blocks[cur].preds;
+                if preds.len() != 1 {
+                    return None;
+                }
+                let pred = preds[0];
+                if let Some((exec_b, mask_b, _, not_taken)) = saveexec_branch_info(p, pred)
+                    && not_taken == cur
+                {
+                    return Some((exec_b, mask_b));
+                }
+                cur = pred;
+            }
+            None
+        };
         for (b, block) in p.blocks.iter().enumerate() {
             if body.contains(&b) {
                 continue;
             }
             let in_active = active_blocks.contains(&b);
+            let b_guard = if in_active { block_guard(b) } else { None };
             for phi in &block.phis {
-                outside_phis.insert(phi.value, &phi.args);
+                outside_phis.insert(phi.value, (b, &phi.args));
                 for &arg in &phi.args {
                     if def_block.get(&arg).is_some_and(|db| body.contains(db))
                         && live_seen.insert(arg)
@@ -2673,8 +2899,8 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         if live_visited.insert(r) {
                             live_work.push((r, inst.name()));
                         }
-                        if in_active && active_visited.insert(r) {
-                            active_work.push((r, (b, inst.name())));
+                        if in_active && active_visited.insert((r, b_guard)) {
+                            active_work.push((r, (b, inst.name()), b_guard));
                         }
                     }
                     if def_block.get(&r).is_some_and(|db| body.contains(db))
@@ -2689,7 +2915,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         while let Some((v, user)) = live_work.pop() {
             if def_block.get(&v).is_some_and(|db| body.contains(db)) {
                 real_live.entry(v).or_insert(user);
-            } else if let Some(&args) = outside_phis.get(&v) {
+            } else if let Some(&(_, args)) = outside_phis.get(&v) {
                 for &a in args {
                     if live_visited.insert(a) {
                         live_work.push((a, user));
@@ -2698,13 +2924,27 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             }
         }
         let mut real_live_active: HashMap<Value, (usize, &'static str)> = HashMap::new();
-        while let Some((v, user)) = active_work.pop() {
+        while let Some((v, user, guard)) = active_work.pop() {
             if def_block.get(&v).is_some_and(|db| body.contains(db)) {
                 real_live_active.entry(v).or_insert(user);
-            } else if let Some(&args) = outside_phis.get(&v) {
-                for &a in args {
-                    if active_visited.insert(a) {
-                        active_work.push((a, user));
+            } else if let Some(&(b_phi, args)) = outside_phis.get(&v) {
+                let preds = &p.blocks[b_phi].preds;
+                for (pi, &a) in args.iter().enumerate() {
+                    // Correlated `s_and_saveexec` pruning: if the use is guarded by
+                    // `exec_b & mask_b != 0` and this phi edge is the `execz` skip edge
+                    // of `exec_a & mask_a == 0` with `mask_a == mask_b` and `exec_b ⊆ exec_a`,
+                    // this phi edge is dynamically infeasible whenever the use executes.
+                    if let Some((exec_b, mask_b)) = guard
+                        && let Some(&pred) = preds.get(pi)
+                        && let Some((exec_a, mask_a, taken, _)) = saveexec_branch_info(p, pred)
+                        && taken == b_phi
+                        && mask_a == mask_b
+                        && exec_subset_of(p, &def_inst, exec_b, exec_a)
+                    {
+                        continue;
+                    }
+                    if active_visited.insert((a, guard)) {
+                        active_work.push((a, user, guard));
                     }
                 }
             }
@@ -3039,6 +3279,26 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         .get(&v)
                         .map(|(ub, un)| format!("b{ub}:{un}"))
                         .unwrap_or_else(|| real_live.get(&v).copied().unwrap_or("?").to_string());
+                    if hw_bvh_diag() {
+                        let reg = match def_inst.get(&v) {
+                            Some(&(db, None)) => p.blocks[db]
+                                .phis
+                                .iter()
+                                .find(|ph| ph.value == v)
+                                .map(|ph| format!("{:?}", ph.reg))
+                                .unwrap_or_else(|| "?".into()),
+                            Some(&(db, Some(di))) => p.blocks[db].insts[di]
+                                .writes
+                                .iter()
+                                .find(|&&(_, w)| w == v)
+                                .map(|&(r, _)| format!("{r:?}"))
+                                .unwrap_or_else(|| "?".into()),
+                            None => "?".into(),
+                        };
+                        eprintln!(
+                            "hw_bvh_diag:   bad_out header={header} exit={exit} v={v:?} reg={reg} desc={desc}@{user}"
+                        );
+                    }
                     bad_out = Some(format!("{desc}@{user}"));
                     if !hw_bvh_diag() {
                         break;
