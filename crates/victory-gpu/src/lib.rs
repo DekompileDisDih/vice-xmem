@@ -156,7 +156,7 @@ pub(crate) fn two(x: f64) -> f64 {
 #[cfg(windows)]
 pub use inplace::{
     page_shown_at, title_memory_freeing, title_memory_section, title_memory_section_gone,
-    title_memory_view,
+    title_memory_view, title_memory_views,
 };
 #[cfg(windows)]
 pub use host::settle_pending_unmaps;

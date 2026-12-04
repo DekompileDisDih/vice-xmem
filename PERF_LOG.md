@@ -101,3 +101,12 @@
   - **Medium scenes (`7.2k–8.2k` draws):** **`16.65 – 17.61 FPS`** (`56.8–60.0 ms`, `89–93%` GPU busy, steady-state `prel_take = 0.21 ms`).
   - **Dense city streaming (`9.4k–12.5k` draws, `16–25 MB/frame` textures):** **`11.86 – 13.28 FPS`** (`75.3–84.3 ms`), **100% CPU-bound on `victory-submit`** (`sender busy_ms = 76–81 ms`, GPU idle `13–29 ms/frame`, `busy_percent = 71.7–82.6%`).
   - **Next bottlenecks on `victory-submit`:** `map_ms = 26–47 ms` (`map_drain_ms = 15–30 ms` + `map_bind_ms = 6–22 ms`) and `def_prel = 14–36 ms` (`prel_take = 12–24 ms` + `prel_rec = 6–14 ms`).
+
+### 2026-12-04 — Frame-Scoped Prelude Allocator + Batched `title_memory_views` + `VICTORY_MAP_GROUP=512`
+- **Changes:** Upgraded `VICTORY_SHARED_PRELUDE_ALLOC=1` to 1 prelude `ID3D12CommandAllocator` per *frame* (retired at `present_planes`) with zero-wait `PRELUDE_LIST_POOL` reuse; added batched `inplace::title_memory_views` in `bind.rs`; added `VICTORY_MAP_GROUP` (tested at `512`).
+- **Extensive Playtest (`20,628` log lines, `107` gameplay windows, `0` errors):**
+  - **`prel_take`:** `12.5–23.9 ms` → **`0.40 ms` median** (`5.59 ms` p95) — **30–60× faster**.
+  - **`def_prel`:** `14.2–35.9 ms` → **`7.03 ms` median** (`13.58 ms` p95) — **`-15 to -22 ms/frame`**.
+  - **`map_bind_ms`:** `6–22 ms` → **`4.97 ms` median** (`17.73 ms` p95).
+  - **Real FPS:** `13.02` median (`76.84 ms`, `8.1k` med / `10.8k` max draws, `15.9 MB/frame` med textures), **`29.62 FPS` peak** (`33.76 ms`, `99.16%` GPU busy).
+  - **Remaining bottlenecks:** `map_drain_ms = 23.56 ms` med (`39.31 ms` p95, `am_stall = 0.80/frame`) + `prep_ms = 22.45 ms` med + `land_ms = 6.22 ms` med (`18.14 ms` p95), leaving GPU idle `11.46 ms` med (`84.95%` busy). Also `hw_bvh` hit `2560 MiB` cap at `1,578` BLASes (2-geom `opaque_split` prebuild sizing ~1.7× larger), raising `missed` to `163–344` after driving across neighborhoods.

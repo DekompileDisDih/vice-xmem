@@ -1129,8 +1129,9 @@ fn apply_planned(planned: &[(usize, Option<Slice>)], found: bool) -> bool {
         let mut physical = physical();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
+        let group_max = map_group_max();
         for (to, slice) in &planned[at..] {
-            if ops.len() == GROUP || !touched.insert(*to) {
+            if ops.len() == group_max || !touched.insert(*to) {
                 break;
             }
             ops.push(Op::new(*to, slice.clone()));
@@ -1224,8 +1225,21 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> victory_gpu::resource:
     })
 }
 
-/// Pages changed under the locks at once.
+/// Default pages changed under the locks at once (`VICTORY_MAP_GROUP`,
+/// default `64`, minimum `1`; larger values batch contiguous page-mapping runs
+/// into fewer `um::lazy::bind` and `title_memory_remapping` calls).
 const GROUP: usize = 64;
+
+fn map_group_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_MAP_GROUP")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(GROUP)
+            .max(1)
+    })
+}
 
 /// A page of address space to unmap and, with a slice, map anew.
 struct Op {

@@ -56,15 +56,12 @@ fn run(physical: &mut Physical, ops: &[Op], mode: Mode) -> bool {
         physical.views.insert(op.at, s.clone());
     }
     victory_gpu::title_memory_remapped(base, len);
-    for op in ops {
-        let s = op.slice.as_ref().unwrap();
-        victory_gpu::title_memory_view(
-            op.at,
-            PAGE,
-            s.section.handle as usize,
-            (s.index * PAGE) as u64,
-        );
-    }
+    victory_gpu::title_memory_views(
+        base,
+        ops.len(),
+        first.section.handle as usize,
+        (first.index * PAGE) as u64,
+    );
     static CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let pages = CALLS[0].fetch_add(ops.len() as u64, Ordering::Relaxed) + ops.len() as u64;
     if mode == Mode::Replace {

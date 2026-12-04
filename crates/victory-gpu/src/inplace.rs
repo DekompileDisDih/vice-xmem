@@ -296,6 +296,37 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::views_mapped(section, offset, len);
 }
 
+/// Batched form of [`title_memory_view`] for a contiguous run of `pages` 64 KiB
+/// pages starting at `at` backed by `section` from `offset`: inserts per-page
+/// view entries (matching [`views_gone`]) under one lock and runs
+/// [`crate::watch::views_mapped`] once for the entire run.
+pub fn title_memory_views(at: usize, pages: usize, section: usize, offset: u64) {
+    if pages == 0 {
+        return;
+    }
+    let len = pages * K64;
+    {
+        let mut v = views_mut();
+        v.generation.entry(section).or_insert_with(next_version);
+        v.extend(at, at + len, section, offset);
+        for k in 0..pages {
+            let page_at = at + k * K64;
+            let page_off = offset + (k * K64) as u64;
+            v.views.insert(page_at, (K64, section, page_off));
+            let page = v.pages.entry((section, page_off)).or_default();
+            page.remapped();
+            if *page.version.get_mut() != 0 {
+                OBSERVED.set(page_at / K64);
+            }
+            let shown = &mut page.shown;
+            shown.push(page_at);
+            let twice = shown.len() == 2;
+            v.pages_twice += usize::from(twice);
+        }
+    }
+    crate::watch::views_mapped(section, offset, len);
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).

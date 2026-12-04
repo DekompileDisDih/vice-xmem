@@ -1565,9 +1565,10 @@ mod keep_tests {
 const PRELUDE_POOL_IDLE_MS: u64 = 30000;
 
 /// Share a single `ID3D12CommandAllocator` across all prelude command lists in
-/// the same submission (`VICTORY_SHARED_PRELUDE_ALLOC=1`, off by default),
-/// resetting one allocator per submission instead of one per prelude list
-/// (~80–100 `vkResetCommandPool` calls/frame in `vkd3d-proton`).
+/// the same frame (`VICTORY_SHARED_PRELUDE_ALLOC=1`, off by default),
+/// resetting one allocator per frame instead of one per prelude list
+/// (~80–100 `vkResetCommandPool` calls/frame in `vkd3d-proton`) and reusing
+/// closed prelude command lists immediately after `ExecuteCommandLists`.
 fn shared_prelude_alloc() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1581,64 +1582,92 @@ struct PooledAlloc {
     sent: u64,
 }
 
-struct PooledList {
-    list: ID3D12GraphicsCommandList,
-    fence: u64,
-}
-
 static PRELUDE_ALLOC_POOL: Mutex<Vec<PooledAlloc>> = Mutex::new(Vec::new());
-static PRELUDE_LIST_POOL: Mutex<Vec<PooledList>> = Mutex::new(Vec::new());
+static FRAME_PRELUDE_ALLOC: Mutex<Option<PooledAlloc>> = Mutex::new(None);
+static PRELUDE_LIST_POOL: Mutex<Vec<ID3D12GraphicsCommandList>> = Mutex::new(Vec::new());
+
+fn retire_frame_prelude_alloc(host: &Host) {
+    if !shared_prelude_alloc() {
+        return;
+    }
+    let Some(mut alloc) = FRAME_PRELUDE_ALLOC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    else {
+        return;
+    };
+    let fence = *host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: valid D3D12 fence.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let now = now_ms();
+    alloc.fence = fence;
+    alloc.sent = now;
+    let gone: Vec<PooledAlloc> = {
+        let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let n = pool
+            .iter()
+            .take_while(|p| {
+                p.fence <= completed && now.saturating_sub(p.sent) > PRELUDE_POOL_IDLE_MS
+            })
+            .count();
+        let gone = pool.drain(..n).collect();
+        pool.push(alloc);
+        gone
+    };
+    drop(gone);
+}
 
 #[derive(Default)]
 struct SharedPreludeBatch {
-    alloc: Option<PooledAlloc>,
-    lists: Vec<PooledList>,
-    completed: Option<u64>,
+    lists: Vec<ID3D12GraphicsCommandList>,
 }
 
 impl SharedPreludeBatch {
-    fn take(&mut self, host: &Host) -> Option<(&ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
-        let completed = *self
-            .completed
-            .get_or_insert_with(|| unsafe { host.fence.GetCompletedValue() });
-        if self.alloc.is_none() {
-            let taken_alloc = {
-                let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-                pool.iter()
-                    .rposition(|p| p.fence <= completed)
-                    .map(|at| pool.remove(at))
-            };
-            let alloc = if let Some(mut a) = taken_alloc {
-                if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false)
-                    && let Err(e) = unsafe { a.allocator.0.Reset() }
-                {
-                    fail(format_args!(
-                        "a shared prelude allocator did not reset ({e})"
-                    ));
-                }
-                a
-            } else {
-                // SAFETY: valid D3D12 device.
-                let raw: ID3D12CommandAllocator = unsafe {
-                    host.device
-                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                }
-                .ok()?;
-                PooledAlloc {
-                    allocator: (raw, now_ms()),
-                    fence: 0,
-                    sent: 0,
-                }
-            };
-            self.alloc = Some(alloc);
-        }
-        let alloc_ref = &self.alloc.as_ref()?.allocator.0;
-        let taken_list = {
-            let mut pool = PRELUDE_LIST_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.iter()
-                .rposition(|p| p.fence <= completed)
-                .map(|at| pool.remove(at).list)
+    fn take(&mut self, host: &Host) -> Option<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        let alloc_handle = {
+            let mut active = FRAME_PRELUDE_ALLOC
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if active.is_none() {
+                // SAFETY: valid D3D12 fence.
+                let completed = unsafe { host.fence.GetCompletedValue() };
+                let taken_alloc = {
+                    let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.iter()
+                        .rposition(|p| p.fence <= completed)
+                        .map(|at| pool.remove(at))
+                };
+                let alloc = if let Some(mut a) = taken_alloc {
+                    if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false)
+                        && let Err(e) = unsafe { a.allocator.0.Reset() }
+                    {
+                        fail(format_args!(
+                            "a shared prelude allocator did not reset ({e})"
+                        ));
+                    }
+                    a
+                } else {
+                    // SAFETY: valid D3D12 device.
+                    let raw: ID3D12CommandAllocator = unsafe {
+                        host.device
+                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    }
+                    .ok()?;
+                    PooledAlloc {
+                        allocator: (raw, now_ms()),
+                        fence: 0,
+                        sent: 0,
+                    }
+                };
+                *active = Some(alloc);
+            }
+            active.as_ref()?.allocator.0.clone()
         };
+        let taken_list = PRELUDE_LIST_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
         let list = if let Some(l) = taken_list {
             l
         } else {
@@ -1647,7 +1676,7 @@ impl SharedPreludeBatch {
                 host.device.CreateCommandList(
                     0,
                     D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    alloc_ref,
+                    &alloc_handle,
                     None,
                 )
             }
@@ -1656,35 +1685,19 @@ impl SharedPreludeBatch {
             unsafe { l.Close() }.ok()?;
             l
         };
-        Some((alloc_ref, list))
+        Some((alloc_handle, list))
     }
 
     fn push(&mut self, list: ID3D12GraphicsCommandList) {
-        self.lists.push(PooledList { list, fence: 0 });
+        self.lists.push(list);
     }
 
-    fn sent(self, fence: u64, completed: u64) {
-        if let Some(mut alloc) = self.alloc {
-            let now = now_ms();
-            alloc.fence = fence;
-            alloc.sent = now;
-            let gone: Vec<PooledAlloc> = {
-                let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let n = pool
-                    .iter()
-                    .take_while(|p| {
-                        p.fence <= completed && now.saturating_sub(p.sent) > PRELUDE_POOL_IDLE_MS
-                    })
-                    .count();
-                let gone = pool.drain(..n).collect();
-                pool.push(alloc);
-                gone
-            };
-            drop(gone);
-        }
+    fn sent(self, _fence: u64, _completed: u64) {
         if !self.lists.is_empty() {
-            let mut pool = PRELUDE_LIST_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.extend(self.lists.into_iter().map(|p| PooledList { fence, ..p }));
+            PRELUDE_LIST_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(self.lists);
         }
     }
 }
@@ -6287,7 +6300,7 @@ impl HostList {
                 fail(format_args!("no host list for a shared state prelude"));
             };
             PRELUDE_US[1].fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
-            if let Err(e) = record(alloc, &list) {
+            if let Err(e) = record(&alloc, &list) {
                 fail(format_args!("a host state prelude did not record ({e})"));
             }
             let out = list.cast().ok();
@@ -8822,6 +8835,7 @@ impl Host {
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
     ) -> Option<bool> {
+        retire_frame_prelude_alloc(self);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let planes = overlay.and_then(|(over, over_state)| {
