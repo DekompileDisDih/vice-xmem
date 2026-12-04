@@ -3636,6 +3636,14 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 
+/// Offload landed command-list recycling (`land()`) solely to `late_helper`
+/// instead of also running it synchronously on `victory-submit`
+/// (`VICTORY_ASYNC_LAND=1`, off by default).
+fn async_land() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_LAND").is_some_and(|v| v == "1"))
+}
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -4657,8 +4665,10 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if !async_land() {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         SUBMIT_SPLIT_US[4].fetch_add(t_land.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 

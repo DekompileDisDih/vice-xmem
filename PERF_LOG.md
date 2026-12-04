@@ -110,3 +110,8 @@
   - **`map_bind_ms`:** `6–22 ms` → **`4.97 ms` median** (`17.73 ms` p95).
   - **Real FPS:** `13.02` median (`76.84 ms`, `8.1k` med / `10.8k` max draws, `15.9 MB/frame` med textures), **`29.62 FPS` peak** (`33.76 ms`, `99.16%` GPU busy).
   - **Remaining bottlenecks:** `map_drain_ms = 23.56 ms` med (`39.31 ms` p95, `am_stall = 0.80/frame`) + `prep_ms = 22.45 ms` med + `land_ms = 6.22 ms` med (`18.14 ms` p95), leaving GPU idle `11.46 ms` med (`84.95%` busy). Also `hw_bvh` hit `2560 MiB` cap at `1,578` BLASes (2-geom `opaque_split` prebuild sizing ~1.7× larger), raising `missed` to `163–344` after driving across neighborhoods.
+
+### 2026-12-04 — `VICTORY_ASYNC_LAND=1` (Verified Win) & FIFO BLAS Slab Recycle (Reverted)
+- **`VICTORY_ASYNC_LAND=1` (`host.rs`):** Skips redundant synchronous `land()` on `victory-submit` (letting `late_helper` recycle landed command lists off-thread).
+  - **Results (`18,692` log lines, `63` gameplay windows, `0` errors):** `land_ms` dropped **`6.22 ms` → `0.73 ms` median** (`18.14 ms` → `3.84 ms` p95), `sender busy_ms` p95 dropped **`90.65 ms` → `81.69 ms`**, peak real FPS hit **`33.38 FPS`** (`29.96 ms`, `99.96%` GPU busy), heavy streaming median `12.34 FPS` (`21 MB/frame` textures, `map_ms = 33.8 ms`, `prep_ms = 24.6 ms`).
+- **FIFO BLAS slab recycling (Reverted):** Retiring/reusing 64 MiB BLAS slabs while secondary cached TLASes (`self.tlases`) still held pointers into the old slab triggered `0x887A0005` device removal even with a 128-tick grace period. Reverted cleanly.
