@@ -2777,7 +2777,22 @@ impl State {
                 }
                 continue;
             }
-            if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
+            // Copy tables containing UAVs into the aside ring at record time
+            // (`VICTORY_SNAPSHOT_UAV_TABLES=1`, opt-in, off by default) so the
+            // title rewriting its slots for the next frame cannot redirect
+            // culling UAV writes into the wrong buffer or null.
+            let uav_snapshot = group.has_uav
+                && group.indexed.is_empty()
+                && group.max_dword / 8 < 256
+                && {
+                    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    *ON.get_or_init(|| {
+                        std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_some_and(|v| v == "1")
+                    })
+                };
+            if uav_snapshot
+                || crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table")
+            {
                 if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
                     made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
                     continue;

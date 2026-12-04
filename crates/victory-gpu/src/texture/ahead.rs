@@ -47,13 +47,16 @@ pub(crate) struct Job {
 
 impl Job {
     /// Calls `f` when the copy has run: now if it has.
+    /// Calls `f` when the copy has run: now if it has (never if aborted/unstaged).
     pub(crate) fn then(&self, f: impl FnOnce() + Send + 'static) {
         let mut then = self.then.lock().unwrap_or_else(|e| e.into_inner());
         match then.as_mut() {
             Some(then) => then.push(Box::new(f)),
             None => {
                 drop(then);
-                f();
+                if self.copy.ahead.load(std::sync::atomic::Ordering::Acquire) == DONE {
+                    f();
+                }
             }
         }
     }
@@ -262,18 +265,30 @@ impl Worker {
                     jobs.push(job);
                 }
             }
-            value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            for job in &jobs {
+                job.staging.refresh();
             }
-            finish(jobs);
+            let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
+                .into_iter()
+                .partition(|job| job.staging.staged.load(std::sync::atomic::Ordering::Acquire));
+            if !unstaged.is_empty() {
+                abort_jobs(unstaged);
+            }
+            if staged.is_empty() {
+                continue;
+            }
+            value += 1;
+            match self.copy(&staged, value) {
+                Ok(()) => finish(staged),
+                Err(e) => {
+                    tracing::warn!(error = %e, textures = staged.len(), fence = value, "uploads ahead did not run");
+                    abort_jobs(staged);
+                }
+            }
         }
     }
 
     fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        for job in jobs {
-            job.staging.refresh();
-        }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
         unsafe {
@@ -335,13 +350,31 @@ impl Job {
     }
 }
 
+/// Drops failed or unstaged background upload jobs without publishing
+/// unuploaded/recycled staging memory, and re-queues their slots.
+fn abort_jobs(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.copy.ahead.store(NONE, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        crate::descriptor::host::levels_changed_after(job.staging.memory as u64);
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        LANDED.notify_all();
+    }
+    for job in &jobs {
+        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
+        job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         if super::ledger::on() {
             super::ledger::filled(&job.staging);
         }

@@ -25,24 +25,19 @@ Our core philosophy is **porting, not emulating**: replace software page-directo
 
 Every major performance change should move the codebase toward these four pillars (all gated behind opt-in `VICTORY_*` switches until verified):
 
-1. **Pillar 1 — Fast RDNA 4 RT Traversal: Hardware RayQuery (`HW_BVH=1`) + Waterfall-Free SW-BVH (`intersect.rs`, `rt_lift.rs`, `hw_bvh.rs`, `memory.rs`)**
-   - *SW-BVH Problem:* Even with `VICTORY_BVH_IN_PLACE=1`, `memory.rs` slices unified memory into `182 × 128 MiB` stretches and `lower.rs::memory` emits `NonUniformResourceIndex` (`non_uniform = true`) on every `rawBufferLoad`, forcing RDNA 4 Wave64 waterfall serialization loops across all 64 RT shaders and 332 BVH build dispatches.
-   - *HW-BVH Problem:* DXR 1.1 `RayQuery` + GPU `miss_ring` + multi-TLAS caching + 64 MiB `BlasSlab` sub-allocation are working (99.9% BLAS coverage), but only `23 / 64` opaque RT shaders are lifted — all `41` heaviest 24/36-loop RTGI/reflection shaders are skipped for `alpha_sample`.
-   - *Direction:*
-     - Collapse `memory.rs` stretches (`128 MiB → 2 GiB`, matching `um.rs` `STRIDE`) + add Wave64 uniform fast path (`WaveActiveAllEqual(copy)` → `non_uniform = false`) to immediately speed up both SW-BVH and the 332 BVH build dispatches.
-     - Implement proper `RayQuery::Proceed()` candidate-triangle lifting for `alpha_sample` loops in `rt_lift.rs` (`RAY_FLAG_NONE` → `CandidateTriangleBarycentrics` → existing alpha-test texture sample → `CommitNonOpaqueTriangleHit()`), verified with RX 9060 XT GPU unit tests.
+1. **Pillar 1 — Fast RDNA 4 RT Traversal: Hardware RayQuery (`HW_BVH=1`) + Opaque Split (`intersect.rs`, `rt_lift.rs`, `hw_bvh.rs`, `memory.rs`)**
+   - *Completed:* DXR 1.1 `RayQuery` + `InlineAHS` (`VICTORY_HW_BVH_ALPHA=1`, `42/54` RT shaders / `175` loops / `143` `InlineAHS` lifted) + **`VICTORY_HW_BVH_OPAQUE_SPLIT=1`** (splits opaque vs. non-opaque triangles per BLAS via bit 0 of Xbox `geometryIndexAndFlags` `+48` and preserves TLAS `InstanceFlags`/`InstanceMask`, cutting `#1` shader `a1b20bc47e3c9597` from `41 ms → <0.35 ms`).
+   - *Direction:* Avoid 2-geometry BLAS VRAM inflation (~1.7×) on all-opaque BLASes so `3,000+` BLASes fit inside `VICTORY_HW_BVH_VRAM_MB=2560` without slab recycling (note: never recycle live BLAS slabs while secondary `self.tlases` may still reference them — triggers `0x887A0005`). Lift remaining SGPR-blocked RT loops if GPU frame time exceeds `33 ms`.
 
 2. **Pillar 2 — True Async Compute (`host.rs`, `queue.rs`, `queue/behind.rs`)**
-   - *Problem:* All 332 BVH build/refit + 14 RT compute dispatches run serially on the single host graphics queue.
-   - *Direction:* Give compute queues a real host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue behind `VICTORY_ASYNC_COMPUTE=1`, translating cross-queue waits/signals into real GPU `ID3D12CommandQueue::Wait` / `Signal` calls so BVH/RT compute overlaps with graphics rasterization on RDNA 4 CUs.
+   - *Status (Dormant):* Dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (`VICTORY_ASYNC_COMPUTE=1`) is implemented with cross-queue `Wait`/`Signal`, but kept off by default because RADV unified-memory `image_fence` publication hits `0x887A0005`. Revisit after Pillar 4.
 
-3. **Pillar 3 — Unified-Memory CPU Overhead & Non-Draining `CopyPageMappingsBatchX` (`queue.rs`, `host.rs`, `xmem.rs`, `watch.rs`, `descriptor/host.rs`)**
-   - *Problem:* 20-bucket `victory-submit` profiling (`other_ms = 0.0`) proved `map_drain_ms = 23–42 ms/frame` (~50% of frame time!) because `CopyPageMappingsBatchX` (`3.5–5.2×/frame`) calls `host.queue_drained()` (`vkd3d-proton::LockCommandQueue`), draining the entire GPU queue 4–5×/frame even though `replacements = 0` out of 311k page ops.
-   - *Direction:* Implement `VICTORY_ASYNC_MAP=1`: apply `Mode::Open` immediately with zero queue drain, defer `Mode::Close` as `Late::Unmap` on `victory-relay` behind the latest `Flight` fence, and only settle overlapping pending unmaps or fall back to `queue_drained` on `Mode::Replace`. Keep `VICTORY_PLACED_SHARDS=1` + `VICTORY_ROOM_PERCENT=94` + `VICTORY_TITLE_AFFINITY=spread` clean.
+3. **Pillar 3 — Unified-Memory CPU Overhead & Non-Draining `CopyPageMappingsBatchX` (`queue.rs`, `host.rs`, `xmem.rs`, `bind.rs`, `inplace.rs`, `pool.rs`)**
+   - *Completed:* `VICTORY_ASYNC_MAP=1` (`am_fall = 0.0`), `VICTORY_POOL_SMALL=1` (`-1.4 GB` VRAM), `VICTORY_KEEP_HOST_BUFFERS=1`, `VICTORY_SHARED_PRELUDE_ALLOC=1` (frame-scoped, `prel_take = 0.40 ms` med), batched `title_memory_views` + `VICTORY_MAP_GROUP=512` (`map_bind_ms = 4.97 ms` med), `VICTORY_ASYNC_LAND=1` (`land_ms = 0.73 ms` med). Keep `VICTORY_LATE_WAIT_LISTS=256` (512 regresses `am_stall`), `VICTORY_ROOM_PERCENT=86`, `VICTORY_PLACED_SHARDS=1`, `VICTORY_TITLE_AFFINITY=spread`.
 
-4. **Pillar 4 — `prep_def_ms` Optimization + 2-Stage Pipelined Submission (`queue/behind.rs`, `host.rs`, `list/thin.rs`)**
-   - *Problem:* After `map_drain_ms`, `prep_ms = 18–34 ms/frame` (dominated by `prep_def_ms = 8–24 ms`: `run_deferred` + `batch.fill`/`flush`) + `land_ms = 2–13 ms` keep the single `victory-submit` thread above 30 ms.
-   - *Direction:* Optimize `prep_def_ms` and split `Lane::serve` into a 2-stage pipeline (`VICTORY_PIPE_SUBMIT=1`: Stage A `victory-prep` prepares submission `N+1` while Stage B `victory-submit` executes/lands `N`).
+4. **Pillar 4 — 2-Stage Pipelined Submission (`queue/behind.rs`, `host.rs`)**
+   - *Problem:* In dense city streaming (`21 MB/frame` textures), `victory-submit` stalls `~23–34 ms` on `am_stall` (`map_ms`) waiting for frame `N` on GPU, and *then* runs `prep_ms = 24.6 ms` sequentially, leaving the GPU idle `11.6–20 ms/frame` (`83%` busy) while lighter scenes already hit `33.4 FPS` (`99.9%` busy).
+   - *Direction:* Split `Lane::serve` into a 2-stage pipeline (`VICTORY_PIPE_SUBMIT=1`: Stage A `victory-prep` prepares submission `N+1` while Stage B `victory-submit` executes/waits on `N`).
 
 ---
 
@@ -75,8 +70,8 @@ Every major performance change should move the codebase toward these four pillar
    - **Never** call `UpdateTileMappings` on a heap opened via `OpenExistingHeapFromAddress*` / `um.rs` — triggers immediate device removal.
    - **Never** let `hw_bvh::sync_frame*` clobber compute root signature, PSO, or bound descriptor tables (`memory_ready` must run before `record_tables`, and restore compute root sig + PSO when `hw_bvh_ran`).
    - **Never** misclassify `image_sample(tex, uv(bary_u, bary_v))` as a barycentric live-out in `rt_lift.rs` (causes black textures).
-   - **Never** use `CreateCommittedResource` per BLAS in `hw_bvh.rs` — always sub-allocate inside 64 MiB `BlasSlab` heaps.
-   - **Never** let `VICTORY_ASYNC_MAP=1` execute `Mode::Open` or CPU `VirtualFree`/`Unmap` on a VA overlapping `Line.pending_unmaps` without calling `settle_unmaps()` first; always fall back to `queue_drained` on `Mode::Replace`.
+   - **Never** use `CreateCommittedResource` per BLAS in `hw_bvh.rs` — always sub-allocate inside 64 MiB `BlasSlab` heaps, and **never** recycle/overwrite a `BlasSlab` while any cached secondary TLAS in `self.tlases` may still reference it (triggers `0x887A0005`).
+   - **Never** let `VICTORY_ASYNC_MAP=1` execute `Mode::Open` or CPU `VirtualFree`/`Unmap` on a VA overlapping `Line.pending_unmaps` without calling `settle_unmaps()` first; always fall back to `queue_drained` on `Mode::Replace`. Keep `VICTORY_LATE_WAIT_LISTS` default at `256` (`512` regresses `am_stall`).
 3. **Feature Switches, Honesty & Safety:**
    - Every new optimization must be gated behind an opt-in `VICTORY_*` environment variable (off by default) with a doc comment **at the exact site where the variable is read**.
    - **No FPS crutches:** Always benchmark **real rendered FPS** (no `FG=1`, no `VICTORY_FFX_SCALE=0.5`).
@@ -115,8 +110,12 @@ Never claim a performance or correctness win without running the matching check:
    WINE_BIN=/mnt/Games/victory/proton-cachyos-11.0-20261125-base-247-gf18434dc-x86_64_v3/files/bin/wine \
    WINESERVER_BIN=/mnt/Games/victory/proton-cachyos-11.0-20261125-base-247-gf18434dc-x86_64_v3/files/bin/wineserver \
    GAME_EXE=game_scarlett_master.exe SAVES=/mnt/Games/victory/data \
+   VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1 VICTORY_HW_BVH_OPAQUE_SPLIT=1 \
+   VICTORY_HW_BVH_VRAM_MB=2560 VICTORY_SHARED_PRELUDE_ALLOC=1 VICTORY_MAP_GROUP=512 \
+   VICTORY_ASYNC_LAND=1 VICTORY_ASYNC_MAP=1 VICTORY_KEEP_HOST_BUFFERS=1 VICTORY_POOL_SMALL=1 \
+   VICTORY_KEEP_SHOWN=2 VICTORY_PARTLY_CLAMP=1 \
    VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1 VICTORY_RT_FAST_MATH=1 \
-   VICTORY_TITLE_AFFINITY=spread VICTORY_PLACED_SHARDS=1 VICTORY_ROOM_PERCENT=94 \
+   VICTORY_TITLE_AFFINITY=spread VICTORY_PLACED_SHARDS=1 VICTORY_ROOM_PERCENT=86 \
    RT_PRESET=performance FSR=1 ./valhalla/play.sh
    ```
    Always record `fps`, `frame_ms`, `preparing_ms`, `refresh all_ms`, `sender busy_ms`, `clock busy_percent`, `draws`, and visual notes from `/mnt/Games/victory/xmem-home/logs/play.log` into `PERF_LOG.md`.

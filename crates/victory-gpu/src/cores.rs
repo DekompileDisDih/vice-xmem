@@ -178,6 +178,15 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     fast_by_cache(sets, L3.get_or_init(l3_of_sets))
 }
 
+/// Whether the submitting thread and its helpers run at `THREAD_PRIORITY_HIGHEST`
+/// (`VICTORY_LANE_PRIORITY`, on unless `0`), including on processors whose cores
+/// are all alike (e.g. Ryzen 7 5800X3D) where the title's own job workers run at
+/// highest priority.
+fn lane_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_PRIORITY").is_none_or(|v| v != "0"))
+}
+
 /// Asks the system to run the calling thread on the fast cores only, where
 /// the processor has two kinds: the threads a frame waits for one by one,
 /// and those they share their work with. Not those that work beside the rest
@@ -188,15 +197,16 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 /// of it is free.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThreadId, OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
+        GetCurrentThreadId, OpenThread, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_HIGHEST, THREAD_SET_LIMITED_INFORMATION,
     };
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
         (fast_sets(&sets), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    let prio = lane_priority();
+    if fast.is_empty() && !prio {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -205,14 +215,28 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    // SAFETY: a handle kept open, and the system's own set ids.
-    unsafe { SetThreadSelectedCpuSets(thread, fast.as_ptr(), fast.len() as u32) };
-    tracing::info!(
-        what,
-        fast = fast.len(),
-        of,
-        "the thread is kept on the fast cores"
-    );
+    if !fast.is_empty() {
+        // SAFETY: a handle kept open, and the system's own set ids.
+        unsafe { SetThreadSelectedCpuSets(thread, fast.as_ptr(), fast.len() as u32) };
+    }
+    if prio {
+        // SAFETY: a handle kept open with THREAD_SET_LIMITED_INFORMATION.
+        unsafe { SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) };
+    }
+    if fast.is_empty() {
+        tracing::info!(
+            what,
+            of,
+            "the processors are all alike: the thread is told its priority only (VICTORY_LANE_PRIORITY)"
+        );
+    } else {
+        tracing::info!(
+            what,
+            fast = fast.len(),
+            of,
+            "the thread is kept on the fast cores"
+        );
+    }
 }
 
 #[cfg(test)]

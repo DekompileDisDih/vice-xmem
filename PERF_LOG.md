@@ -115,3 +115,15 @@
 - **`VICTORY_ASYNC_LAND=1` (`host.rs`):** Skips redundant synchronous `land()` on `victory-submit` (letting `late_helper` recycle landed command lists off-thread).
   - **Results (`18,692` log lines, `63` gameplay windows, `0` errors):** `land_ms` dropped **`6.22 ms` → `0.73 ms` median** (`18.14 ms` → `3.84 ms` p95), `sender busy_ms` p95 dropped **`90.65 ms` → `81.69 ms`**, peak real FPS hit **`33.38 FPS`** (`29.96 ms`, `99.96%` GPU busy), heavy streaming median `12.34 FPS` (`21 MB/frame` textures, `map_ms = 33.8 ms`, `prep_ms = 24.6 ms`).
 - **FIFO BLAS slab recycling (Reverted):** Retiring/reusing 64 MiB BLAS slabs while secondary cached TLASes (`self.tlases`) still held pointers into the old slab triggered `0x887A0005` device removal even with a 128-tick grace period. Reverted cleanly.
+
+### 2026-12-04 — ReVIctory Ports (`cores.rs` `VICTORY_LANE_PRIORITY`, `texture/ahead.rs` unstaged guard, `cac3d3c` anti-flicker, `1d5151a` bounded views + `HashMap`)
+- **Changes:**
+  - `cores.rs`: `VICTORY_LANE_PRIORITY` (on unless `0`) now applies `THREAD_PRIORITY_HIGHEST` on homogeneous CPUs (Ryzen 7 5800X3D).
+  - `texture/ahead.rs`: Partitions background upload jobs into `(staged, unstaged)`, aborts & re-queues unstaged/failed jobs via `levels_changed_after`, guards `Job::then()` on `DONE`.
+  - `descriptor/host.rs`, `draw.rs`, `resource.rs`: Opt-in `VICTORY_OCCLUSION_FAR=1`, `VICTORY_PLACED_BY_VIEW=1`, `VICTORY_SNAPSHOT_UAV_TABLES=1`.
+  - `descriptor.rs`: Switched `Views::index` / `shape_index` to `HashMap` + opt-in `VICTORY_VIEW_EVICT=1` bounded placed-view shapes & sliced idle eviction.
+- **Results (`18,219` log lines, `66` gameplay windows, `0` errors):**
+  - **Visuals:** Flickering dramatically reduced ("flickering is sooooooo much better"; `VICTORY_OCCLUSION_FAR` fired `far=4 null=0`).
+  - **Real FPS:** Median jumped **`12.3–13.0 FPS` → `16.80 FPS`** (`59.52 ms`, `+30–36%`!), min rose `9.3 → 11.74 FPS`, peak **`31.94 FPS`** (`31.31 ms`).
+  - **CPU & GPU utilization:** `clock busy_percent` median rose **`82.9% → 91.61%`** (p95 `99.73%`), `idle_ms` halved **`11.63 ms → 4.92 ms`** median, `sender busy_ms` median dropped **`67–70 ms → 56.06 ms`**.
+  - **Bottleneck shift:** Now **91.6% GPU-bound** in median gameplay (`~50–54 ms` GPU time), with CPU streaming p95 spikes (`idle_ms = 15.7 ms` p95, `map_ms = 45.4 ms` p95, `prep_ms = 38.2 ms` p95) only during heavy `21 MB/frame` streaming bursts.
