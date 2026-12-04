@@ -675,6 +675,7 @@ impl Work for Job {
                 {
                     return Err(next);
                 }
+                crate::host::note_cross_queue_wait();
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
@@ -735,7 +736,8 @@ impl Work for Job {
         }
         match self {
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            Job::Wait(..) => crate::host::note_cross_queue_wait(),
+            Job::Value(..) | Job::Lists(..) => {}
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -788,6 +790,7 @@ impl Work for Job {
                     .fetch_add(t_map.elapsed().as_micros() as u64, Relaxed);
             }
             Job::Present(texture, overlay, shown) => {
+                crate::host::note_cross_queue_wait();
                 let t_pres = Instant::now();
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title

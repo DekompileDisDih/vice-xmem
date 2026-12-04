@@ -54,6 +54,10 @@ pub(crate) struct Host {
     compute_queue: Option<ID3D12CommandQueue>,
     fence: ID3D12Fence,
     compute_fence: Option<ID3D12Fence>,
+    /// Highest `compute_fence` value already waited on by `self.queue`.
+    compute_synced: std::sync::atomic::AtomicU64,
+    /// Highest `self.fence` value already waited on by `self.compute_queue`.
+    direct_synced: std::sync::atomic::AtomicU64,
     compute_submitted: std::sync::atomic::AtomicU64,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -552,6 +556,21 @@ pub(crate) fn async_map() -> bool {
     })
 }
 
+/// Set when `behind::Lane` satisfies a title `Wait(fence, value)` so the next
+/// cross-queue submission under `VICTORY_ASYNC_COMPUTE=1` emits a real GPU
+/// `ID3D12CommandQueue::Wait` on the other queue's latest fence.
+static CROSS_QUEUE_WAIT_DIRECT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static CROSS_QUEUE_WAIT_COMPUTE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn note_cross_queue_wait() {
+    if async_compute() {
+        CROSS_QUEUE_WAIT_DIRECT.store(true, Ordering::Release);
+        CROSS_QUEUE_WAIT_COMPUTE.store(true, Ordering::Release);
+    }
+}
+
 /// Per-frame counters for `VICTORY_ASYNC_MAP=1`:
 /// `[0]` async batches applied without drain, `[1]` deferred Late::Unmap batches,
 /// `[2]` Replace/self-overlap fallbacks to queue_drained, `[3]` pending-unmap overlap stalls.
@@ -988,6 +1007,8 @@ fn create() -> windows::core::Result<Host> {
             compute_queue,
             fence,
             compute_fence,
+            compute_synced: std::sync::atomic::AtomicU64::new(0),
+            direct_synced: std::sync::atomic::AtomicU64::new(0),
             compute_submitted: std::sync::atomic::AtomicU64::new(0),
             submitted: Mutex::new(0),
             event,
@@ -4453,17 +4474,26 @@ impl Host {
                     .iter()
                     .filter_map(|&n| firsts.get(n).copied())
                     .collect();
-                let need_direct_sync = !prelude_lists.is_empty() || card.is_some();
+                let need_direct_sync = !prelude_lists.is_empty()
+                    || card.is_some()
+                    || CROSS_QUEUE_WAIT_COMPUTE.swap(false, Ordering::AcqRel);
                 // SAFETY: closed lists; queues and fences are ours.
                 let signalled: windows::core::Result<()> = unsafe {
                     (|| {
-                        if need_direct_sync {
+                        if !prelude_lists.is_empty() || card.is_some() {
                             if !prelude_lists.is_empty() {
                                 self.queue.ExecuteCommandLists(&prelude_lists);
                             }
                             *submitted += 1;
                             self.queue.Signal(&self.fence, *submitted)?;
                             cq.Wait(&self.fence, *submitted)?;
+                            self.direct_synced.store(*submitted, Ordering::Release);
+                        } else if need_direct_sync {
+                            let cur_direct = *submitted;
+                            if cur_direct > self.direct_synced.load(Ordering::Acquire) {
+                                cq.Wait(&self.fence, cur_direct)?;
+                                self.direct_synced.store(cur_direct, Ordering::Release);
+                            }
                         }
                         let mut from = 0;
                         for to in cuts.into_iter().chain([lists.len()]) {
@@ -4501,6 +4531,15 @@ impl Host {
                 let t_exec = crate::clock::Instant::now();
                 // SAFETY: closed lists; the fence is ours.
                 let signalled = unsafe {
+                    if let Some(cf) = &self.compute_fence
+                        && CROSS_QUEUE_WAIT_DIRECT.swap(false, Ordering::AcqRel)
+                    {
+                        let pending_c = self.compute_submitted.load(Ordering::Acquire);
+                        if pending_c > self.compute_synced.load(Ordering::Acquire) {
+                            let _ = self.queue.Wait(cf, pending_c);
+                            self.compute_synced.store(pending_c, Ordering::Release);
+                        }
+                    }
                     image_fence::sending(*submitted);
                     let mut from = 0;
                     for to in cuts.into_iter().chain([lists.len()]) {
@@ -5073,7 +5112,18 @@ impl HostList {
         copy: std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<u32> {
-        let wanted = legal_for(copy.flags(), wanted);
+        let mut wanted = legal_for(copy.flags(), wanted);
+        // D3D12 compute command lists cannot transition graphics-only states
+        // (PIXEL_SHADER_RESOURCE, RENDER_TARGET, DEPTH_*, VERTEX/INDEX).
+        if self.is_compute {
+            const COMPUTE_ALLOWED: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+            let masked = wanted & COMPUTE_ALLOWED;
+            wanted = if masked == 0 && (wanted & (0x80 | 0x20)) != 0 {
+                0x40
+            } else {
+                masked
+            };
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {

@@ -81,3 +81,7 @@
   - **VRAM safety note:** Earlier stress run with `VICTORY_ROOM_PERCENT=94` and uncapped `hw_bvh` `BlasSlab` (`4,725` BLASes) overflowed `16332/16304 MB` VRAM and triggered an `amdgpu` reset. Dropping `VICTORY_ROOM_PERCENT=86` + capping `VICTORY_HW_BVH_VRAM_MB` (`1024 → 1536 MiB` default) kept VRAM rock-solid at `12581/14802 MB` (`0` errors, `0` resets).
   - **Sub-split of `prep_def_ms`:** `def_prel` (`list.prelude()`) = `3.3–22.4 ms` (~90% of `prep_def_ms`), `def_host` = `1.2–2.4 ms`, `def_copy/placed/fill/flush = 0.0 ms`.
   - **Note on `VICTORY_ASYNC_COMPUTE=1`:** Existing implementation hit `DXGI_ERROR_DEVICE_REMOVED (0x887A0005)` on frame 2570 (missing direct↔compute cross-queue fence sync); kept off until Phase 3 wires proper cross-queue dependencies.
+
+### 2026-12-03 — `VICTORY_RT_WAVE_UNIFORM=1` + `VICTORY_STRETCH_MB=1024` (REGRESSION — Reverted)
+- **Result (`play.log`):** Dropped to **`10.0–11.3 FPS` (`88.7–99.9 ms`)** at `8.1k–12.5k` draws (`gpu_wait_ms = 20–42 ms`, `def_prel = 12–33 ms`).
+- **Root Cause:** In RADV ACO, `non_uniform = true` already emits an inline 1-iteration waterfall loop when lanes agree. Wrapping every `global_load_*` and `bvh_node_words` in an explicit DXIL `if (waveAllTrue) { ... } else { ... }` diamond doubled shader code size and VGPR pressure, hurting RDNA 4 occupancy. Reverted cleanly.
