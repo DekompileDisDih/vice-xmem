@@ -728,6 +728,10 @@ pub(crate) struct HwBlas {
     pub(crate) generation: u64,
     /// Byte length of the source Xbox BLAS (for range invalidation).
     pub(crate) src_len: u64,
+    /// Frame on which this BLAS was built (only published to `blas_tables` on
+    /// `frame > born_frame` so out-of-order `VICTORY_THIN` lists never trace an
+    /// unbuilt BLAS).
+    pub(crate) born_frame: u64,
 }
 
 /// A native DXR 1.1 top-level acceleration structure for one frame.
@@ -744,6 +748,9 @@ pub(crate) struct HwTlas {
     pub(crate) remap_slot: u32,
     /// GPU virtual address of this TLAS's `SLOT_HW_REMAP` table (`0` if not built).
     pub(crate) remap_va: u64,
+    /// Frame when `tlas_buffer` was freshly allocated or grown (cannot use fast-path
+    /// reuse on this same frame under parallel `VICTORY_THIN` translation).
+    pub(crate) born_frame: u64,
 }
 
 const REMAP_TLAS_SLOTS: u32 = 8;
@@ -845,14 +852,16 @@ pub(crate) struct HwBvhManager {
     blas_tables: Option<[ID3D12Resource; 3]>,
     blas_table_gen: u64,
     blas_table_uploaded: [u64; 3],
+    blas_table_frame: [u64; 3],
+    miss_frame: u64,
     frame_tick: u64,
     tlas: Option<HwTlas>,
     /// Per-Xbox-`tlas_addr` native DXR 1.1 TLASes (`sync_frame_in_place`) so
     /// multiple TLASes in the same frame (e.g. 1.6k secondary vs 5.7k world)
     /// never overwrite each other.
     tlases: HashMap<u64, HwTlas>,
-    /// Last frame each Xbox `tlas_addr` was rebuilt.
-    tlas_frame: HashMap<u64, u64>,
+    /// Last frame each `(tlas_addr, is_compute)` was rebuilt.
+    tlas_frame: HashMap<(u64, bool), u64>,
     /// Shared 64 MiB VRAM slabs for sub-allocating native HW BLASes at 256-byte alignment.
     blas_slabs: Vec<BlasSlab>,
     /// Shared 64 MiB VRAM buffer for `SLOT_HW_REMAP` (8 TLAS slots + packed BLAS `prim_remap`).
@@ -886,7 +895,7 @@ impl HwBvhManager {
         let device5 = host.device5()?;
         // Ensure internal compute passes compile cleanly up front.
         let _ = passes(&host.device)?;
-        Some(Self {
+        let mut mgr = Self {
             device: host.device.clone(),
             device5,
             blases: HashMap::new(),
@@ -898,6 +907,8 @@ impl HwBvhManager {
             blas_tables: None,
             blas_table_gen: 1,
             blas_table_uploaded: [0; 3],
+            blas_table_frame: [u64::MAX; 3],
+            miss_frame: u64::MAX,
             frame_tick: 0,
             tlas: None,
             tlases: HashMap::new(),
@@ -916,7 +927,60 @@ impl HwBvhManager {
             blas_all_opaque: 0,
             blas_all_non_opaque: 0,
             blas_mixed: 0,
-        })
+        };
+        // Pre-build the fallback empty TLAS synchronously on a one-shot direct
+        // queue so `self.tlas` is 100% GPU-ready before any direct or async
+        // compute command list ever traces it (eliminates out-of-order thin
+        // worker / cross-queue races on `ensure_empty_tlas`).
+        mgr.prebuild_empty_tlas_sync();
+        Some(mgr)
+    }
+
+    /// Synchronously builds the 0-instance fallback TLAS once on a temporary
+    /// direct queue so `self.tlas` is immutable and GPU-initialized for all
+    /// subsequent direct and compute lists.
+    fn prebuild_empty_tlas_sync(&mut self) {
+        let qdesc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // SAFETY: valid device and descriptors for a one-shot init queue/list/fence.
+        let built = unsafe {
+            let Ok(queue): Result<ID3D12CommandQueue, _> = self.device.CreateCommandQueue(&qdesc) else {
+                return;
+            };
+            let Ok(alloc): Result<ID3D12CommandAllocator, _> =
+                self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            else {
+                return;
+            };
+            let Ok(list4): Result<ID3D12GraphicsCommandList4, _> = self.device.CreateCommandList(
+                0,
+                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                &alloc,
+                None,
+            ) else {
+                return;
+            };
+            let Ok(fence): Result<ID3D12Fence, _> =
+                self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)
+            else {
+                return;
+            };
+            let va = self.ensure_empty_tlas(&list4);
+            let _ = list4.Close();
+            if va.is_some() {
+                let cmd: ID3D12CommandList = list4.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                if queue.Signal(&fence, 1).is_ok() {
+                    let _ = fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default());
+                }
+            }
+            va.is_some()
+        };
+        if built {
+            tracing::info!("hw_bvh: prebuilt immutable empty TLAS synchronously");
+        }
     }
 
     /// Creates a manager directly from a raw `ID3D12Device` (for standalone GPU tests).
@@ -950,6 +1014,8 @@ impl HwBvhManager {
             blas_tables: None,
             blas_table_gen: 1,
             blas_table_uploaded: [0; 3],
+            blas_table_frame: [u64::MAX; 3],
+            miss_frame: u64::MAX,
             frame_tick: 0,
             tlas: None,
             tlases: HashMap::new(),
@@ -1234,6 +1300,7 @@ impl HwBvhManager {
                 tri_count,
                 generation,
                 src_len,
+                born_frame: 0,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1331,6 +1398,7 @@ impl HwBvhManager {
                 instance_count: inst_count,
                 remap_slot: 0,
                 remap_va: 0,
+                born_frame: 0,
             }) {
                 crate::host::retire_resource(old.tlas_buffer);
             }
@@ -1555,6 +1623,7 @@ impl HwBvhManager {
                 tri_count,
                 generation,
                 src_len,
+                born_frame: 0,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1600,8 +1669,16 @@ impl HwBvhManager {
     }
 
     /// Uploads the open-addressed GPU BLAS VA hash table for frame `slot` if
-    /// stale, returning its GPU VA.
-    fn sync_blas_table(&mut self, host_list: &crate::host::HostList, slot: usize) -> Option<u64> {
+    /// stale, returning its GPU VA. Only includes BLASes with
+    /// `born_frame <= max_born_frame` (and uploads at most once per
+    /// `(slot, max_born_frame)` so multiple TLASes in the same frame never
+    /// overwrite an in-flight UPLOAD buffer).
+    fn sync_blas_table(
+        &mut self,
+        host_list: &crate::host::HostList,
+        slot: usize,
+        max_born_frame: u64,
+    ) -> Option<u64> {
         if self.blas_tables.is_none() {
             let mut tables = Vec::with_capacity(3);
             for i in 0..3 {
@@ -1618,10 +1695,19 @@ impl HwBvhManager {
         }
         let table_res = &self.blas_tables.as_ref()?[slot];
         host_list.keep(table_res);
-        if self.blas_table_uploaded[slot] != self.blas_table_gen {
+        // Never re-map/overwrite `blas_tables[slot]` within the same frame once
+        // already uploaded for `max_born_frame`.
+        if self.blas_table_frame[slot] != max_born_frame
+            && (self.blas_table_uploaded[slot] != self.blas_table_gen
+                || self.blas_table_frame[slot] == u64::MAX
+                || self.blases.values().any(|b| b.born_frame == max_born_frame))
+        {
             let mask = (BLAS_TABLE_SLOTS - 1) as u32;
             let mut entries = vec![[0u32; 4]; BLAS_TABLE_SLOTS];
             for (&addr, blas) in &self.blases {
+                if blas.born_frame > max_born_frame {
+                    continue;
+                }
                 let key = (addr >> 8) as u32;
                 if key == 0 {
                     continue;
@@ -1653,6 +1739,7 @@ impl HwBvhManager {
                 }
             }
             self.blas_table_uploaded[slot] = self.blas_table_gen;
+            self.blas_table_frame[slot] = max_born_frame;
         }
         // SAFETY: valid D3D12 buffer VA.
         Some(unsafe { table_res.GetGPUVirtualAddress() })
@@ -1760,6 +1847,7 @@ impl HwBvhManager {
                     instance_count: inst_count,
                     remap_slot: 0,
                     remap_va: 0,
+                    born_frame: 0,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -1812,6 +1900,7 @@ impl HwBvhManager {
         node_count: u32,
         node_base_offset: u32,
         opacity: BlasOpacity,
+        frame: u64,
     ) -> Option<u64> {
         if node_count == 0 {
             return None;
@@ -1994,6 +2083,7 @@ impl HwBvhManager {
                 tri_count,
                 src_len,
                 generation,
+                born_frame: frame,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -2117,6 +2207,7 @@ impl HwBvhManager {
         inst_count: u32,
         blas_table_va: u64,
         miss_uav_va: u64,
+        frame: u64,
     ) -> Option<(u64, u64)> {
         if inst_count == 0 {
             return None;
@@ -2244,6 +2335,7 @@ impl HwBvhManager {
                     instance_count: inst_count,
                     remap_slot,
                     remap_va,
+                    born_frame: frame,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -2339,6 +2431,7 @@ impl HwBvhManager {
             instance_count: 0,
             remap_slot: 0,
             remap_va: 0,
+            born_frame: 0,
         });
         Some(gpu_va)
     }
@@ -2371,6 +2464,9 @@ pub(crate) fn current_remap_va(host: &Host, host_list: &crate::host::HostList) -
         "victory: hw_bvh remap pool",
     )?;
     host_list.keep(&pool.res);
+    host_list
+        .uses_hw_bvh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: valid D3D12 buffer VA.
     let va = unsafe { pool.res.GetGPUVirtualAddress() };
     mgr.remap_pool_va = va;
@@ -2390,7 +2486,13 @@ pub(crate) fn current_tlas_va(host: &Host, host_list: &crate::host::HostList) ->
     let mgr = guard.as_mut()?;
     if let Some(tlas) = mgr.tlas() {
         host_list.keep(&tlas.tlas_buffer);
+        host_list
+            .uses_hw_bvh
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         return Some(tlas.gpu_va);
+    }
+    if host_list.is_compute {
+        return None;
     }
     let list4: ID3D12GraphicsCommandList4 = host_list.list.cast().ok()?;
     let va = mgr.ensure_empty_tlas(&list4)?;
@@ -2400,6 +2502,9 @@ pub(crate) fn current_tlas_va(host: &Host, host_list: &crate::host::HostList) ->
     if let Some(s) = &mgr.build_scratch {
         host_list.keep(&s.res);
     }
+    host_list
+        .uses_hw_bvh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(va)
 }
 
@@ -2521,7 +2626,7 @@ pub(crate) fn sync_frame(
     // live frame's native DXR 1.1 HW TLAS on the GPU!
     if let Some((tlas_addr, inst_count, elem_offset)) = mgr.live_tlas
         && !mgr.blases.is_empty()
-        && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot)
+        && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot, u64::MAX)
     {
         let _ = mgr.build_tlas_paged(
             host_list,
@@ -2669,15 +2774,45 @@ pub(crate) fn sync_frame_in_place(
             None
         }
     };
-    // Fast path: if any address in `addresses` was already built as a TLAS THIS frame, reuse it!
+    // On `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (`VICTORY_ASYNC_COMPUTE=1`),
+    // never record BLAS/TLAS builds (building mutates `mgr.blases`, `blas_tables`,
+    // `miss_ring`, and scratch buffers before `compute_queue` executes, which can
+    // race with `self.queue` tracing an uninitialized BLAS/TLAS). Instead, read-only
+    // reuse any TLAS already built on `self.queue` (`t.born_frame < frame`).
+    if host_list.is_compute {
+        for &addr in addresses {
+            if let Some(t) = mgr.tlases.get(&addr)
+                && t.born_frame < frame
+            {
+                host_list.keep(&t.tlas_buffer);
+                if let Some(pool) = &mgr.remap_pool {
+                    host_list.keep(&pool.res);
+                }
+                host_list
+                    .uses_hw_bvh
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return (t.gpu_va, t.remap_va, false);
+            }
+        }
+        return (0, 0, false);
+    }
+
+    // Fast path: if any address in `addresses` was already built as a TLAS THIS frame
+    // on the same queue type (and its `tlas_buffer` already existed before this frame,
+    // so out-of-order `VICTORY_THIN` translation can never trace an uninitialized buffer),
+    // reuse it! Always mark `uses_hw_bvh` so cross-queue readers/writers stay synchronized.
     for &addr in addresses {
-        if mgr.tlas_frame.get(&addr) == Some(&frame)
+        if mgr.tlas_frame.get(&(addr, host_list.is_compute)) == Some(&frame)
             && let Some(t) = mgr.tlases.get(&addr)
+            && t.born_frame < frame
         {
             host_list.keep(&t.tlas_buffer);
             if let Some(pool) = &mgr.remap_pool {
                 host_list.keep(&pool.res);
             }
+            host_list
+                .uses_hw_bvh
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return (t.gpu_va, t.remap_va, false);
         }
     }
@@ -2690,8 +2825,11 @@ pub(crate) fn sync_frame_in_place(
     let Some((tlas_addr, inst_count, tlas_elem_offset)) = found_tlas else {
         return (0, 0, false);
     };
-    let slot = (mgr.frame_tick % 3) as usize;
-    mgr.frame_tick = mgr.frame_tick.wrapping_add(1);
+    let slot = (frame % 3) as usize;
+    let first_this_frame = mgr.miss_frame != frame;
+    if first_this_frame {
+        mgr.miss_frame = frame;
+    }
     if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
         mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
         static LOGGED_TLAS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2715,7 +2853,7 @@ pub(crate) fn sync_frame_in_place(
     let miss_uav = miss_ring[slot].uav.clone();
     let miss_rb = miss_ring[slot].readback.clone();
     let miss_zero = miss_zero.clone();
-    if miss_ring[slot].pending {
+    if first_this_frame && miss_ring[slot].pending {
         miss_ring[slot].pending = false;
         let range = D3D12_RANGE {
             Begin: 0,
@@ -2783,6 +2921,7 @@ pub(crate) fn sync_frame_in_place(
                     elem_count,
                     elem_offset,
                     opacity,
+                    frame,
                 )
                 .is_some()
             {
@@ -2802,28 +2941,30 @@ pub(crate) fn sync_frame_in_place(
     let inst_bytes = (inst_count as usize) * 128;
     let tlas_nodes_addr = tlas_addr + u64::from(tlas_elem_offset);
     if crate::um::resident(tlas_nodes_addr as usize, inst_bytes)
-        && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot)
+        && let Some(blas_table_va) = mgr.sync_blas_table(host_list, slot, frame.saturating_sub(1))
         && let Some((tlas_buf, tlas_off)) = crate::um::mirror_at(tlas_nodes_addr, inst_bytes as u64)
     {
         host_list.keep(&miss_uav);
         host_list.keep(&miss_rb);
         host_list.keep(&miss_zero);
-        transition_barrier(
-            &list4,
-            &miss_uav,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-        );
-        // SAFETY: valid 4-byte copy from zero UPLOAD buffer to miss_uav[0].
-        unsafe {
-            list4.CopyBufferRegion(&miss_uav, 0, &miss_zero, 0, 4);
+        if first_this_frame {
+            transition_barrier(
+                &list4,
+                &miss_uav,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            // SAFETY: valid 4-byte copy from zero UPLOAD buffer to miss_uav[0].
+            unsafe {
+                list4.CopyBufferRegion(&miss_uav, 0, &miss_zero, 0, 4);
+            }
+            transition_barrier(
+                &list4,
+                &miss_uav,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
         }
-        transition_barrier(
-            &list4,
-            &miss_uav,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        );
         // SAFETY: valid D3D12 buffer VA.
         let miss_uav_va = unsafe { miss_uav.GetGPUVirtualAddress() };
         if let Some((tlas_va, remap_va)) = mgr.build_tlas_direct(
@@ -2836,8 +2977,9 @@ pub(crate) fn sync_frame_in_place(
             inst_count,
             blas_table_va,
             miss_uav_va,
+            frame,
         ) {
-            mgr.tlas_frame.insert(tlas_addr, frame);
+            mgr.tlas_frame.insert((tlas_addr, host_list.is_compute), frame);
             host_list
                 .uses_hw_bvh
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2867,6 +3009,9 @@ pub(crate) fn sync_frame_in_place(
                 let blas_mb: u64 = mgr.blas_slabs.iter().map(|s| s.size).sum::<u64>() / (1024 * 1024);
                 tracing::info!(
                     tlas_addr = format_args!("{tlas_addr:#x}"),
+                    tlas_va = format_args!("{tlas_va:#x}"),
+                    remap_va = format_args!("{remap_va:#x}"),
+                    slab0_va = format_args!("{:#x}", mgr.blas_slabs.first().map_or(0, |s| s.gpu_va)),
                     tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
                     blas_mb,

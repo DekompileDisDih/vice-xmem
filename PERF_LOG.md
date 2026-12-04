@@ -127,3 +127,20 @@
   - **Real FPS:** Median jumped **`12.3–13.0 FPS` → `16.80 FPS`** (`59.52 ms`, `+30–36%`!), min rose `9.3 → 11.74 FPS`, peak **`31.94 FPS`** (`31.31 ms`).
   - **CPU & GPU utilization:** `clock busy_percent` median rose **`82.9% → 91.61%`** (p95 `99.73%`), `idle_ms` halved **`11.63 ms → 4.92 ms`** median, `sender busy_ms` median dropped **`67–70 ms → 56.06 ms`**.
   - **Bottleneck shift:** Now **91.6% GPU-bound** in median gameplay (`~50–54 ms` GPU time), with CPU streaming p95 spikes (`idle_ms = 15.7 ms` p95, `map_ms = 45.4 ms` p95, `prep_ms = 38.2 ms` p95) only during heavy `21 MB/frame` streaming bursts.
+
+### 2026-12-04 — `rt_lift.rs` Correlated `s_and_saveexec` Pruning (`3d84e16`) + Compact Single-Geometry BLAS (`b1eed97`)
+- **`3d84e16` (`rt_lift.rs`):** Extended `is_step_counter` to scalar traversal counters and added correlated `s_and_saveexec` false-SSA-phi pruning (`TRANSLATOR_VERSION=21`). Live game lifted **`454/860` RT loops** (`30/83` RT shaders 100%-lifted, 2.6× previous `175`), `0` errors, no visual diff.
+- **`b1eed97` (`hw_bvh.rs`):** Added `BlasOpacity::{AllOpaque, AllNonOpaque, Mixed}` CPU pre-scan so all-opaque (`85%` of BLASes, `1,544/1,817`) and all-non-opaque BLASes use single-geometry `NumDescs=1` instead of 2-geometry `opaque_split`. Main 5,000-instance world TLAS `missed` dropped **`126–344` → `4–13`** (`99.7%` hit rate). Median `15.77 FPS` (`63.40 ms`, `91.72%` GPU busy, p95 `99.82%`, `0` errors).
+
+### 2026-12-04 — `VICTORY_ASYNC_COMPUTE=1` + `VICTORY_HW_BVH=1` Fixed & Crash-Free (`2ac6c90` + `hw_bvh.rs` BLAS/TLAS Race Fixes)
+- **Changes:**
+  - `2ac6c90`: Split `BACKS`/`BACKS_COMPUTE` command-list pools, enforced compute-legal `waits::after` and `sanitize_state`, added `Host::submit_compute_segments` + `image_fence` dual-queue tracking + exact per-producer cross-queue fence targets (`WAIT_DIRECT_ON_COMPUTE` / `WAIT_COMPUTE_ON_DIRECT`), fixed `Job::Value` cross-queue sync.
+  - `hw_bvh.rs`: Fixed `VICTORY_ASYNC_COMPUTE=1` + `VICTORY_HW_BVH=1` GPUVM fault (`0x8025.../0x8027...`):
+    1. Prebuilt immutable `empty_tlas` synchronously once in `HwBvhManager::new` (eliminates `ensure_empty_tlas` recording `BuildRaytracingAccelerationStructure` out of order on `VICTORY_THIN` / compute lists).
+    2. Tracked `HwBlas::born_frame` and filtered `sync_blas_table` to `born_frame < frame` (eliminates out-of-order `VICTORY_THIN` direct lists tracing newly allocated BLASes whose builds were recorded on a later list).
+    3. Keyed `blas_tables` / `miss_ring` by `slot = (frame % 3)` with once-per-frame upload/drain (eliminates `frame_tick % 3` same-frame wraparound overwriting in-flight `blas_tables[slot]` and `miss_uav[slot]`).
+    4. Made `sync_frame_in_place` read-only on `host_list.is_compute == true` and set `uses_hw_bvh = true` on all `hw_bvh` readers (`current_tlas_va`, `current_remap_va`, fast path).
+- **Results (`10` gameplay windows, `0` errors, `0` GPUVM faults):**
+  - **Real FPS:** **`16.96 FPS` median** (`59.79 ms`, up from `15.77 FPS` / `63.40 ms`), **`33.42 FPS` peak** (`29.93 ms`), `draws = 7,709` med (up to `9,891`).
+  - **Async Compute:** **`24.08` async compute submissions/frame** median (`27.92` max), `1,764` cached BLASes (`2,560 MiB`), `6,560` TLAS instances.
+  - **Remaining bottleneck:** Heavy city streaming bursts still hit `map_ms = 26–52 ms` + `prep_ms = 23–39 ms` on `victory-submit`, leaving GPU idle `11–18 ms` (`80–87%` busy) → next up: Pillar 4 (`VICTORY_PIPE_SUBMIT=1`) + GPU shader profiling.
