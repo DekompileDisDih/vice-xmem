@@ -44,7 +44,7 @@ pub(crate) mod batch;
 #[derive(Clone, Copy)]
 pub(crate) enum Around<'a> {
     States(D3D12_RESOURCE_STATES),
-    Named(&'a ID3D12GraphicsCommandList7, u8),
+    Named(&'a ID3D12GraphicsCommandList7, u8, bool),
 }
 
 fn around<'a>(
@@ -53,7 +53,11 @@ fn around<'a>(
     alone: bool,
 ) -> Around<'a> {
     match list.list.precise() {
-        Some(precise) => Around::Named(precise, if alone { crate::waits::COMPUTE } else { 0 }),
+        Some(precise) => Around::Named(
+            precise,
+            if alone { crate::waits::COMPUTE } else { 0 },
+            list.is_compute,
+        ),
         None => Around::States(before()),
     }
 }
@@ -597,9 +601,11 @@ fn record_clamp(
                 uav_barrier(),
                 transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]),
-            Around::Named(precise, stages) => {
-                if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+            Around::Named(precise, stages, is_compute) => {
+                if stages != 0
+                    && let Some(barrier) = crate::waits::after(stages, is_compute)
+                {
+                    crate::waits::record(precise, &barrier);
                 }
             }
         }
@@ -622,12 +628,12 @@ fn record_clamp(
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 ),
             ]),
-            Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
+            Around::Named(precise, _, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::waits::count(match around {
-        Around::Named(_, 0) => crate::waits::Count::ClampsAsRecorded,
+        Around::Named(_, 0, _) => crate::waits::Count::ClampsAsRecorded,
         _ => crate::waits::Count::ClampsAfterWait,
     });
     true
@@ -680,7 +686,9 @@ pub(crate) fn renew_budget(list: &HostList, card: &ID3D12Resource, notes: &ID3D1
         l.SetComputeRootUnorderedAccessView(0, card.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(1, notes.GetGPUVirtualAddress());
         l.Dispatch(1, 1, 1);
-        crate::waits::record(precise, &crate::waits::after(crate::waits::COMPUTE));
+        if let Some(barrier) = crate::waits::after(crate::waits::COMPUTE, list.is_compute) {
+            crate::waits::record(precise, &barrier);
+        }
     }
     true
 }

@@ -719,7 +719,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
-        if list.borrow_recording && list.host.is_none() {
+        let want_compute = list.kind == 2 && crate::host::async_compute();
+        let wrong_type = list
+            .host
+            .as_ref()
+            .is_some_and(|host| host.is_compute != want_compute);
+        if wrong_type || (list.borrow_recording && list.host.is_none()) {
             list.host = fresh_list(list.kind == 2);
             if list.host.is_none() {
                 crate::host::fail(format_args!("no command list for the next recording"));
@@ -754,21 +759,6 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// Strips graphics-only `D3D12_RESOURCE_STATES` bits when recording on a
-/// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (D3D12 forbids RT/DS/PS/IA/SO
-/// states on compute lists).
-#[cfg(windows)]
-fn compute_legal_state(state: u32) -> u32 {
-    const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
-    const GRAPHICS_ONLY: u32 = 0x2 | 0x4 | 0x10 | 0x20 | 0x80 | 0x100 | 0x1000 | 0x2000;
-    let mut s = state;
-    if s & PIXEL_SHADER_RESOURCE != 0 {
-        s |= NON_PIXEL_SHADER_RESOURCE;
-    }
-    s & !GRAPHICS_ONLY
-}
-
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
@@ -784,20 +774,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             // shortcut: whole resources, from the state the list tracked
             // (`HostList::transition`); subresources are not told apart.
-            let mut wanted = crate::host::texture_state(b.last as u32);
-            if list.is_compute {
-                wanted = compute_legal_state(wanted);
-            }
-            let (texture, before) = list.transition(b.first, wanted)?;
-            let mut after = crate::host::legal_state(texture, wanted);
-            let mut before = before;
-            if list.is_compute {
-                before = compute_legal_state(before);
-                after = compute_legal_state(after);
-                if before == after {
-                    return None;
-                }
-            }
+            let wanted = crate::host::texture_state(b.last as u32);
+            let (texture, before, after) = list.transition(b.first, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
@@ -893,20 +871,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    let state = if list.is_compute {
-        compute_legal_state(state)
-    } else {
-        state
-    };
-    if let Some((texture, mut before)) = list.transition(resource, state) {
-        let mut after = crate::host::legal_state(texture, state);
-        if list.is_compute {
-            before = compute_legal_state(before);
-            after = compute_legal_state(after);
-            if before == after {
-                return;
-            }
-        }
+    if let Some((texture, before, after)) = list.transition(resource, state) {
         let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
         // SAFETY: an open list and a live texture (the list's states hold
         // it).
@@ -1563,12 +1528,12 @@ extern "system" fn clear_rtv(
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
+            if let Some((_, before, after)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
                 list.list.ResourceBarrier(&[crate::host::transition(
                     texture,
                     State(before as i32),
-                    State(RENDER_TARGET as i32),
+                    State(after as i32),
                 )]);
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
@@ -2342,7 +2307,10 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         match precise {
             Some(precise) => {
                 with_state(this, |_, state| state.synced(asked.stages()));
-                unsafe { crate::waits::record(precise, &crate::waits::after(asked.stages())) };
+                if let Some(barrier) = crate::waits::after(asked.stages(), list.is_compute) {
+                    // SAFETY: an open list7 and a valid global barrier.
+                    unsafe { crate::waits::record(precise, &barrier) };
+                }
             }
             None => {
                 with_state(this, |_, state| state.synced(crate::waits::SHADERS));

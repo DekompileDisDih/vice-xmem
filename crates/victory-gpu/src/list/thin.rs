@@ -166,8 +166,14 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed (direct / non-compute).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Compute lists of ours (`kind == 2`) nobody uses, closed.
+static BACKS_COMPUTE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn backs_pool(kind: u32) -> &'static Mutex<Vec<usize>> {
+    if kind == 2 { &BACKS_COMPUTE } else { &BACKS }
+}
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
@@ -285,7 +291,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            held(backs_pool(self.kind)).push(inner.back);
         }
     }
 }
@@ -302,7 +308,7 @@ fn give_back(streams: Vec<Vec<u64>>) {
 
 /// A list of ours, closed.
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(backs_pool(kind)).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

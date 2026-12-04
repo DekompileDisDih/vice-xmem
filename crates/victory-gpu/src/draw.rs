@@ -1804,6 +1804,9 @@ impl State {
     /// viewport, scissor and topology): true then, and the caller binds
     /// anew. Without it the draw read the plane as it was before the write.
     fn planes_due(&mut self, list: &HostList) -> bool {
+        if list.is_compute {
+            return false;
+        }
         let late = list.take_plane_late();
         if late.is_empty() {
             return false;

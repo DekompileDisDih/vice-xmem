@@ -2838,6 +2838,9 @@ pub(crate) fn sync_frame_in_place(
             miss_uav_va,
         ) {
             mgr.tlas_frame.insert(tlas_addr, frame);
+            host_list
+                .uses_hw_bvh
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             transition_barrier(
                 &list4,
                 &miss_uav,

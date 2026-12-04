@@ -1866,11 +1866,11 @@ fn read(
     barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
 ) -> Resource {
     let wanted = HOST_NON_PIXEL_SHADER_RESOURCE;
-    if let Some(before) = list.move_copy(copy.clone(), wanted) {
+    if let Some((before, after)) = list.move_copy(copy.clone(), wanted) {
         barriers.push(crate::host::transition(
             &copy.texture,
             D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(wanted as i32),
+            D3D12_RESOURCE_STATES(after as i32),
         ));
     }
     Resource {

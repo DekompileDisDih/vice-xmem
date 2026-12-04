@@ -371,6 +371,11 @@ pub(crate) fn work_of(s: &D3D12_QUERY_DATA_PIPELINE_STATISTICS1) -> [u64; 3] {
 
 impl Inner {
     fn end_open(&mut self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: `list` is a live `ID3D12GraphicsCommandList`.
+        if unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+            self.open = None;
+            return;
+        }
         if let (Some(at), Some(Some(Kit { stats: Some(st), .. }))) = (self.open.take(), &self.kit) {
             // SAFETY: `list` is open; `at` was opened with `BeginQuery` on `st.heap`.
             unsafe { list.EndQuery(&st.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, at) };
@@ -388,11 +393,13 @@ impl ListRank {
         size: [u32; 3],
         name: impl FnOnce() -> String,
     ) {
+        // SAFETY: `list` is a live `ID3D12GraphicsCommandList`.
+        let is_compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let mut i = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if i.state == 0 {
             i.state = match MODE.load(Ordering::Relaxed) {
                 TIMED => 1,
-                COUNTED => 3,
+                COUNTED if !is_compute => 3,
                 _ => 2,
             };
         }
@@ -444,7 +451,8 @@ impl ListRank {
         if !counting {
             // SAFETY: `list` is open and `at < kit.cap`.
             unsafe { list.EndQuery(&kit.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-        } else if matches!(kind, GRAPHICS | MESH)
+        } else if !is_compute
+            && matches!(kind, GRAPHICS | MESH)
             && let Some(st) = &kit.stats
         {
             // SAFETY: `list` is open, `at < kit.cap`, and `st.heap` holds pipeline stats queries.
@@ -459,6 +467,8 @@ impl ListRank {
     }
 
     pub(crate) fn close(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: `list` is a live `ID3D12GraphicsCommandList`.
+        let is_compute = unsafe { list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
         let mut i = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(i.state, 1 | 3) || i.closed || i.segs.is_empty() {
             return;
@@ -484,7 +494,9 @@ impl ListRank {
             } else {
                 list.EndQuery(&kit.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 list.ResolveQueryData(&kit.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 1, &kit.back, 0);
-                if let Some(st) = &kit.stats {
+                if !is_compute
+                    && let Some(st) = &kit.stats
+                {
                     for (first, n) in runs(&i.ended) {
                         list.ResolveQueryData(
                             &st.heap,

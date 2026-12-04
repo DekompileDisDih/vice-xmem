@@ -138,20 +138,27 @@ pub(crate) fn precise() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn after(stages: u8) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after(stages: u8, is_compute: bool) -> Option<D3D12_GLOBAL_BARRIER> {
     let mut before = 0;
     if stages & COMPUTE != 0 {
         before |= D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
     }
-    if stages & DRAWS != 0 {
+    if !is_compute && stages & DRAWS != 0 {
         before |= D3D12_BARRIER_SYNC_VERTEX_SHADING.0 | D3D12_BARRIER_SYNC_PIXEL_SHADING.0;
     }
-    D3D12_GLOBAL_BARRIER {
+    if before == 0 {
+        return None;
+    }
+    Some(D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC(before),
-        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+        SyncAfter: if is_compute {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING
+        } else {
+            D3D12_BARRIER_SYNC_ALL_SHADING
+        },
         AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
         AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-    }
+    })
 }
 
 #[cfg(windows)]

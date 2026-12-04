@@ -398,9 +398,11 @@ pub(super) fn record_sized(
                 uav_barrier(),
                 transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]),
-            Around::Named(precise, stages) => {
-                if stages != 0 {
-                    crate::waits::record(precise, &crate::waits::after(stages));
+            Around::Named(precise, stages, is_compute) => {
+                if stages != 0
+                    && let Some(barrier) = crate::waits::after(stages, is_compute)
+                {
+                    crate::waits::record(precise, &barrier);
                 }
             }
         }
@@ -423,12 +425,12 @@ pub(super) fn record_sized(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             )]),
-            Around::Named(precise, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
+            Around::Named(precise, _, _) => crate::waits::record(precise, &crate::waits::CLAMPED),
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::waits::count(match around {
-        Around::Named(_, 0) => crate::waits::Count::ClampsAsRecorded,
+        Around::Named(_, 0, _) => crate::waits::Count::ClampsAsRecorded,
         _ => crate::waits::Count::ClampsAfterWait,
     });
 }
