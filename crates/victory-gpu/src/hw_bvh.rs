@@ -34,6 +34,17 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH").is_some_and(|v| v == "1"))
 }
 
+/// Split each direct-path BLAS into opaque (`D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE`)
+/// and non-opaque (`D3D12_RAYTRACING_GEOMETRY_FLAG_NONE`) geometries using bit 0
+/// of the Xbox triangle node's `geometryIndexAndFlags` dword (`+48`), and preserve
+/// Xbox TLAS `InstanceFlags`/`InstanceMask` (`VICTORY_HW_BVH_OPAQUE_SPLIT=1`, off
+/// by default; pairs with `VICTORY_HW_BVH_ALPHA=1` so opaque geometry skips
+/// `RayQuery::Proceed()` alpha-test callbacks on hardware RT cores).
+pub(crate) fn opaque_split() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_OPAQUE_SPLIT").is_some_and(|v| v == "1"))
+}
+
 /// Xbox BVH4 header size in bytes (16 dwords).
 pub(crate) const BVH4_HEADER_BYTES: u64 = 64;
 /// Xbox BVH4 triangle / 16-bit box node size in bytes.
@@ -61,7 +72,7 @@ cbuffer Params : register(b0) {
     uint src_byte_offset;
     uint node_count;
     uint node_base_offset;
-    uint _pad;
+    uint split_opaque_stride;
 };
 ByteAddressBuffer bvh_src : register(t0);
 RWByteAddressBuffer out_verts : register(u0);
@@ -90,6 +101,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     v[3] = bvh_src.Load3(base + 36u);
     v[4] = bvh_src.Load3(base + 48u);
 
+    bool node_opaque = false;
+    if (split_opaque_stride != 0u) {
+        uint id2 = (id_word >> 16u) & 0xFFu;
+        uint id3 = (id_word >> 24u) & 0xFFu;
+        bool has_v4 = ((id2 & 3u) < 3u && ((id2 >> 2u) & 3u) < 3u && (id2 & 3u) != ((id2 >> 2u) & 3u))
+                   || ((id3 & 3u) < 3u && ((id3 >> 2u) & 3u) < 3u && (id3 & 3u) != ((id3 >> 2u) & 3u));
+        node_opaque = !has_v4 && ((v[4].x & 1u) != 0u);
+    }
+
     uint node_ptr_base = (node_base_offset + tid * 64u) >> 3;
 
     [unroll]
@@ -104,14 +124,38 @@ void main(uint3 id : SV_DispatchThreadID) {
             uint3 p0 = v[TRI_VERTS[k][first]];
             uint3 p1 = v[TRI_VERTS[k][bi]];
             uint3 p2 = v[TRI_VERTS[k][bj]];
-            out_verts.Store3(out_v + 0u, p0);
-            out_verts.Store3(out_v + 12u, p1);
-            out_verts.Store3(out_v + 24u, p2);
+            if (split_opaque_stride == 0u) {
+                out_verts.Store3(out_v + 0u, p0);
+                out_verts.Store3(out_v + 12u, p1);
+                out_verts.Store3(out_v + 24u, p2);
+            } else if (node_opaque) {
+                out_verts.Store3(out_v + 0u, p0);
+                out_verts.Store3(out_v + 12u, p1);
+                out_verts.Store3(out_v + 24u, p2);
+                uint out_no = split_opaque_stride + out_v;
+                out_verts.Store3(out_no + 0u, uint3(0x7fc00000u, 0u, 0u));
+                out_verts.Store3(out_no + 12u, uint3(0u, 0u, 0u));
+                out_verts.Store3(out_no + 24u, uint3(0u, 0u, 0u));
+            } else {
+                out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
+                out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
+                out_verts.Store3(out_v + 24u, uint3(0u, 0u, 0u));
+                uint out_no = split_opaque_stride + out_v;
+                out_verts.Store3(out_no + 0u, p0);
+                out_verts.Store3(out_no + 12u, p1);
+                out_verts.Store3(out_no + 24u, p2);
+            }
             out_remap.Store(prim * 4u, node_ptr_base | k);
         } else {
             out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
             out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
             out_verts.Store3(out_v + 24u, uint3(0u, 0u, 0u));
+            if (split_opaque_stride != 0u) {
+                uint out_no = split_opaque_stride + out_v;
+                out_verts.Store3(out_no + 0u, uint3(0x7fc00000u, 0u, 0u));
+                out_verts.Store3(out_no + 12u, uint3(0u, 0u, 0u));
+                out_verts.Store3(out_no + 24u, uint3(0u, 0u, 0u));
+            }
             out_remap.Store(prim * 4u, 0xFFFFFFFFu);
         }
     }
@@ -370,7 +414,7 @@ cbuffer Params : register(b0) {
     uint miss_cap;
     uint elem_offset;
     uint slot_bias;
-    uint _pad2;
+    uint preserve_flags;
 };
 ByteAddressBuffer tlas_src : register(t0);
 ByteAddressBuffer blas_table : register(t1);
@@ -403,8 +447,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     out_descs.Store4(dst + 0u,  tlas_src.Load4(src + 64u));
     out_descs.Store4(dst + 16u, tlas_src.Load4(src + 80u));
     out_descs.Store4(dst + 32u, tlas_src.Load4(src + 96u));
-    uint id_mask = (tlas_src.Load(src + 48u) & 0x00FFFFFFu) | 0xFF000000u;
-    uint contrib_flags = tlas_src.Load(src + 52u) & 0x00FFFFFFu;
+    uint raw_id_mask = tlas_src.Load(src + 48u);
+    uint id_mask = (preserve_flags != 0u) ? raw_id_mask : ((raw_id_mask & 0x00FFFFFFu) | 0xFF000000u);
+    uint raw_contrib_flags = tlas_src.Load(src + 52u);
+    uint contrib_flags = (preserve_flags != 0u) ? (raw_contrib_flags & 0x0FFFFFFFu) : (raw_contrib_flags & 0x00FFFFFFu);
     uint blas_addr_256 = tlas_src.Load(src + 60u);
     uint3 blas_info = lookup_blas(blas_addr_256);
     uint2 blas_va = blas_info.xy;
@@ -1007,35 +1053,56 @@ impl HwBvhManager {
         );
 
         // Step 2: Query DXR 1.1 BLAS prebuild sizes.
-        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: if victory_shader::emit::hw_bvh_alpha() {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
-            } else {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
-            },
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: 0,
-                    IndexFormat: DXGI_FORMAT_UNKNOWN,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: 0,
-                    VertexCount: tri_count * 3,
-                    IndexBuffer: 0,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: verts_va,
-                        StrideInBytes: 12,
+        let split_opaque = false;
+        let geoms = [
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: if split_opaque || !victory_shader::emit::hw_bvh_alpha() {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                } else {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                },
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va,
+                            StrideInBytes: 12,
+                        },
                     },
                 },
             },
-        };
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va + verts_bytes,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            },
+        ];
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: 1,
+            NumDescs: if split_opaque { 2 } else { 1 },
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: &geom,
+                pGeometryDescs: geoms.as_ptr(),
             },
         };
         let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -1245,12 +1312,14 @@ impl HwBvhManager {
         let passes = passes(&self.device)?;
         let tri_count = node_count.checked_mul(4)?;
         let verts_bytes = u64::from(tri_count) * 36;
+        let split_opaque = false;
+        let alloc_verts_bytes = verts_bytes;
         let remap_bytes = u64::from(tri_count) * 4;
 
         let verts_buf = Self::ensure_scratch(
             &self.device,
             &mut self.extract_verts,
-            verts_bytes,
+            alloc_verts_bytes,
             "victory: hw_bvh extract verts",
         )?;
         host_list.keep(&verts_buf.res);
@@ -1304,35 +1373,55 @@ impl HwBvhManager {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         );
 
-        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: if victory_shader::emit::hw_bvh_alpha() {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
-            } else {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
-            },
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: 0,
-                    IndexFormat: DXGI_FORMAT_UNKNOWN,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: 0,
-                    VertexCount: tri_count * 3,
-                    IndexBuffer: 0,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: verts_va,
-                        StrideInBytes: 12,
+        let geoms = [
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: if split_opaque || !victory_shader::emit::hw_bvh_alpha() {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                } else {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                },
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va,
+                            StrideInBytes: 12,
+                        },
                     },
                 },
             },
-        };
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va + verts_bytes,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            },
+        ];
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: 1,
+            NumDescs: if split_opaque { 2 } else { 1 },
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: &geom,
+                pGeometryDescs: geoms.as_ptr(),
             },
         };
         let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -1657,12 +1746,18 @@ impl HwBvhManager {
         let passes = passes(&self.device)?;
         let tri_count = node_count.checked_mul(4)?;
         let verts_bytes = u64::from(tri_count) * 36;
+        let split_opaque = opaque_split() && victory_shader::emit::hw_bvh_alpha();
+        let alloc_verts_bytes = if split_opaque {
+            verts_bytes.checked_mul(2)?
+        } else {
+            verts_bytes
+        };
         let remap_bytes = u64::from(tri_count) * 4;
 
         let verts_buf = Self::ensure_scratch(
             &self.device,
             &mut self.extract_verts,
-            verts_bytes,
+            alloc_verts_bytes,
             "victory: hw_bvh extract verts",
         )?;
         host_list.keep(&verts_buf.res);
@@ -1703,7 +1798,8 @@ impl HwBvhManager {
         let prim_remap = pool_buf.res.clone();
         let remap_va = pool_va + u64::from(prim_remap_off);
 
-        let constants = [0u32, node_count, node_base_offset, 0u32];
+        let split_stride = if split_opaque { verts_bytes as u32 } else { 0u32 };
+        let constants = [0u32, node_count, node_base_offset, split_stride];
         // SAFETY: valid root signature, PSO, and root descriptors.
         unsafe {
             list.SetComputeRootSignature(&passes.extract_tris.root);
@@ -1723,35 +1819,55 @@ impl HwBvhManager {
         );
         verts_buf.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-        let geom = D3D12_RAYTRACING_GEOMETRY_DESC {
-            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: if victory_shader::emit::hw_bvh_alpha() {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
-            } else {
-                D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
-            },
-            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                    Transform3x4: 0,
-                    IndexFormat: DXGI_FORMAT_UNKNOWN,
-                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                    IndexCount: 0,
-                    VertexCount: tri_count * 3,
-                    IndexBuffer: 0,
-                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                        StartAddress: verts_va,
-                        StrideInBytes: 12,
+        let geoms = [
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: if split_opaque || !victory_shader::emit::hw_bvh_alpha() {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+                } else {
+                    D3D12_RAYTRACING_GEOMETRY_FLAG_NONE
+                },
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va,
+                            StrideInBytes: 12,
+                        },
                     },
                 },
             },
-        };
+            D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_NONE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: tri_count * 3,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                            StartAddress: verts_va + verts_bytes,
+                            StrideInBytes: 12,
+                        },
+                    },
+                },
+            },
+        ];
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
             Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
-            NumDescs: 1,
+            NumDescs: if split_opaque { 2 } else { 1 },
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                pGeometryDescs: &geom,
+                pGeometryDescs: geoms.as_ptr(),
             },
         };
         let mut prebuild = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
@@ -1977,7 +2093,7 @@ impl HwBvhManager {
             MISS_CAP,
             tlas_elem_offset,
             slot_bias,
-            0u32,
+            u32::from(opaque_split()),
         ];
         // SAFETY: valid root signature, PSO, and root descriptors.
         unsafe {

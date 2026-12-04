@@ -181,6 +181,35 @@ impl Shader {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
                 }
+                // `VICTORY_DUMP_HASH=<hex[,hex...]>`: dump only matching 16-digit shader
+                // hashes (`.cdxil` + `.dxil`) to `Z:\tmp` (or `std::env::temp_dir()`),
+                // firing on first use even when served from the shader cache.
+                if let Ok(want) = std::env::var("VICTORY_DUMP_HASH") {
+                    if want
+                        .split(',')
+                        .any(|h| h.trim().eq_ignore_ascii_case(&self.hash))
+                    {
+                        let z_tmp = std::path::PathBuf::from(r"Z:\tmp");
+                        let dir = if z_tmp.is_dir() {
+                            z_tmp
+                        } else {
+                            std::env::temp_dir()
+                        };
+                        let stem = format!("{}.{}", self.hash, self.stage);
+                        let cdxil_path = dir.join(format!("{stem}.cdxil"));
+                        let dxil_path = dir.join(format!("{stem}.dxil"));
+                        let _ = std::fs::write(&cdxil_path, &self.container);
+                        if let Ok(t) = &done {
+                            let _ = std::fs::write(&dxil_path, &t.host.dxil);
+                        }
+                        tracing::info!(
+                            hash = %self.hash,
+                            cdxil = %cdxil_path.display(),
+                            dxil = %dxil_path.display(),
+                            "dumped shader via VICTORY_DUMP_HASH"
+                        );
+                    }
+                }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(

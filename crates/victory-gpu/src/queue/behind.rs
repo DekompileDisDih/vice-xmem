@@ -1100,6 +1100,9 @@ pub(super) fn line(frames: f64) {
     let pd: [f64; 6] = std::array::from_fn(|i| {
         crate::host::PREP_DEF_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames
     });
+    let pr: [f64; 4] = std::array::from_fn(|i| {
+        crate::host::PRELUDE_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames
+    });
     tracing::info!(
         target: "stats",
         map_calls = crate::two(map_calls),
@@ -1116,6 +1119,10 @@ pub(super) fn line(frames: f64) {
         def_placed = crate::two(pd[1]),
         def_host = crate::two(pd[2]),
         def_prel = crate::two(pd[3]),
+        prel_prep = crate::two(pr[0]),
+        prel_take = crate::two(pr[1]),
+        prel_rec = crate::two(pr[2]),
+        prel_close = crate::two(pr[3]),
         def_fill = crate::two(pd[4]),
         def_flush = crate::two(pd[5]),
         prep_card_ms = crate::two(prep_card_ms),

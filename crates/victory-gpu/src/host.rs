@@ -583,6 +583,12 @@ pub(crate) static ASYNC_MAP_STATS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PREP_DEF_US: [std::sync::atomic::AtomicU64; 6] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Per-frame microsecond breakdown of `HostList::prelude()` (`def_prel`):
+/// `[0]` setup (barriers/twins/card::take), `[1]` `take_prelude()`,
+/// `[2]` `Reset` + commands (`uploads`/barriers/`record`), `[3]` `list.Close()`.
+pub(crate) static PRELUDE_US: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Per-frame microsecond breakdown of `victory-submit` inside `Job::go`:
 /// `[0]` pre-flight wait, `[1]` heap sync, `[2]` sweep, `[3]` ExecuteCommandLists,
 /// `[4]` post-submit settle/land, `[5]` present, `[6]` preparing, `[7]` Job::Map,
@@ -1557,6 +1563,131 @@ mod keep_tests {
 }
 
 const PRELUDE_POOL_IDLE_MS: u64 = 30000;
+
+/// Share a single `ID3D12CommandAllocator` across all prelude command lists in
+/// the same submission (`VICTORY_SHARED_PRELUDE_ALLOC=1`, off by default),
+/// resetting one allocator per submission instead of one per prelude list
+/// (~80–100 `vkResetCommandPool` calls/frame in `vkd3d-proton`).
+fn shared_prelude_alloc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_SHARED_PRELUDE_ALLOC").is_some_and(|v| v == "1")
+    })
+}
+
+struct PooledAlloc {
+    allocator: Aged,
+    fence: u64,
+    sent: u64,
+}
+
+struct PooledList {
+    list: ID3D12GraphicsCommandList,
+    fence: u64,
+}
+
+static PRELUDE_ALLOC_POOL: Mutex<Vec<PooledAlloc>> = Mutex::new(Vec::new());
+static PRELUDE_LIST_POOL: Mutex<Vec<PooledList>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+struct SharedPreludeBatch {
+    alloc: Option<PooledAlloc>,
+    lists: Vec<PooledList>,
+    completed: Option<u64>,
+}
+
+impl SharedPreludeBatch {
+    fn take(&mut self, host: &Host) -> Option<(&ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        let completed = *self
+            .completed
+            .get_or_insert_with(|| unsafe { host.fence.GetCompletedValue() });
+        if self.alloc.is_none() {
+            let taken_alloc = {
+                let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.iter()
+                    .rposition(|p| p.fence <= completed)
+                    .map(|at| pool.remove(at))
+            };
+            let alloc = if let Some(mut a) = taken_alloc {
+                if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false)
+                    && let Err(e) = unsafe { a.allocator.0.Reset() }
+                {
+                    fail(format_args!(
+                        "a shared prelude allocator did not reset ({e})"
+                    ));
+                }
+                a
+            } else {
+                // SAFETY: valid D3D12 device.
+                let raw: ID3D12CommandAllocator = unsafe {
+                    host.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                }
+                .ok()?;
+                PooledAlloc {
+                    allocator: (raw, now_ms()),
+                    fence: 0,
+                    sent: 0,
+                }
+            };
+            self.alloc = Some(alloc);
+        }
+        let alloc_ref = &self.alloc.as_ref()?.allocator.0;
+        let taken_list = {
+            let mut pool = PRELUDE_LIST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.iter()
+                .rposition(|p| p.fence <= completed)
+                .map(|at| pool.remove(at).list)
+        };
+        let list = if let Some(l) = taken_list {
+            l
+        } else {
+            // SAFETY: valid device and allocator; closed immediately so `record` can `Reset` it.
+            let l: ID3D12GraphicsCommandList = unsafe {
+                host.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    alloc_ref,
+                    None,
+                )
+            }
+            .ok()?;
+            // SAFETY: freshly opened command list.
+            unsafe { l.Close() }.ok()?;
+            l
+        };
+        Some((alloc_ref, list))
+    }
+
+    fn push(&mut self, list: ID3D12GraphicsCommandList) {
+        self.lists.push(PooledList { list, fence: 0 });
+    }
+
+    fn sent(self, fence: u64, completed: u64) {
+        if let Some(mut alloc) = self.alloc {
+            let now = now_ms();
+            alloc.fence = fence;
+            alloc.sent = now;
+            let gone: Vec<PooledAlloc> = {
+                let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let n = pool
+                    .iter()
+                    .take_while(|p| {
+                        p.fence <= completed && now.saturating_sub(p.sent) > PRELUDE_POOL_IDLE_MS
+                    })
+                    .count();
+                let gone = pool.drain(..n).collect();
+                pool.push(alloc);
+                gone
+            };
+            drop(gone);
+        }
+        if !self.lists.is_empty() {
+            let mut pool = PRELUDE_LIST_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.extend(self.lists.into_iter().map(|p| PooledList { fence, ..p }));
+        }
+    }
+}
 
 struct Pooled {
     allocator: Aged,
@@ -2606,17 +2737,15 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`VICTORY_LATE_WAIT_LISTS`, default `512`, minimum `1`; `=256` was the
-/// value before, which barely held a single 210–250 list frame and stalled
-/// the submitting thread waiting on `lists in the air`). Dynamic descriptor
-/// slots comfortably hold two frames in flight.
+/// (`VICTORY_LATE_WAIT_LISTS`, default `256`, minimum `1`; `=512` queues 2+
+/// frames in flight and regresses `VICTORY_ASYNC_MAP=1` pending-unmap stalls).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("VICTORY_LATE_WAIT_LISTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(512)
+            .unwrap_or(256)
             .max(1)
     })
 }
@@ -4826,12 +4955,13 @@ impl Host {
             && runs.iter().all(|l| l.is_compute)
             && self.compute_queue.is_some();
         let mut pooled = Vec::new();
+        let mut shared_prelude = SharedPreludeBatch::default();
         let mut prelude_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         for list in runs {
             let uploads = list.run_deferred(&mut batch, &air);
             firsts.push(lists.len());
             let t_prel = crate::clock::Instant::now();
-            if let Some(prelude) = list.prelude(&uploads, &mut pooled) {
+            if let Some(prelude) = list.prelude(&uploads, &mut pooled, &mut shared_prelude) {
                 if use_compute {
                     prelude_lists.push(Some(prelude));
                 } else {
@@ -4948,11 +5078,11 @@ impl Host {
                     })()
                 };
                 ASYNC_COMPUTE_SUBS.fetch_add(1, Ordering::Relaxed);
+                let completed = unsafe { self.fence.GetCompletedValue() };
                 if !pooled.is_empty() {
-                    preludes_sent(pooled, *submitted, unsafe {
-                        self.fence.GetCompletedValue()
-                    });
+                    preludes_sent(pooled, *submitted, completed);
                 }
+                shared_prelude.sent(*submitted, completed);
                 if let Err(e) = signalled {
                     fail(format_args!(
                         "an async compute submission could not be signalled ({e})"
@@ -5014,9 +5144,9 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 self.card_sent();
-                preludes_sent(pooled, *submitted, unsafe {
-                    self.fence.GetCompletedValue()
-                });
+                let completed = unsafe { self.fence.GetCompletedValue() };
+                preludes_sent(pooled, *submitted, completed);
+                shared_prelude.sent(*submitted, completed);
                 SUBMIT_SPLIT_US[10].fetch_add(t_post.elapsed().as_micros() as u64, Ordering::Relaxed);
                 if let Err(e) = signalled {
                     fail(format_args!(
@@ -5082,9 +5212,9 @@ impl Host {
             }
         }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        preludes_sent(pooled, *submitted, completed);
+        shared_prelude.sent(*submitted, completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -5946,7 +6076,9 @@ impl HostList {
         &self,
         uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
         pooled: &mut Vec<Pooled>,
+        shared: &mut SharedPreludeBatch,
     ) -> Option<ID3D12CommandList> {
+        let t_setup = crate::clock::Instant::now();
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -6076,11 +6208,14 @@ impl HostList {
             && arena.is_empty()
             && placed_views.is_empty()
         {
+            PRELUDE_US[0].fetch_add(t_setup.elapsed().as_micros() as u64, Ordering::Relaxed);
             return None;
         }
+        PRELUDE_US[0].fetch_add(t_setup.elapsed().as_micros() as u64, Ordering::Relaxed);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
+            let t_rec = crate::clock::Instant::now();
             list.Reset(allocator, None).and_then(|()| {
                 {
                     #[cfg(feature = "diagnostics")]
@@ -6139,15 +6274,38 @@ impl HostList {
                     let _port = rtstamps::port(|| list, "port: prelude barriers after");
                     list.ResourceBarrier(&barriers);
                 }
-                list.Close()
+                PRELUDE_US[2].fetch_add(t_rec.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let t_close = crate::clock::Instant::now();
+                let res = list.Close();
+                PRELUDE_US[3].fetch_add(t_close.elapsed().as_micros() as u64, Ordering::Relaxed);
+                res
             })
         };
-        let Some(taken) = host().and_then(take_prelude) else {
-            fail(format_args!("no host list for a state prelude"));
+        let out = if shared_prelude_alloc() {
+            let t_take = crate::clock::Instant::now();
+            let Some((alloc, list)) = host().and_then(|h| shared.take(h)) else {
+                fail(format_args!("no host list for a shared state prelude"));
+            };
+            PRELUDE_US[1].fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Err(e) = record(alloc, &list) {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = list.cast().ok();
+            shared.push(list);
+            out
+        } else {
+            let t_take = crate::clock::Instant::now();
+            let Some(taken) = host().and_then(take_prelude) else {
+                fail(format_args!("no host list for a state prelude"));
+            };
+            PRELUDE_US[1].fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if let Err(e) = record(&taken.allocator.0, &taken.list) {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            let out = taken.list.cast().ok();
+            pooled.push(taken);
+            out
         };
-        if let Err(e) = record(&taken.allocator.0, &taken.list) {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
         if !placed_views.is_empty() {
             let mut deferred = self.deferred();
             for (key, copy) in placed_views {
@@ -6155,8 +6313,6 @@ impl HostList {
                 deferred.placed_view_copies.push(copy);
             }
         }
-        let out = taken.list.cast().ok();
-        pooled.push(taken);
         out
     }
 

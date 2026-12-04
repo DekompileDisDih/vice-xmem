@@ -85,3 +85,19 @@
 ### 2026-12-03 — `VICTORY_RT_WAVE_UNIFORM=1` + `VICTORY_STRETCH_MB=1024` (REGRESSION — Reverted)
 - **Result (`play.log`):** Dropped to **`10.0–11.3 FPS` (`88.7–99.9 ms`)** at `8.1k–12.5k` draws (`gpu_wait_ms = 20–42 ms`, `def_prel = 12–33 ms`).
 - **Root Cause:** In RADV ACO, `non_uniform = true` already emits an inline 1-iteration waterfall loop when lanes agree. Wrapping every `global_load_*` and `bvh_node_words` in an explicit DXIL `if (waveAllTrue) { ... } else { ... }` diamond doubled shader code size and VGPR pressure, hurting RDNA 4 occupancy. Reverted cleanly.
+
+### 2026-12-04 — `b11216e` (Upstream `VIctory-xmem` merge + Waves 1–4 from `ReVIctory`/`Darner`/`Vael`) + `VICTORY_CARD_RANK=60`
+- **Wins:**
+  - `VICTORY_POOL_SMALL=1` saved **~1.3–1.5 GB VRAM** (`pool` `4,416 → 2,880–3,136 MB`, total VRAM `11.5–12.1 / 14.5 GB`).
+  - `VICTORY_KEEP_HOST_BUFFERS=1` eliminated command allocator remakes (`0` lists, `0` preludes).
+  - `VICTORY_KEEP_SHOWN=2 VICTORY_PARTLY_CLAMP=1` + `Staging::staged` visibly reduced black/grey texture flickering.
+- **Regression caught & reverted:** `VICTORY_LATE_WAIT_LISTS=512` queued 2+ frames in flight and spiked `VICTORY_ASYNC_MAP=1` `am_stall` (`map_drain_ms = 64–235 ms`). Reverted default back to `256`.
+- **GPU smoking gun (`VICTORY_CARD_RANK=60`):** Single compute shader `[compute a1b20bc47e3c9597]` (`4`-loop `alpha_sample` RT shader, `lifted=4` via `VICTORY_HW_BVH_ALPHA=1`) burned **`33.14 – 41.06 ms/frame`** in dense city scenes while every other shader in the game was `<= 1.41 ms/frame`.
+
+### 2026-12-04 — `VICTORY_HW_BVH_OPAQUE_SPLIT=1` + `VICTORY_SHARED_PRELUDE_ALLOC=1`
+- **Root Cause Fixed (GPU):** Under `VICTORY_HW_BVH_ALPHA=1`, `hw_bvh.rs` marked all BLASes `D3D12_RAYTRACING_GEOMETRY_FLAG_NONE` and zeroed Xbox TLAS `InstanceFlags`/`InstanceMask`, forcing every opaque building/road/car triangle to exit hardware RT traversal into `RayQuery::Proceed()`. `VICTORY_HW_BVH_OPAQUE_SPLIT=1` splits opaque vs. non-opaque triangles per BLAS using bit 0 of Xbox's `geometryIndexAndFlags` (`+48`) and preserves TLAS `InstanceFlags`/`InstanceMask`.
+- **Results (`play.log`):**
+  - **`a1b20bc47e3c9597` GPU time:** **`33.14 – 41.06 ms/frame` → `< 0.35 ms/frame`** (**>100× faster**, fell completely off the Top 20; new `#1` shader is `f22a76fcb967ee59` at `1.87 ms/frame`). Visuals clean (RT lighting, reflections, foliage, fences).
+  - **Medium scenes (`7.2k–8.2k` draws):** **`16.65 – 17.61 FPS`** (`56.8–60.0 ms`, `89–93%` GPU busy, steady-state `prel_take = 0.21 ms`).
+  - **Dense city streaming (`9.4k–12.5k` draws, `16–25 MB/frame` textures):** **`11.86 – 13.28 FPS`** (`75.3–84.3 ms`), **100% CPU-bound on `victory-submit`** (`sender busy_ms = 76–81 ms`, GPU idle `13–29 ms/frame`, `busy_percent = 71.7–82.6%`).
+  - **Next bottlenecks on `victory-submit`:** `map_ms = 26–47 ms` (`map_drain_ms = 15–30 ms` + `map_bind_ms = 6–22 ms`) and `def_prel = 14–36 ms` (`prel_take = 12–24 ms` + `prel_rec = 6–14 ms`).
