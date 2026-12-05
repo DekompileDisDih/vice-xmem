@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld llvm mingw-w64 meson ninja-build python3-mako python3-yaml python3-packaging python3-pip python3-venv glslang-tools libdrm-dev libpciaccess-dev libwayland-dev wayland-protocols libx11-dev libxcb1-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev libexpat1-dev libzstd-dev libelf-dev libfuse2t64 libvulkan-dev pkg-config bison flex patchelf
-          sudo apt-get install -y libx11-xcb-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-keysyms1-dev libxml2-dev wine64-tools
+          sudo apt-get install -y libx11-xcb-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxcb-keysyms1-dev libxml2-dev libffi-dev wine64-tools
           command -v widl-stable
           python3 -m venv "$RUNNER_TEMP/venv"
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
@@ -44,23 +44,27 @@ jobs:
           # Mesa's bundled wayland-protocols 1.49 needs a scanner whose DTD
           # understands the newer protocol attributes (Ubuntu 26.04's 1.24 does not).
           git clone --depth 1 --branch 1.26.0 https://gitlab.freedesktop.org/wayland/wayland.git "$RUNNER_TEMP/wayland-src"
-          meson setup "$RUNNER_TEMP/wayland-build" "$RUNNER_TEMP/wayland-src" --prefix "$RUNNER_TEMP/wayland" --libdir lib --buildtype release -Dlibraries=false -Dtests=false -Ddocumentation=false
+          meson setup "$RUNNER_TEMP/wayland-build" "$RUNNER_TEMP/wayland-src" --prefix "$RUNNER_TEMP/wayland" --libdir lib --buildtype release -Dtests=false -Ddocumentation=false
           meson install -C "$RUNNER_TEMP/wayland-build"
           git clone --depth 1 --branch libdrm-2.4.133 https://gitlab.freedesktop.org/mesa/drm.git "$RUNNER_TEMP/libdrm-src"
           meson setup "$RUNNER_TEMP/libdrm-build" "$RUNNER_TEMP/libdrm-src" --prefix "$RUNNER_TEMP/libdrm" --libdir lib --buildtype release
           meson install -C "$RUNNER_TEMP/libdrm-build"
           export PATH="$RUNNER_TEMP/wayland/bin:$PATH"
           export PKG_CONFIG_PATH="$RUNNER_TEMP/wayland/lib/pkgconfig:$RUNNER_TEMP/libdrm/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          export LD_LIBRARY_PATH="$RUNNER_TEMP/libdrm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/wayland/lib:$RUNNER_TEMP/libdrm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           pkg-config --atleast-version=2.4.133 libdrm
+          test "$(pkg-config --modversion wayland-client)" = "$(pkg-config --modversion wayland-scanner)"
           wayland-scanner --version
           ./valhalla/build.sh drivers
           cp -a "$RUNNER_TEMP/libdrm/lib/"libdrm.so* "$RUNNER_TEMP/libdrm/lib/"libdrm_amdgpu.so* "$VALHALLA_HOME/drivers/mesa/lib/"
+          cp -a "$RUNNER_TEMP/wayland/lib/"libwayland-client.so* "$VALHALLA_HOME/drivers/mesa/lib/"
           patchelf --set-rpath '$ORIGIN' "$VALHALLA_HOME/drivers/mesa/lib/libvulkan_radeon.so"
           patchelf --set-rpath '$ORIGIN' "$VALHALLA_HOME/drivers/mesa/lib/libdrm_amdgpu.so.1"
           mkdir -p "$VALHALLA_HOME/drivers/mesa/share/licenses/libdrm"
           # libdrm carries license notices in its individual source files.
           git -C "$RUNNER_TEMP/libdrm-src" archive HEAD | tar -x -C "$VALHALLA_HOME/drivers/mesa/share/licenses/libdrm"
+          mkdir -p "$VALHALLA_HOME/drivers/mesa/share/licenses/wayland"
+          git -C "$RUNNER_TEMP/wayland-src" archive HEAD | tar -x -C "$VALHALLA_HOME/drivers/mesa/share/licenses/wayland"
           ./valhalla/build.sh release
       - name: Package AppImage
         env:
