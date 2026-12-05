@@ -1,6 +1,4 @@
-//! Camera inputs from the title's fullscreen velocity pass. Take the
-//! camera sample at draw recording, then associate it with an upscale in
-//! command-list submission order.
+//! The title's world camera from its velocity pass, paired with an upscale in submission order.
 
 use std::sync::Mutex;
 
@@ -8,20 +6,10 @@ use crate::host::HostList;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Pose {
-    pub(crate) position: [f32; 3],
-    pub(crate) right: [f32; 3],
-    pub(crate) up: [f32; 3],
-    pub(crate) forward: [f32; 3],
-}
-
-impl Pose {
-    /// The analytical provider does not use the pose.
-    pub(crate) const LEGACY: Self = Self {
-        position: [0.0; 3],
-        right: [1.0, 0.0, 0.0],
-        up: [0.0, 1.0, 0.0],
-        forward: [0.0, 0.0, 1.0],
-    };
+    pub position: [f32; 3],
+    pub up: [f32; 3],
+    pub right: [f32; 3],
+    pub forward: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -39,8 +27,8 @@ pub(crate) const WARNING_AFTER_UPSCALES: u8 = 60;
 
 #[derive(Default)]
 pub(crate) struct MissingCameraWarning {
-    misses: u8,
-    warned: bool,
+    pub(crate) misses: u8,
+    pub(crate) warned: bool,
 }
 
 impl MissingCameraWarning {
@@ -79,8 +67,7 @@ impl Sample {
         {
             return None;
         }
-        // The buffer contains view rotation and its inverse. World-space
-        // camera axes are the rows of the inverse, with backward negated.
+        // View rotation and its inverse; world axes are the inverse's rows, backward negated.
         let axes = [vec3(words, 32), vec3(words, 36), vec3(words, 40)];
         for (i, axis) in axes.iter().enumerate() {
             for (j, other) in axes.iter().enumerate() {
@@ -95,8 +82,8 @@ impl Sample {
         Some(Self {
             pose: Pose {
                 position: vec3(words, 48),
-                right: axes[0],
                 up: axes[1],
+                right: axes[0],
                 forward: axes[2].map(|value| -value),
             },
             viewport,
@@ -105,8 +92,7 @@ impl Sample {
     }
 
     fn matches(self, render: [u32; 2], jitter: [f32; 2]) -> bool {
-        // The velocity shader's projection is in clip space. FidelityFX
-        // takes offsets in pixels. The two paths can use different signs.
+        // Clip-space offset vs pixel jitter, and the two paths may disagree on sign.
         (0..2).all(|axis| {
             let extent = render[axis] as f32;
             let projected = self.projection_offset[axis].abs() * extent * 0.5;
@@ -120,78 +106,40 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
     if size != BUFFER_SIZE {
         return;
     }
-    let mut bytes = [0; 52 * 4];
-    if !crate::host::read_into(address as *const u8, &mut bytes) {
-        return;
-    }
-    let chunks = bytes.as_chunks::<4>().0;
-    let words = std::array::from_fn(|i| f32::from_le_bytes(chunks[i]));
-    let Some(sample) = Sample::decode(&words, viewport) else { return };
-    log(&sample.pose);
-    if !super::ml_enabled() {
-        return;
-    }
-    list.defer_host(move || {
+    let from = address as usize;
+    // At submission, after the copies placed before it, as the GPU will see the buffer.
+    list.defer_host_read(from, 52 * 4, move || {
+        let mut bytes = [0; 52 * 4];
+        if !crate::host::read_into(from as *const u8, &mut bytes) {
+            return;
+        }
+        let chunks = bytes.as_chunks::<4>().0;
+        let words = std::array::from_fn(|i| f32::from_le_bytes(chunks[i]));
+        let Some(sample) = Sample::decode(&words, viewport) else {
+            return;
+        };
         let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
-        // Keep one extra entry to mark overflow. Overflow and ambiguity
-        // both leave the current upscale without a usable camera.
+        // One extra entry marks overflow, which like ambiguity yields no camera.
         if candidates.len() <= MAX_CANDIDATES && !candidates.contains(&sample) {
             candidates.push(sample);
         }
     });
 }
 
-/// `VICTORY_CAMERA_LOG=<file>` (diagnostics): each decoded camera, one
-/// line: milliseconds since 1970, then the forward and up axes in world
-/// space. For measuring how the camera answers the stick and the mouse
-/// (turn rate, dead zone, smoothness), with `VICTORY_STICK` /
-/// `VICTORY_MOUSE_MOVE`. Outside the source tree (docs/asset-policy.md).
-pub(crate) fn log_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CAMERA_LOG").is_some_and(|v| !v.is_empty()))
-}
-
-fn log(pose: &Pose) {
-    use std::io::Write as _;
-    struct Log {
-        file: std::fs::File,
-        lines: String,
-    }
-    static LOG: Mutex<Option<Option<Log>>> = Mutex::new(None);
-    if !log_on() {
-        return;
-    }
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let log = log.get_or_insert_with(|| {
-        let path = std::path::PathBuf::from(std::env::var_os("VICTORY_CAMERA_LOG")?);
-        if let Err(error) = victory_core::ensure_outside_repo(&path) {
-            tracing::warn!(%error, "VICTORY_CAMERA_LOG: not written");
-            return None;
-        }
-        let file = std::fs::File::create(&path).ok()?;
-        tracing::info!(path = %path.display(), "camera axes are written (VICTORY_CAMERA_LOG)");
-        Some(Log { file, lines: String::new() })
-    });
-    let Some(log) = log.as_mut() else { return };
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-    let [fx, fy, fz] = pose.forward;
-    let [ux, uy, uz] = pose.up;
-    use std::fmt::Write as _;
-    let _ = writeln!(log.lines, "{ms:.1} {fx:.5} {fy:.5} {fz:.5} {ux:.4} {uy:.4} {uz:.4}");
-    if log.lines.len() > 4096 {
-        let _ = log.file.write_all(log.lines.as_bytes());
-        log.lines.clear();
-    }
-}
-
 pub(crate) fn take_matching(render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> {
     let mut candidates = CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
     let result = unique_match(&candidates, render, jitter);
     if result.is_none() && !candidates.is_empty() {
-        let observed = candidates.first().map(|s| (s.viewport, s.projection_offset));
-        tracing::debug!(?render, ?jitter, ?observed, candidates = candidates.len(), "no unique camera for the host upscale");
+        let observed = candidates
+            .first()
+            .map(|s| (s.viewport, s.projection_offset));
+        tracing::debug!(
+            ?render,
+            ?jitter,
+            ?observed,
+            candidates = candidates.len(),
+            "no unique camera for the host upscale"
+        );
     }
     candidates.clear();
     result
@@ -205,7 +153,9 @@ fn unique_match(candidates: &[Sample], render: [u32; 2], jitter: [f32; 2]) -> Op
     if candidates.len() > MAX_CANDIDATES {
         return None;
     }
-    let mut fits = candidates.iter().filter(|candidate| candidate.matches(render, jitter));
+    let mut fits = candidates
+        .iter()
+        .filter(|candidate| candidate.matches(render, jitter));
     let pose = fits.next()?.pose;
     fits.all(|candidate| candidate.pose == pose).then_some(pose)
 }
@@ -214,6 +164,7 @@ fn unique_match(candidates: &[Sample], render: [u32; 2], jitter: [f32; 2]) -> Op
 mod tests {
     use super::*;
 
+    #[rustfmt::skip]
     fn words() -> [f32; 52] {
         let mut words = [0.0; 52];
         words[..16].copy_from_slice(&[
@@ -228,10 +179,10 @@ mod tests {
         words[25] = 0.75 / 1080.0;
         words[27] = -1.0;
         words[32..48].copy_from_slice(&[
-            0.0, 1.0, 0.0, 0.0,
-           -1.0, 0.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+             0.0, 1.0, 0.0, 0.0,
+            -1.0, 0.0, 0.0, 0.0,
+             0.0, 0.0, 1.0, 0.0,
+             0.0, 0.0, 0.0, 1.0,
         ]);
         words[48..].copy_from_slice(&[20.0, 40.0, -10.0, 1.0]);
         words

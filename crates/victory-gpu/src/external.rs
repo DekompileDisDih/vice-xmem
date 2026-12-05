@@ -65,6 +65,7 @@ impl Recording<'_> {
                 depth,
                 motion,
                 frame,
+                pose: None,
             },
         );
     }
