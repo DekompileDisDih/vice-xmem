@@ -23,29 +23,20 @@ Measured on Linux (CachyOS, patched RADV + `vkd3d-proton` + Proton-CachyOS `ntsy
 
 ## Quick start
 
-There are two launchers in this repo:
-- **`./valhalla/play.sh`** *(recommended for `VALHALLA_HOME` setups)* — self-contained launcher built by `./valhalla/build.sh`. Reads your machine paths once from `~/.config/vice-xmem/local.env` (kept outside the repo) and runs with all verified vice-xmem defaults (`FSR=1`, `RT_PRESET=performance`, `HW_BVH`, `ASYNC_COMPUTE`, etc.):
-  ```sh
-  ./valhalla/build.sh release
-  ./valhalla/play.sh
-  # Override any setting inline:
-  XOUT=2560x1440 ./valhalla/play.sh
-  VICTORY_HW_BVH=0 ./valhalla/play.sh
-  ```
-- **`./run.sh`** *(upstream VIctory-xmem launcher, kept intact for clean upstream merges)* — uses `./setup.sh` and `run.conf`:
-  ```sh
-  ./setup.sh
-  ./run.sh shaders
-  ./run.sh play
-  ```
+```sh
+./valhalla/build.sh release
+./valhalla/play.sh
+```
 
-- On `./run.sh`, the first run asks for your game folder and writes `run.conf` (or set `GAME=/path/to/your/dump`).
-- The first `play` opens the game once to learn its pipelines: it presses
-  Enter by itself, closes, prepares them all and opens again. Leave it alone
-  until then: several minutes and roughly 8 GiB of cache (empirical). If
-  interrupted, run `play` again to resume.
-- With `VICTORY_WARM=0`, the game opens at once and builds pipelines at first
-  use: missing geometry and stutter at first, improving as the cache fills.
+- Store your machine-local paths (`VALHALLA_HOME`, `WINE_BIN`, `WINESERVER_BIN`, `GAME_EXE`, `SAVES`) once in `~/.config/vice-xmem/local.env` (kept outside the repo) using `VAR="${VAR:-value}"` so CLI overrides always win.
+- `./valhalla/play.sh` enables all verified vice-xmem defaults (`1920x1080`, `FSR=1` FSR 4.1.2 Quality, `RT_PRESET=performance`, `HW_BVH`, `ASYNC_COMPUTE`, `VICTORY_HDR_CLAMP=1`). Override any setting inline:
+  ```sh
+  XOUT=2560x1440 ./valhalla/play.sh        # 1440p output
+  FG=ml ./valhalla/play.sh                 # AMD ML Frame Generation (VICTORY_FIDELITYFX_FRAMEGEN=4)
+  FG=1 ./valhalla/play.sh                  # FSR 3.1 Frame Generation
+  VICTORY_HW_BVH=0 ./valhalla/play.sh      # software BVH fallback
+  ```
+- Pre-translate shaders ahead of time once (~1 minute, no game window): `./valhalla/play.sh shaders`.
 
 ## Requirements
 
