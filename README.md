@@ -13,14 +13,23 @@ obtained copies.
 
 ## Quick start
 
-```sh
-./setup.sh
-./run.sh shaders
-./run.sh play
-```
+There are two launchers in this repo:
+- **`./valhalla/play.sh`** *(recommended for `VALHALLA_HOME` setups)* — self-contained launcher built by `./valhalla/build.sh`. Reads your machine paths once from `~/.config/vice-xmem/local.env` (kept outside the repo) and runs with all verified vice-xmem defaults (`FSR=1`, `RT_PRESET=performance`, `HW_BVH`, `ASYNC_COMPUTE`, etc.):
+  ```sh
+  ./valhalla/build.sh release
+  ./valhalla/play.sh
+  # Override any setting inline:
+  XOUT=2560x1440 ./valhalla/play.sh
+  VICTORY_HW_BVH=0 ./valhalla/play.sh
+  ```
+- **`./run.sh`** *(upstream VIctory-xmem launcher, kept intact for clean upstream merges)* — uses `./setup.sh` and `run.conf`:
+  ```sh
+  ./setup.sh
+  ./run.sh shaders
+  ./run.sh play
+  ```
 
-- The first run asks for your game folder and writes `run.conf`. You can instead
-  set `GAME=/path/to/your/dump` in it.
+- On `./run.sh`, the first run asks for your game folder and writes `run.conf` (or set `GAME=/path/to/your/dump`).
 - The first `play` opens the game once to learn its pipelines: it presses
   Enter by itself, closes, prepares them all and opens again. Leave it alone
   until then: several minutes and roughly 8 GiB of cache (empirical). If

@@ -750,6 +750,8 @@ struct Lower<'a> {
     sick_marks: HashMap<u8, V>,
     /// Opaque RT traversal loops lifted to DXIL `RayQuery` (`VICTORY_HW_BVH=1`).
     rt_loops: rt_lift::LiftedLoops,
+    /// Descriptor-table `(root_slot, dword)` sources bound to `SLOT_TLAS_SLOTS[k]`.
+    tlas_sources: Vec<(u8, u32)>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2777,6 +2779,7 @@ impl<'a> Lower<'a> {
             sick: false,
             sick_marks: HashMap::new(),
             rt_loops: rt_lift::detect(x.p),
+            tlas_sources: Vec::new(),
         }
     }
 

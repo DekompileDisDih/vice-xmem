@@ -384,7 +384,15 @@ pub(crate) struct Ready {
     /// Native DXR 1.1 TLAS GPU VA for this dispatch's TLAS (`0` if not built).
     pub(crate) tlas_va: u64,
     /// Native DXR 1.1 `SLOT_HW_REMAP` GPU VA for this dispatch's TLAS (`0` if not built).
+    #[allow(dead_code)]
     pub(crate) remap_va: u64,
+    /// Per-slot native DXR 1.1 TLAS GPU VAs (`SLOT_TLAS_SLOTS[0..4]`).
+    pub(crate) tlas_vas: [u64; 4],
+    /// Per-slot native DXR 1.1 remap table GPU VAs (`SLOT_HW_REMAP_SLOTS[0..4]`).
+    pub(crate) remap_vas: [u64; 4],
+    /// True when the shader declared explicit `USER_TLAS_SOURCE` table entries
+    /// (so an empty slot binds `empty_tlas` instead of falling back to another TLAS).
+    pub(crate) explicit_tlas_slots: bool,
     /// True if `hw_bvh::sync_frame*` recorded compute work on `list` (caller
     /// must restore compute root signature and PSO).
     pub(crate) hw_bvh_ran: bool,
@@ -1639,6 +1647,7 @@ pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
     addresses: &[u64],
+    tlas_addrs: &[u64],
     written: &[u64],
     constants: &[u32],
     use_: Use,
@@ -1874,15 +1883,24 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     let directory_va = directory.gpu(directory.span().0);
     let mut hw_bvh_ran = false;
-    let mut tlas_va = 0u64;
-    let mut remap_va = 0u64;
+    let mut tlas_vas = [0u64; 4];
+    let mut remap_vas = [0u64; 4];
+    let explicit_tlas_slots = !tlas_addrs.is_empty();
     if use_ == Use::Reads
         && crate::hw_bvh::enabled()
         && let Some(host) = crate::host::host()
     {
         if in_place() {
-            (tlas_va, remap_va, hw_bvh_ran) =
-                crate::hw_bvh::sync_frame_in_place(host, list, addresses, frame);
+            if explicit_tlas_slots {
+                (tlas_vas, remap_vas, hw_bvh_ran) =
+                    crate::hw_bvh::sync_tlas_slots_in_place(host, list, tlas_addrs, frame);
+            } else {
+                let (tva, rva, ran) =
+                    crate::hw_bvh::sync_frame_in_place(host, list, addresses, frame);
+                tlas_vas[0] = tva;
+                remap_vas[0] = rva;
+                hw_bvh_ran = ran;
+            }
         } else if !m.arenas.is_empty() {
             static LAST_FRAME: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1906,8 +1924,11 @@ pub(crate) fn ready(
         directory: directory_va,
         faults: m.faults.2,
         base,
-        tlas_va,
-        remap_va,
+        tlas_va: tlas_vas[0],
+        remap_va: remap_vas[0],
+        tlas_vas,
+        remap_vas,
+        explicit_tlas_slots,
         hw_bvh_ran,
     })
 }

@@ -466,6 +466,12 @@ fn rayquery_dxil_validates_and_traces_on_hardware_rt_cores() {
         assert!((l0.1 - 2.0).abs() < 1e-4, "lane 0 t: {l0:?}");
         assert!((l0.2 - 0.25).abs() < 1e-4 && (l0.3 - 0.25).abs() < 1e-4, "lane 0 bary: {l0:?}");
         assert_eq!((l0.4, l0.5), (0x1111, 0), "lane 0 inst/prim: {l0:?}");
+        let ref_ray = crate::bvh::Ray::new([0.25, 0.25, 0.0], [0.0, 0.0, 1.0], 100.0);
+        let ref_tri = crate::bvh::triangle(&[verts[0], verts[1], verts[2]], 1, 2, &ref_ray);
+        let ref_ff = ref_tri[1] > 0.0;
+        let got_ff = l0.6 != 0;
+        eprintln!("FRONT_FACE PARITY: dxr_got_ff={got_ff} bvh_ref_det={} bvh_ref_ff={ref_ff}", ref_tri[1]);
+        assert_eq!(got_ff, ref_ff, "DXR FrontFace vs bvh::triangle(det > 0) mismatch!");
 
         // Lane 1: Instance 0x2222 (+10 X), Prim 0, t = 2.0, bary = (0.25, 0.25)
         let l1 = lane(1);

@@ -15,7 +15,9 @@ use std::sync::OnceLock;
 
 use super::super::bitcode::{Cast, Term, V};
 use super::super::rayquery::ray_flags;
-use super::super::shader::SLOT_TLAS;
+use super::super::shader::{
+    MAX_HW_TLAS_SLOTS, SLOT_HW_REMAP_SLOTS, SLOT_TLAS_SLOTS, USER_TLAS_SOURCE,
+};
 use super::{Lower, Stop, Val};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
@@ -24,6 +26,7 @@ use crate::ir::{Inst, Program, Reg, Value};
 thread_local! {
     static TEST_HW_BVH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_HW_BVH_ALPHA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_HW_BVH_PAYLOAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Enable hardware ray-tracing traversal-loop lifting to DXIL SM 6.6 `RayQuery`
@@ -47,6 +50,19 @@ pub fn hw_bvh_alpha() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_ALPHA").is_some_and(|v| v == "1"))
+}
+
+/// Enable experimental lifting of BVH loops carrying custom loop-carried
+/// `AhsPayload` live-outs (e.g. GI / irradiance-cache / screen-probe shaders,
+/// `VICTORY_HW_BVH_PAYLOAD=1`, off by default; requires `VICTORY_HW_BVH_ALPHA=1`).
+/// Keyed in `victory-gpu`'s shader cache.
+pub fn hw_bvh_payload() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HW_BVH_PAYLOAD.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_PAYLOAD").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]
@@ -107,6 +123,9 @@ pub(crate) enum OutputKind {
     PassThrough(Value),
     /// Constant 32-bit literal/inline value (e.g. `v_mov_b32 v, const`).
     Const(u32),
+    /// Loop-carried custom payload updated exclusively inside `InlineAHS`
+    /// (`InlineAhsRegion::payloads[idx]`).
+    AhsPayload(usize),
 }
 
 /// Which DXR 1.1 `Candidate*` value an `InlineAHS` input SSA value represents.
@@ -129,6 +148,22 @@ pub(crate) enum CandInput {
     /// Constant 32-bit bits (also used for `old_*` sentinel `-1.0f = 0xBF80_0000`
     /// or dead/inactive `0` values).
     Const(u32),
+    /// Loop-carried custom payload `InlineAhsRegion::payloads[idx]` from `loop_bb`.
+    Payload(usize),
+    /// Current BLAS base address shifted right by 8 (`blas_va >> 8`), reconstructed
+    /// from the Xbox TLAS instance node at `tlas_va + ((InstNodePtr >> 3) << 6) + 60`,
+    /// where `tlas_shr8` is the outside-loop `tlas_va >> 8` value.
+    BlasBaseShr8(Value),
+}
+
+/// A loop-carried 32-bit custom hit payload updated inside `InlineAHS`
+/// (e.g. packed VBuffer / secondary transparent hit distance & material ID).
+#[derive(Debug, Clone)]
+pub(crate) struct AhsPayload {
+    /// Initial value from the loop preheader (defined outside `body`).
+    pub init: Value,
+    /// Incoming `(pred_block_in_ahs, value)` pairs at `ahs.merge`.
+    pub incoming: Vec<(usize, Value)>,
 }
 
 /// A single step rematerialized in `ahs_setup_bb` before entering `ahs.entry`.
@@ -163,6 +198,20 @@ pub(crate) struct InlineAhsRegion {
     /// `0` for boolean-returning AHS blocks.
     /// If the merged probe value != `sentinel`, AHS accepted -> `CommitNonOpaqueTriangleHit()`.
     pub sentinel: u32,
+    /// Loop-carried custom payloads updated inside `blocks` and exported as
+    /// `OutputKind::AhsPayload(idx)`.
+    pub payloads: Vec<AhsPayload>,
+}
+
+/// Instance inclusion mask passed to `RayQuery::TraceRayInline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RayMask {
+    /// Constant 8-bit mask (`0x00..=0xFF`, e.g. `0x58`).
+    Const(u32),
+    /// Dynamic 8-bit mask in an outside-loop SSA value (`v & 0xFF`).
+    Val(Value),
+    /// Dynamic 8-bit mask pre-shifted to bits `24..31` in an outside-loop SSA value (`v >> 24`).
+    Shr24(Value),
 }
 
 /// A matched RT traversal loop ready to be lowered to DXIL `RayQuery`.
@@ -186,11 +235,18 @@ pub(crate) struct RtLoop {
     /// Optional `tmin` (defaults to `0.0` if `None`).
     pub tmin: Option<Value>,
     /// Optional instance mask (defaults to `0xFF` if `None`).
-    pub mask: Option<Value>,
+    pub mask: Option<RayMask>,
     /// True if a triangle hit terminates traversal immediately (shadow/any-hit ray).
     pub any_hit: bool,
+    /// True if the Xbox loop forces non-opaque traversal (`RAY_FLAG_FORCE_NON_OPAQUE`),
+    /// so `InlineAHS` must execute on every triangle including opaque BLAS geometry.
+    pub force_non_opaque: bool,
     /// Optional `InlineAHS` region for alpha-tested loops (`VICTORY_HW_BVH_ALPHA=1`).
     pub ahs: Option<InlineAhsRegion>,
+    /// Scalar load instruction `(block, inst_idx)` supplying this loop's Xbox TLAS
+    /// descriptor (`s_load_dwordx4` / `s_load_dwordx2`), so multi-TLAS shaders
+    /// (`_WithFar`) bind each loop to its exact native TLAS slot.
+    pub tlas_load_site: Option<(usize, usize)>,
     /// Every SSA value defined in `body` (including `header.phis`) that is read
     /// outside `body`, mapped to its `RayQuery` committed-hit output.
     pub outputs: Vec<(Value, OutputKind)>,
@@ -880,38 +936,171 @@ fn exec_word_root(
     v
 }
 
+/// If block `b` is an RDNA `if/else` flip block (`s_andn2_b32/64 exec, s_saved, exec`
+/// followed by `s_cbranch_execz taken`), returns `(saved_exec, taken)`.
+fn andn2_else_branch_info(p: &Program, b: usize) -> Option<([Option<Value>; 2], usize)> {
+    let blk = &p.blocks[b];
+    if !blk.insts.last().is_some_and(|ins| ins.name() == "s_cbranch_execz") {
+        return None;
+    }
+    let crate::ir::Exit::Branch { taken, .. } = blk.exit else {
+        return None;
+    };
+    let ins = blk
+        .insts
+        .iter()
+        .rev()
+        .find(|ins| ins.writes.iter().any(|&(wr, _)| wr == Reg::S(126)))?;
+    let is_64 = match ins.name() {
+        "s_andn2_b32" => false,
+        "s_andn2_b64" => true,
+        _ => return None,
+    };
+    let Fields::Sop { src, .. } = &ins.fields else {
+        return None;
+    };
+    let Operand::Scalar { code, .. } = *src.first()? else {
+        return None;
+    };
+    if code >= 106 {
+        return None;
+    }
+    let saved_lo = ins.read(Reg::S(code))?;
+    let saved_hi = if is_64 {
+        Some(ins.read(Reg::S(code + 1))?)
+    } else {
+        None
+    };
+    Some(([Some(saved_lo), saved_hi], taken))
+}
+
 /// Returns `true` if `exec_b` is guaranteed to be a bitwise subset of `exec_a`
-/// (either equal roots, or `exec_b` is narrowed from `exec_a` via `s_and_saveexec`/`s_and`).
+/// (equal roots, or `exec_b` is narrowed from `exec_a` via `s_and_saveexec` /
+/// `v_cmpx_*` / `s_andn2` / `s_and` / `s_or` / `phi`).
 fn exec_word_subset_of(
     p: &Program,
     def_inst: &HashMap<Value, (usize, Option<usize>)>,
     exec_b: Value,
     exec_a: Value,
 ) -> bool {
-    let target = exec_word_root(p, def_inst, exec_a);
-    let mut cur = exec_word_root(p, def_inst, exec_b);
-    for _ in 0..8 {
-        if cur == target {
-            return true;
-        }
-        let Some(&(b, Some(i))) = def_inst.get(&cur) else {
-            return false;
-        };
-        let inst = &p.blocks[b].insts[i];
-        let nm = inst.name();
-        if matches!(nm, "s_and_saveexec_b32" | "s_and_saveexec_b64")
-            && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
-                Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
-                _ => None,
-            })
-            && let Some(prev) = inst.read(Reg::S(126 + word_off))
-        {
-            cur = exec_word_root(p, def_inst, prev);
+    // Expand `exec_a` through `s_or_b32/64` (e.g. `s_or_b32 exec, exec, s_saved`):
+    // if `exec_b ⊆ x` for ANY disjunct `x` of `exec_a`, then `exec_b ⊆ exec_a`.
+    let mut targets: HashSet<Value> = HashSet::new();
+    let mut twork = vec![exec_word_root(p, def_inst, exec_a)];
+    while let Some(t) = twork.pop() {
+        let rt = exec_word_root(p, def_inst, t);
+        if !targets.insert(rt) || targets.len() > 16 {
             continue;
         }
-        return false;
+        if let Some(&(b, Some(i))) = def_inst.get(&rt) {
+            let inst = &p.blocks[b].insts[i];
+            let nm = inst.name();
+            if matches!(nm, "s_or_b32" | "s_or_b64")
+                && let Fields::Sop { src, .. } = &inst.fields
+                && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                    Reg::S(rc @ (126 | 127)) if w == rt => Some(rc - 126),
+                    _ => None,
+                })
+            {
+                for op in src.iter().take(2) {
+                    if let Operand::Scalar { code, .. } = *op
+                        && let Some(s) = inst.read(Reg::S(code + word_off))
+                    {
+                        twork.push(s);
+                    }
+                }
+            }
+        }
     }
-    false
+
+    fn rec(
+        p: &Program,
+        def_inst: &HashMap<Value, (usize, Option<usize>)>,
+        v: Value,
+        targets: &HashSet<Value>,
+        depth: usize,
+        vis: &mut HashSet<Value>,
+    ) -> bool {
+        let cur = exec_word_root(p, def_inst, v);
+        if targets.contains(&cur) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        // Co-inductive cycle: if `cur` is already on the active recursion stack
+        // (e.g. a loop-header EXEC phi's back-edge), assume `cur ⊆ targets`
+        // while verifying all other (e.g. preheader) edges.
+        if !vis.insert(cur) {
+            return true;
+        }
+        let res = match def_inst.get(&cur) {
+            Some(&(b, None)) => p.blocks[b]
+                .phis
+                .iter()
+                .find(|ph| ph.value == cur)
+                .is_some_and(|ph| {
+                    !ph.args.is_empty()
+                        && ph.args.iter().all(|&a| a == cur || rec(p, def_inst, a, targets, depth - 1, vis))
+                }),
+            Some(&(b, Some(i))) => {
+                let inst = &p.blocks[b].insts[i];
+                let nm = inst.name();
+                if (matches!(nm, "s_and_saveexec_b32" | "s_and_saveexec_b64")
+                    || nm.starts_with("v_cmpx_"))
+                    && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                        Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
+                        _ => None,
+                    })
+                    && let Some(prev) = inst.read(Reg::S(126 + word_off))
+                {
+                    rec(p, def_inst, prev, targets, depth - 1, vis)
+                } else if matches!(nm, "s_andn2_b32" | "s_andn2_b64")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && let Some(&Operand::Scalar { code, .. }) = src.first()
+                    && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                        Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
+                        _ => None,
+                    })
+                    && let Some(s0) = inst.read(Reg::S(code + word_off))
+                {
+                    rec(p, def_inst, s0, targets, depth - 1, vis)
+                } else if matches!(nm, "s_and_b32" | "s_and_b64")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                        Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
+                        _ => None,
+                    })
+                {
+                    src.iter().any(|op| {
+                        matches!(*op, Operand::Scalar { code, .. } if inst
+                            .read(Reg::S(code + word_off))
+                            .is_some_and(|s| rec(p, def_inst, s, targets, depth - 1, vis)))
+                    })
+                } else if matches!(nm, "s_or_b32" | "s_or_b64")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && src.len() >= 2
+                    && let Some(word_off) = inst.writes.iter().find_map(|&(r, w)| match r {
+                        Reg::S(rc @ (126 | 127)) if w == cur => Some(rc - 126),
+                        _ => None,
+                    })
+                {
+                    src.iter().take(2).all(|op| {
+                        matches!(*op, Operand::Scalar { code, .. } if inst
+                            .read(Reg::S(code + word_off))
+                            .is_some_and(|s| rec(p, def_inst, s, targets, depth - 1, vis)))
+                    })
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        vis.remove(&cur);
+        res
+    }
+    let mut vis = HashSet::new();
+    rec(p, def_inst, exec_b, &targets, 32, &mut vis)
 }
 
 /// Returns `true` if `[exec_b_lo, exec_b_hi]` is a bitwise subset of `[exec_a_lo, exec_a_hi]`.
@@ -1521,6 +1710,379 @@ fn find_node_ptr_trackers(
     (inst_defs, tri_defs)
 }
 
+/// Finds the loop-carried `current_bvh_base_shr8` (`blas_va >> 8` in BLAS,
+/// `tlas_va >> 8` in TLAS) by tracing `image_bvh64_intersect_ray` `vaddr[0]`
+/// back through `v_add_co_u32` -> `v_lshlrev_b64(5, base_lo:base_hi)`.
+/// Returns `(base_lo_defs, base_hi_defs, tlas_shr8_val)`.
+fn find_blas_base_shr8(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+) -> (HashSet<Value>, HashSet<Value>, Option<Value>) {
+    let mut base_lo_defs = HashSet::new();
+    let mut base_hi_defs = HashSet::new();
+    let mut tlas_shr8: Option<Value> = None;
+
+    let const_of = |op: Operand| match op {
+        Operand::Literal(bits) => Some(bits),
+        Operand::Const(c) => crate::resource::inline(c),
+        _ => None,
+    };
+
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            if inst.name() != "image_bvh64_intersect_ray" {
+                continue;
+            }
+            let Fields::Image { addr, .. } = &inst.fields else {
+                continue;
+            };
+            let Some(Operand::Vector { reg, .. }) = addr.first().copied() else {
+                continue;
+            };
+            let Some(mut cur) = inst.read(Reg::V(reg)) else {
+                continue;
+            };
+            // Trace `vaddr[0] = (base_shr8 << 5) + node_ptr` back to `v_lshlrev_b64(5, ...)`.
+            let mut work = vec![cur];
+            let mut seen = HashSet::new();
+            while let Some(v) = work.pop() {
+                if !seen.insert(v) || seen.len() > 16 {
+                    continue;
+                }
+                let Some(&(db, Some(di))) = def_inst.get(&v) else {
+                    continue;
+                };
+                if !body.contains(&db) {
+                    continue;
+                }
+                let di_inst = &p.blocks[db].insts[di];
+                let nm = di_inst.name();
+                if nm == "v_lshlrev_b64"
+                    && let Fields::Valu(val) = &di_inst.fields
+                    && val.src.len() >= 2
+                    && const_of(val.src[0]) == Some(5)
+                    && let Operand::Vector { reg: sr, .. } = val.src[1]
+                {
+                    if let Some(lo) = di_inst.read(Reg::V(sr)) {
+                        base_lo_defs.insert(lo);
+                    }
+                    if let Some(hi) = di_inst.read(Reg::V(sr + 1)) {
+                        base_hi_defs.insert(hi);
+                    }
+                } else if (nm.starts_with("v_add_") || nm.starts_with("v_mov"))
+                    && let Fields::Valu(val) = &di_inst.fields
+                {
+                    for op in &val.src {
+                        if let Operand::Vector { reg: sr, .. } = *op
+                            && let Some(r) = di_inst.read(Reg::V(sr))
+                        {
+                            work.push(r);
+                        }
+                    }
+                }
+            }
+            let _ = &mut cur;
+        }
+    }
+
+    // BFS from `base_lo_defs` through `phi`, `v_mov`, `v_cndmask` inside `body`
+    // to find the outside-loop `tlas_shr8` initializer / TLAS-return operand.
+    let mut stack: Vec<Value> = base_lo_defs.iter().copied().collect();
+    let mut visited = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !visited.insert(v) || visited.len() > 128 {
+            continue;
+        }
+        let Some(&(db, idx)) = def_inst.get(&v) else {
+            if tlas_shr8.is_none() {
+                tlas_shr8 = Some(v);
+            }
+            continue;
+        };
+        if !body.contains(&db) {
+            if tlas_shr8.is_none() {
+                tlas_shr8 = Some(v);
+            }
+            continue;
+        }
+        base_lo_defs.insert(v);
+        match idx {
+            None => {
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                    for &a in &ph.args {
+                        stack.push(a);
+                    }
+                }
+            }
+            Some(di) => {
+                let inst = &p.blocks[db].insts[di];
+                let nm = inst.name();
+                if (nm.starts_with("v_mov") || nm.starts_with("v_cndmask"))
+                    && let Fields::Valu(val) = &inst.fields
+                {
+                    let take_n = if nm.starts_with("v_cndmask") { 2 } else { 1 };
+                    for op in val.src.iter().take(take_n).copied() {
+                        match op {
+                            Operand::Vector { reg, .. } => {
+                                if let Some(r) = inst.read(Reg::V(reg)) {
+                                    stack.push(r);
+                                }
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                if let Some(r) = inst.read(Reg::S(code)) {
+                                    stack.push(r);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (base_lo_defs, base_hi_defs, tlas_shr8)
+}
+
+/// Traces `tlas_shr8` (`tlas_va >> 8`) back through scalar shifts, masks, moves,
+/// and phis to the originating `s_load_dwordx4` / `s_load_dwordx2` descriptor
+/// load `(block, inst_idx)`.
+fn find_tlas_load_site(
+    p: &Program,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    start: Value,
+) -> Option<(usize, usize)> {
+    let mut stack = vec![start];
+    let mut visited = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !visited.insert(v) || visited.len() > 64 {
+            continue;
+        }
+        let Some(&(db, idx)) = def_inst.get(&v) else {
+            continue;
+        };
+        match idx {
+            None => {
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                    for &a in &ph.args {
+                        stack.push(a);
+                    }
+                }
+            }
+            Some(di) => {
+                let inst = &p.blocks[db].insts[di];
+                let nm = inst.name();
+                if nm.starts_with("s_load_dwordx") {
+                    return Some((db, di));
+                }
+                if nm.starts_with("s_lshr_")
+                    || nm.starts_with("s_mov_")
+                    || nm.starts_with("s_and_")
+                    || nm.starts_with("v_mov_")
+                    || nm == "v_readfirstlane_b32"
+                {
+                    for &(reg, r) in &inst.reads {
+                        if matches!(reg, Reg::S(c) if c < 106) || matches!(reg, Reg::V(_)) {
+                            stack.push(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the 8-bit DXR `InstanceInclusionMask` tested against `InstanceNode + 48`
+/// (`(InstanceMask << 24) | InstanceID`) inside `body`.
+/// Recognizes `v_and_b32(id_mask, Literal(M << 24))` (constant mask `M`),
+/// `v_and_b32(id_mask, v_mask_shl24)` (dynamic mask), and
+/// `v_and_b32(v_lshrrev_b32(24, id_mask), mask)`.
+/// Detects whether a BVH traversal loop unconditionally forces non-opaque
+/// triangle handling (`RAY_FLAG_FORCE_NON_OPAQUE`), which RDNA DXC lowers as
+/// `v_and_or_b32 dst, src, 3, 8` (putting `0b10` into bits `[5:4]` of the ray
+/// state word after `<< 2` + `v_bfi_b32(0x3C, ...)`) so `InlineAHS` runs on
+/// every triangle, including opaque BLAS geometry.
+fn find_force_non_opaque(p: &Program, body: &HashSet<usize>) -> bool {
+    let const_of = |op: Operand| match op {
+        Operand::Literal(bits) => Some(bits),
+        Operand::Const(c) => crate::resource::inline(c),
+        _ => None,
+    };
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            if inst.name() == "v_and_or_b32"
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.len() >= 3
+                && const_of(val.src[1]) == Some(3)
+                && const_of(val.src[2]) == Some(8)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_instance_mask(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+) -> Option<RayMask> {
+    let is_id_mask_load = |start: Value| -> bool {
+        let mut st = vec![start];
+        let mut vis = HashSet::new();
+        while let Some(v) = st.pop() {
+            if !vis.insert(v) || vis.len() > 32 {
+                continue;
+            }
+            let Some(&(db, idx)) = def_inst.get(&v) else {
+                continue;
+            };
+            if !body.contains(&db) {
+                continue;
+            }
+            let Some(di) = idx else {
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                    for &a in &ph.args {
+                        st.push(a);
+                    }
+                }
+                continue;
+            };
+            let inst = &p.blocks[db].insts[di];
+            let nm = inst.name();
+            if !nm.starts_with("global_load_dword") {
+                continue;
+            }
+            // Dword 0 of `global_load_dword*` from `inst_node + 48` (`v_or_b32(..., 48)`).
+            let is_dw0 = inst.writes.first().is_some_and(|&(_, w)| w == v);
+            if !is_dw0 {
+                continue;
+            }
+            if let Fields::Flat { offset, .. } = &inst.fields
+                && *offset == 48
+            {
+                return true;
+            }
+            if inst.reads.iter().any(|&(r, rv)| {
+                matches!(r, Reg::V(_))
+                    && def_inst.get(&rv).is_some_and(|&(ab, ai)| {
+                        ai.is_some_and(|i| {
+                            let ainst = &p.blocks[ab].insts[i];
+                            ainst.name() == "v_or_b32"
+                                && matches!(&ainst.fields, Fields::Valu(val) if val.src.iter().any(|op| {
+                                    matches!(*op, Operand::Literal(48))
+                                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(48))
+                                }))
+                        })
+                    })
+            }) {
+                return true;
+            }
+        }
+        false
+    };
+
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            if inst.name() != "v_and_b32" {
+                continue;
+            }
+            let Fields::Valu(val) = &inst.fields else {
+                continue;
+            };
+            if val.src.len() < 2 {
+                continue;
+            }
+            for (load_idx, mask_idx) in [(0, 1), (1, 0)] {
+                let Some(lv) = (match val.src[load_idx] {
+                    Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                // Case 1: `v_and_b32(id_mask, mask << 24)`
+                if is_id_mask_load(lv) {
+                    match val.src[mask_idx] {
+                        Operand::Literal(bits)
+                            if (bits & 0x00FF_FFFF) == 0 && (bits >> 24) != 0 =>
+                        {
+                            return Some(RayMask::Const(bits >> 24));
+                        }
+                        Operand::Vector { reg, .. } => {
+                            if let Some(mv) = inst.read(Reg::V(reg)) {
+                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
+                                    return Some(RayMask::Shr24(pre));
+                                }
+                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
+                                    return Some(RayMask::Shr24(mv));
+                                }
+                            }
+                        }
+                        Operand::Scalar { code, .. } if code < 106 => {
+                            if let Some(mv) = inst.read(Reg::S(code)) {
+                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
+                                    return Some(RayMask::Shr24(pre));
+                                }
+                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
+                                    return Some(RayMask::Shr24(mv));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Case 2: `v_and_b32(v_lshrrev_b32(24, id_mask), mask)`
+                if let Some(&(sb, Some(si))) = def_inst.get(&lv)
+                    && body.contains(&sb)
+                    && p.blocks[sb].insts[si].name() == "v_lshrrev_b32"
+                    && let Fields::Valu(sval) = &p.blocks[sb].insts[si].fields
+                    && sval.src.len() >= 2
+                    && (matches!(sval.src[0], Operand::Literal(24))
+                        || matches!(sval.src[0], Operand::Const(c) if crate::resource::inline(c) == Some(24)))
+                    && let Operand::Vector { reg: sreg, .. } = sval.src[1]
+                    && p.blocks[sb].insts[si]
+                        .read(Reg::V(sreg))
+                        .is_some_and(&is_id_mask_load)
+                {
+                    match val.src[mask_idx] {
+                        Operand::Literal(bits) => return Some(RayMask::Const(bits & 0xFF)),
+                        Operand::Const(c) => {
+                            if let Some(bits) = crate::resource::inline(c) {
+                                return Some(RayMask::Const(bits & 0xFF));
+                            }
+                        }
+                        Operand::Vector { reg, .. } => {
+                            if let Some(mv) = inst.read(Reg::V(reg)) {
+                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
+                                    return Some(RayMask::Val(pre));
+                                }
+                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
+                                    return Some(RayMask::Val(mv));
+                                }
+                            }
+                        }
+                        Operand::Scalar { code, .. } if code < 106 => {
+                            if let Some(mv) = inst.read(Reg::S(code)) {
+                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
+                                    return Some(RayMask::Val(pre));
+                                }
+                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
+                                    return Some(RayMask::Val(mv));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Returns `true` if `target` reaches any value in `sources` solely through
 /// `phi`, `v_mov`, `s_mov_b32`, `v_cndmask`, `v_readfirstlane_b32`, and
 /// `v_readlane_b32` data operands inside `body`.
@@ -1741,6 +2303,189 @@ fn only_copy_or_select_in_ahs(p: &Program, ahs_set: &HashSet<usize>, target: Val
     used
 }
 
+/// Checks whether a live-out SSA value `v` is a loop-carried custom payload
+/// modified *exclusively* inside `ahs_set` (with preheader init outside `body`
+/// and a unique `merge` phi capturing its updated values from `ahs_set`).
+/// Returns `(init, aliases_outside_ahs, incoming_at_merge)`.
+#[allow(clippy::too_many_arguments)]
+fn match_ahs_payload(
+    p: &Program,
+    header: usize,
+    preheader_idx: usize,
+    body: &HashSet<usize>,
+    ahs_set: &HashSet<usize>,
+    merge: usize,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    v: Value,
+) -> Option<(Value, HashSet<Value>, Vec<(usize, Value)>)> {
+    let copy_srcs = |inst: &Inst| -> Option<Vec<Value>> {
+        let nm = inst.name();
+        if !nm.starts_with("v_mov") && !nm.starts_with("s_mov") {
+            return None;
+        }
+        let mut out = Vec::new();
+        for &(reg, r) in &inst.reads {
+            if !matches!(reg, Reg::S(106 | 107 | 124 | 126 | 127) | Reg::Scc) {
+                out.push(r);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+
+    // 1. Trace `v` backward through copies/phis in `body \ ahs_set` to find its
+    //    unique loop-header phi `h_v`.
+    let mut header_phis: HashSet<Value> = HashSet::new();
+    let mut work = vec![v];
+    let mut vis = HashSet::new();
+    let mut aliases: HashSet<Value> = HashSet::new();
+    while let Some(c) = work.pop() {
+        if !vis.insert(c) || vis.len() > 128 {
+            continue;
+        }
+        let Some(&(db, di)) = def_inst.get(&c) else {
+            continue;
+        };
+        if !body.contains(&db) || ahs_set.contains(&db) {
+            continue;
+        }
+        if db == header && di.is_none() {
+            header_phis.insert(c);
+            aliases.insert(c);
+            continue;
+        }
+        match di {
+            None => {
+                aliases.insert(c);
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == c) {
+                    for &a in &ph.args {
+                        work.push(a);
+                    }
+                }
+            }
+            Some(ix) => {
+                let srcs = copy_srcs(&p.blocks[db].insts[ix])?;
+                aliases.insert(c);
+                work.extend(srcs);
+            }
+        }
+    }
+    if header_phis.len() != 1 {
+        return None;
+    }
+    let h_v = *header_phis.iter().next().unwrap();
+    let h_phi = p.blocks[header].phis.iter().find(|ph| ph.value == h_v)?;
+    let init = *h_phi.args.get(preheader_idx)?;
+    if def_inst.get(&init).is_some_and(|(db, _)| body.contains(db)) {
+        return None;
+    }
+
+    // 2. Trace `h_v`'s backedge args through copies/phis in `body \ ahs_set`,
+    //    verifying every non-copy write is inside `ahs_set`, and collect the
+    //    unique `merge` phi (or direct `ahs_set` defs) carrying the updated value.
+    let mut merge_phis: HashSet<usize> = HashSet::new();
+    let mut bwork = Vec::new();
+    for (pi, &a) in h_phi.args.iter().enumerate() {
+        if pi != preheader_idx {
+            bwork.push(a);
+        }
+    }
+    let mut bvis = HashSet::new();
+    bvis.insert(h_v);
+    while let Some(c) = bwork.pop() {
+        if !bvis.insert(c) || bvis.len() > 256 {
+            continue;
+        }
+        let Some(&(db, di)) = def_inst.get(&c) else {
+            return None;
+        };
+        if ahs_set.contains(&db) {
+            continue;
+        }
+        if !body.contains(&db) {
+            if c != init {
+                return None;
+            }
+            continue;
+        }
+        if db == merge && di.is_none() {
+            if let Some(m_idx) = p.blocks[merge].phis.iter().position(|ph| ph.value == c) {
+                merge_phis.insert(m_idx);
+                // Also verify any non-`ahs_set` incoming edge of this merge phi
+                // is just `h_v` (or an alias of `h_v`).
+                let mph = &p.blocks[merge].phis[m_idx];
+                for (&pred, &arg) in p.blocks[merge].preds.iter().zip(mph.args.iter()) {
+                    if !ahs_set.contains(&pred) {
+                        bwork.push(arg);
+                    }
+                }
+                continue;
+            }
+        }
+        match di {
+            None => {
+                aliases.insert(c);
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == c) {
+                    for &a in &ph.args {
+                        bwork.push(a);
+                    }
+                }
+            }
+            Some(ix) => {
+                let srcs = copy_srcs(&p.blocks[db].insts[ix])?;
+                aliases.insert(c);
+                bwork.extend(srcs);
+            }
+        }
+    }
+    if merge_phis.len() != 1 {
+        return None;
+    }
+    let m_idx = *merge_phis.iter().next().unwrap();
+    let mph = &p.blocks[merge].phis[m_idx];
+    let mut incoming: Vec<(usize, Value)> = Vec::new();
+    for (&pred, &arg) in p.blocks[merge].preds.iter().zip(mph.args.iter()) {
+        if ahs_set.contains(&pred) {
+            incoming.push((pred, arg));
+        }
+    }
+    if incoming.is_empty() {
+        return None;
+    }
+    // Also collect any `body \ ahs_set` copy/phi that purely aliases `h_v` (reads
+    // inside `ahs_set` may read a copy of `h_v` from the guard/pre-AHS blocks).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in body {
+            if ahs_set.contains(&b) {
+                continue;
+            }
+            for ph in &p.blocks[b].phis {
+                if !aliases.contains(&ph.value)
+                    && !ph.args.is_empty()
+                    && ph.args.iter().all(|a| aliases.contains(a) || *a == init)
+                {
+                    aliases.insert(ph.value);
+                    changed = true;
+                }
+            }
+            for inst in &p.blocks[b].insts {
+                if let Some(srcs) = copy_srcs(inst)
+                    && srcs.len() == 1
+                    && aliases.contains(&srcs[0])
+                {
+                    for &(_, w) in &inst.writes {
+                        if aliases.insert(w) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((init, aliases, incoming))
+}
+
 /// Attempts to isolate a single-entry single-exit `InlineAHS` region inside
 /// `body` containing all `alpha_blocks`, classify its candidate inputs, and
 /// identify a sentinel-based commit probe for `RayQuery::Proceed()`.
@@ -1748,6 +2493,7 @@ fn only_copy_or_select_in_ahs(p: &Program, ahs_set: &HashSet<usize>, target: Val
 fn find_inline_ahs(
     p: &Program,
     header: usize,
+    preheader_idx: usize,
     body: &HashSet<usize>,
     alpha_blocks: &HashSet<usize>,
     bvh_blocks: &HashSet<usize>,
@@ -1756,7 +2502,8 @@ fn find_inline_ahs(
     def_inst: &HashMap<Value, (usize, Option<usize>)>,
     inst_ptr_defs: &HashSet<Value>,
     tri_ptr_defs: &HashSet<Value>,
-    outputs: &[(Value, OutputKind)],
+    outputs: &mut Vec<(Value, OutputKind)>,
+    unclassified: &[Value],
 ) -> Result<InlineAhsRegion, String> {
     // 1. Compute loop-internal dominators starting from `header` (no back-edges to `header`).
     if p.wave64 {
@@ -1814,7 +2561,7 @@ fn find_inline_ahs(
     // 2. Collect all valid SESE `(guard, entry, merge, ahs_set)` containing all `alpha_blocks`,
     //    ordered from smallest to largest, and try each until one cleanly classifies all inputs.
     let mut candidates: Vec<(usize, usize, usize, HashSet<usize>)> = Vec::new();
-    for entry in cand_entries {
+    for &entry in &cand_entries {
         let preds: Vec<usize> = p.blocks[entry]
             .preds
             .iter()
@@ -1887,6 +2634,24 @@ fn find_inline_ahs(
         candidates.push((guard, entry, merge, ahs_set));
     }
     if candidates.is_empty() {
+        if hw_bvh_diag() {
+            let mut ab: Vec<usize> = alpha_blocks.iter().copied().collect();
+            ab.sort_unstable();
+            let mut bb: Vec<usize> = bvh_blocks.iter().copied().collect();
+            bb.sort_unstable();
+            eprintln!(
+                "hw_bvh_diag:   ahs_no_sese header={header} alpha_blocks={ab:?} bvh_blocks={bb:?} cand_entries={cand_entries:?}"
+            );
+            for &e in &cand_entries {
+                let ps: Vec<usize> = p.blocks[e].preds.iter().copied().filter(|pr| body.contains(pr)).collect();
+                let gs: Vec<usize> = if ps.len() == 1 {
+                    p.blocks[ps[0]].exit.successors().into_iter().filter(|s| body.contains(s)).collect()
+                } else {
+                    vec![]
+                };
+                eprintln!("hw_bvh_diag:     dom_cand e={e} preds={ps:?} g_succs={gs:?}");
+            }
+        }
         return Err("ahs_no_sese".to_string());
     }
     candidates.sort_by_key(|(_, _, _, s)| s.len());
@@ -1895,7 +2660,7 @@ fn find_inline_ahs(
     let mut hit_t_phis: HashSet<Value> = HashSet::new();
     let mut ptr_phis: HashSet<Value> = HashSet::new();
     let mut committed_phis: HashSet<Value> = HashSet::new();
-    for &(v, kind) in outputs {
+    for &(v, kind) in outputs.iter() {
         match kind {
             OutputKind::HitT => {
                 hit_t_phis.insert(v);
@@ -2002,6 +2767,37 @@ fn find_inline_ahs(
         set.contains(&x) || copy_reaches_in_body(p, body, def_inst, x, set)
     };
 
+    // Pre-identify any `OutputKind::HitT` that is modified *exclusively* inside
+    // `ahs_set` (a secondary transparent/alpha hit distance, NOT the primary
+    // ray `tmax` / `ray_extent`). Such phis MUST NOT be chosen as `old_probe_phi`
+    // (committing on a secondary transparent update would falsely clip the
+    // primary ray, and upgrading `old_probe_phi` to `AhsPayload` would shadow
+    // the `-1.0f` probe sentinel and commit every non-opaque triangle!).
+    let ray_extent_vals: HashSet<Value> = bvh_sites.iter().map(|&(ops, _)| ops[0]).collect();
+    let mut ahs_only_hit_ts: HashSet<Value> = HashSet::new();
+    for &(ov, okind) in outputs.iter() {
+        if matches!(okind, OutputKind::HitT)
+            && !ray_extent_vals.contains(&ov)
+            && let Some((_, aliases, _)) = match_ahs_payload(
+                p,
+                header,
+                preheader_idx,
+                body,
+                &ahs_set,
+                merge,
+                def_inst,
+                ov,
+            )
+            && !aliases.iter().any(|a| ray_extent_vals.contains(a))
+        {
+            ahs_only_hit_ts.insert(ov);
+            for a in aliases {
+                ahs_only_hit_ts.insert(a);
+            }
+        }
+    }
+
+    // Prefer primary HitT probe (sentinel = -1.0f = 0xBF80_0000), fallback to Tri/InstNodePtr (0xFFFF_FFFF).
     let mut chosen_probe: Option<(Value, u32, Vec<(usize, Value)>)> = None;
     for phi in &p.blocks[merge].phis {
         let mut incoming: Vec<(usize, Value)> = Vec::new();
@@ -2017,11 +2813,15 @@ fn find_inline_ahs(
         for &(_, arg) in &incoming {
             cand_old_inputs.extend(ahs_reachable_inputs(arg));
         }
-        // Prefer HitT probe (sentinel = -1.0f = 0xBF80_0000), fallback to Tri/InstNodePtr (0xFFFF_FFFF).
-        if let Some(&old_t) = cand_old_inputs
-            .iter()
-            .find(|&&x| reaches_set(x, &hit_t_phis) && only_copy_or_select_in_ahs(p, &ahs_set, x))
-        {
+        // Prefer primary HitT probe (sentinel = -1.0f = 0xBF80_0000): MUST reach
+        // the primary `ray_extent` (`ops[0]` of `image_bvh64_intersect_ray`), NEVER
+        // a secondary AHS-private/transparent hit distance (e.g. `10000.0f`).
+        if let Some(&old_t) = cand_old_inputs.iter().find(|&&x| {
+            !ahs_only_hit_ts.contains(&x)
+                && reaches_set(x, &ray_extent_vals)
+                && reaches_set(x, &hit_t_phis)
+                && only_copy_or_select_in_ahs(p, &ahs_set, x)
+        }) {
             chosen_probe = Some((old_t, 0xBF80_0000u32, incoming));
             break;
         }
@@ -2051,29 +2851,71 @@ fn find_inline_ahs(
             if incoming.is_empty() {
                 continue;
             }
-            let is_bool_cndmask = incoming.iter().all(|&(_, arg)| {
-                let Some(&(db, Some(di))) = def_inst.get(&arg) else {
-                    return false;
+            let mut saw_cndmask = false;
+            let mut is_bool_probe = true;
+            let mut work: Vec<Value> = incoming.iter().map(|&(_, a)| a).collect();
+            let mut vis: HashSet<Value> = HashSet::new();
+            while let Some(arg) = work.pop() {
+                if !vis.insert(arg) {
+                    continue;
+                }
+                let Some(&(db, di_opt)) = def_inst.get(&arg) else {
+                    is_bool_probe = false;
+                    break;
                 };
                 if !ahs_set.contains(&db) {
-                    return false;
+                    is_bool_probe = false;
+                    break;
                 }
-                let inst = &p.blocks[db].insts[di];
-                if !inst.name().starts_with("v_cndmask") {
-                    return false;
-                }
-                let Fields::Valu(val) = &inst.fields else {
-                    return false;
+                let Some(di) = di_opt else {
+                    if let Some(sub_phi) = p.blocks[db].phis.iter().find(|ph| ph.value == arg) {
+                        for &a in &sub_phi.args {
+                            work.push(a);
+                        }
+                    } else {
+                        is_bool_probe = false;
+                        break;
+                    }
+                    continue;
                 };
-                if val.src.len() < 2 {
-                    return false;
+                let inst = &p.blocks[db].insts[di];
+                let nm = inst.name();
+                if nm.starts_with("v_cndmask")
+                    && let Fields::Valu(val) = &inst.fields
+                    && val.src.len() >= 2
+                {
+                    match (const_of(val.src[0]), const_of(val.src[1])) {
+                        (Some(0), Some(nz)) | (Some(nz), Some(0)) if nz != 0 => {
+                            saw_cndmask = true;
+                        }
+                        _ => {
+                            is_bool_probe = false;
+                            break;
+                        }
+                    }
+                } else if nm.starts_with("v_mov")
+                    && let Fields::Valu(val) = &inst.fields
+                    && val.src.len() == 1
+                {
+                    if let Some(c) = const_of(val.src[0]) {
+                        if c != 0 && c != 1 && c != u32::MAX {
+                            is_bool_probe = false;
+                            break;
+                        }
+                    } else if let Operand::Vector { reg, .. } = val.src[0]
+                        && let Some(r) = inst.read(Reg::V(reg))
+                    {
+                        work.push(r);
+                    } else {
+                        is_bool_probe = false;
+                        break;
+                    }
+                } else {
+                    is_bool_probe = false;
+                    break;
                 }
-                match (const_of(val.src[0]), const_of(val.src[1])) {
-                    (Some(0), Some(nz)) | (Some(nz), Some(0)) if nz != 0 => true,
-                    _ => false,
-                }
-            });
-            if is_bool_cndmask {
+            }
+            if is_bool_probe && saw_cndmask {
                 // Dummy `old_probe_phi = Value(u32::MAX)` (won't match any real Value);
                 // `sentinel = 0` -> commit iff `probe_val != 0`!
                 chosen_probe = Some((Value(u32::MAX), 0u32, incoming));
@@ -2090,6 +2932,69 @@ fn find_inline_ahs(
         continue;
     };
 
+    // 3b. Match loop-carried custom AHS payloads: every `unclassified` live-out
+    //     MUST be modified exclusively inside `ahs_set`, and any `HitT` in
+    //     `outputs` that is also modified exclusively inside `ahs_set` (e.g.
+    //     secondary transparent/alpha hit distance) is upgraded to `AhsPayload`.
+    let mut payloads: Vec<AhsPayload> = Vec::new();
+    let mut payload_aliases: HashMap<Value, usize> = HashMap::new();
+    let mut extra_outputs: Vec<(Value, OutputKind)> = Vec::new();
+    let mut upgraded_outputs: Vec<(usize, OutputKind)> = Vec::new();
+    let mut payload_ok = true;
+    for &u in unclassified {
+        if let Some((init, aliases, incoming)) = match_ahs_payload(
+            p,
+            header,
+            preheader_idx,
+            body,
+            &ahs_set,
+            merge,
+            def_inst,
+            u,
+        ) {
+            let idx = payloads.len();
+            payloads.push(AhsPayload { init, incoming });
+            for a in aliases {
+                payload_aliases.insert(a, idx);
+            }
+            extra_outputs.push((u, OutputKind::AhsPayload(idx)));
+        } else {
+            last_err = format!("ahs_unmatched_payload({u:?})");
+            payload_ok = false;
+            break;
+        }
+    }
+    if !payload_ok {
+        if hw_bvh_diag() {
+            eprintln!("hw_bvh_diag:   cand entry={entry} merge={merge} n={} err={last_err}", ahs_blocks.len());
+        }
+        continue;
+    }
+    for (oi, &(ov, okind)) in outputs.iter().enumerate() {
+        if matches!(okind, OutputKind::HitT)
+            && ahs_only_hit_ts.contains(&ov)
+            && ov != old_probe_phi
+            && let Some((init, aliases, incoming)) = match_ahs_payload(
+                p,
+                header,
+                preheader_idx,
+                body,
+                &ahs_set,
+                merge,
+                def_inst,
+                ov,
+            )
+            && !aliases.contains(&old_probe_phi)
+        {
+            let idx = payloads.len();
+            payloads.push(AhsPayload { init, incoming });
+            for a in aliases {
+                payload_aliases.insert(a, idx);
+            }
+            upgraded_outputs.push((oi, OutputKind::AhsPayload(idx)));
+        }
+    }
+
     // 4. Collect and classify every value defined in `body \ ahs_set` read inside `ahs_set`.
     let dep_ch = |v: Value, ch: usize| -> bool {
         bvh_sites
@@ -2097,16 +3002,23 @@ fn find_inline_ahs(
             .any(|&(_, res)| depends_on_in_body(p, body, def_inst, v, res[ch]))
     };
 
-    // Compute the backward slice inside `ahs_set` of `probe_incoming` plus all
-    // branch/EXEC-controlling instructions inside `ahs_blocks`. Any input to
-    // `ahs_blocks` outside this slice only feeds dead post-commit writes (e.g.
-    // `BaryU`/`BaryV`/`HitKind` updates that `RayQuery` tracks in hardware) and
-    // cannot affect the accept/reject decision, so it can safely bind to `Const(0)`.
+    // Compute the backward slice inside `ahs_set` of `probe_incoming`, all
+    // `payloads`' incoming values, plus all branch/EXEC-controlling instructions
+    // inside `ahs_blocks`. Any input to `ahs_blocks` outside this slice only
+    // feeds dead post-commit writes (e.g. `BaryU`/`BaryV`/`HitKind` updates
+    // that `RayQuery` tracks in hardware) and can safely bind to `Const(0)`.
     let mut ahs_probe_live: HashSet<Value> = HashSet::new();
     let mut probe_work: Vec<Value> = Vec::new();
     for &(_, pv) in &probe_incoming {
         if ahs_probe_live.insert(pv) {
             probe_work.push(pv);
+        }
+    }
+    for pl in &payloads {
+        for &(_, pv) in &pl.incoming {
+            if ahs_probe_live.insert(pv) {
+                probe_work.push(pv);
+            }
         }
     }
     for &b in &ahs_blocks {
@@ -2126,58 +3038,99 @@ fn find_inline_ahs(
             }
         }
     }
-    while let Some(v) = probe_work.pop() {
-        let Some(&(db, di)) = def_inst.get(&v) else {
-            continue;
-        };
-        if !ahs_set.contains(&db) {
-            continue;
-        }
-        match di {
-            None => {
-                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
-                    for &a in &ph.args {
-                        if ahs_probe_live.insert(a) {
-                            probe_work.push(a);
+    loop {
+        while let Some(v) = probe_work.pop() {
+            let Some(&(db, di)) = def_inst.get(&v) else {
+                continue;
+            };
+            if !ahs_set.contains(&db) {
+                continue;
+            }
+            match di {
+                None => {
+                    if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                        for &a in &ph.args {
+                            if ahs_probe_live.insert(a) {
+                                probe_work.push(a);
+                            }
+                        }
+                    }
+                }
+                Some(i) => {
+                    let inst = &p.blocks[db].insts[i];
+                    for &(reg, r) in &inst.reads {
+                        if matches!(reg, Reg::S(124 | 126 | 127)) {
+                            continue;
+                        }
+                        let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
+                        let is_implicit = is_dst
+                            && match &inst.fields {
+                                Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
+                                    (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
+                                        rr >= sr && rr < sr + dwords
+                                    }
+                                    (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
+                                        rr >= code && rr < code + dwords
+                                    }
+                                    _ => false,
+                                }),
+                                Fields::Image { .. } => {
+                                    !inst.name().contains("_store") && !inst.name().contains("_atomic")
+                                }
+                                _ if inst.name().contains("_load")
+                                    || inst.name().starts_with("ds_read")
+                                    || inst.name().starts_with("s_load")
+                                    || inst.name().starts_with("s_buffer_load") =>
+                                {
+                                    true
+                                }
+                                _ => false,
+                            };
+                        if !is_implicit && ahs_probe_live.insert(r) {
+                            probe_work.push(r);
                         }
                     }
                 }
             }
-            Some(i) => {
-                let inst = &p.blocks[db].insts[i];
-                for &(reg, r) in &inst.reads {
-                    if matches!(reg, Reg::S(124 | 126 | 127)) {
-                        continue;
-                    }
-                    let is_dst = inst.writes.iter().any(|&(wr, _)| wr == reg);
-                    let is_implicit = is_dst
-                        && match &inst.fields {
-                            Fields::Valu(val) => !val.src.iter().any(|op| match (*op, reg) {
-                                (Operand::Vector { reg: sr, dwords }, Reg::V(rr)) => {
-                                    rr >= sr && rr < sr + dwords
-                                }
-                                (Operand::Scalar { code, dwords }, Reg::S(rr)) => {
-                                    rr >= code && rr < code + dwords
-                                }
-                                _ => false,
-                            }),
-                            Fields::Image { .. } => {
-                                !inst.name().contains("_store") && !inst.name().contains("_atomic")
-                            }
-                            _ if inst.name().contains("_load")
-                                || inst.name().starts_with("ds_read")
-                                || inst.name().starts_with("s_load")
-                                || inst.name().starts_with("s_buffer_load") =>
-                            {
-                                true
-                            }
-                            _ => false,
-                        };
-                    if !is_implicit && ahs_probe_live.insert(r) {
-                        probe_work.push(r);
+        }
+        // Register any AHS-private loop-carried `header` phis that are actually
+        // live in `ahs_probe_live` (modified exclusively inside `ahs_set`).
+        let mut added_private = false;
+        for phi in &p.blocks[header].phis {
+            if matches!(phi.reg, Reg::Scc | Reg::S(106 | 107 | 124 | 126 | 127))
+                || payload_aliases.contains_key(&phi.value)
+                || phi.value == old_probe_phi
+                || committed_phis.contains(&phi.value)
+                || unchanged_passthrough(p, body, def_inst, phi.value).is_some()
+            {
+                continue;
+            }
+            if let Some((init, aliases, incoming)) = match_ahs_payload(
+                p,
+                header,
+                preheader_idx,
+                body,
+                &ahs_set,
+                merge,
+                def_inst,
+                phi.value,
+            ) && aliases.iter().any(|a| ahs_probe_live.contains(a))
+            {
+                let idx = payloads.len();
+                for &(_, pv) in &incoming {
+                    if ahs_probe_live.insert(pv) {
+                        probe_work.push(pv);
                     }
                 }
+                payloads.push(AhsPayload { init, incoming });
+                for a in aliases {
+                    payload_aliases.insert(a, idx);
+                }
+                added_private = true;
             }
+        }
+        if !added_private {
+            break;
         }
     }
 
@@ -2281,9 +3234,14 @@ fn find_inline_ahs(
             || nm.starts_with("buffer_load_")
     };
 
+    let (blas_base_lo_defs, blas_base_hi_defs, blas_tlas_shr8) =
+        find_blas_base_shr8(p, body, def_inst);
+
     let classify_direct = |v: Value, is_direct: bool| -> Option<CandInput> {
         if v == old_probe_phi {
             Some(CandInput::Const(sentinel))
+        } else if let Some(&pidx) = payload_aliases.get(&v) {
+            Some(CandInput::Payload(pidx))
         } else if is_direct && !ahs_real_in.contains(&v) {
             Some(CandInput::Const(0))
         } else if reaches_set(v, &committed_phis) && only_copy_or_select_in_ahs(p, &ahs_set, v) {
@@ -2296,6 +3254,14 @@ fn find_inline_ahs(
             Some(CandInput::Const(*cs.iter().next().unwrap()))
         } else if is_hit_kind_in_body(p, body, def_inst, v) {
             Some(CandInput::HitKind)
+        } else if let Some(tlas_shr8) = blas_tlas_shr8
+            && copy_reaches_in_body(p, body, def_inst, v, &blas_base_lo_defs)
+        {
+            Some(CandInput::BlasBaseShr8(tlas_shr8))
+        } else if !blas_base_hi_defs.is_empty()
+            && copy_reaches_in_body(p, body, def_inst, v, &blas_base_hi_defs)
+        {
+            Some(CandInput::Const(0))
         } else if copy_reaches_in_body(p, body, def_inst, v, inst_ptr_defs) {
             Some(CandInput::InstNodePtr)
         } else if copy_reaches_in_body(p, body, def_inst, v, tri_ptr_defs) {
@@ -2432,6 +3398,14 @@ fn find_inline_ahs(
         };
         let inst = &p.blocks[db].insts[di];
         if !is_pure_prologue_op(inst) {
+            if hw_bvh_diag() {
+                let wr_idx = inst.writes.iter().position(|&(_, w)| w == v);
+                eprintln!(
+                    "hw_bvh_diag:   ahs_unclassified_in inst={} b{db}[{di}] wr_idx={wr_idx:?} depth={depth} v={v:?} fields={:?}",
+                    inst.name(),
+                    inst.fields
+                );
+            }
             return Err(format!("ahs_unclassified_in({})", inst.name()));
         }
         if !prologue_seen.contains(&(db, di)) {
@@ -2506,9 +3480,16 @@ fn find_inline_ahs(
         }
     }
     if !cand_ok {
+        if hw_bvh_diag() {
+            eprintln!("hw_bvh_diag:   cand entry={entry} merge={merge} n={} err={last_err}", ahs_blocks.len());
+        }
         continue;
     }
 
+    for (oi, kind) in upgraded_outputs {
+        outputs[oi].1 = kind;
+    }
+    outputs.extend(extra_outputs);
     return Ok(InlineAhsRegion {
         entry,
         merge,
@@ -2517,6 +3498,7 @@ fn find_inline_ahs(
         prologue_steps,
         probe_incoming,
         sentinel,
+        payloads,
     });
     }
     Err(last_err)
@@ -2552,9 +3534,82 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
     let mut loops: Vec<(usize, HashSet<usize>)> = natural_loops(p).into_iter().collect();
     loops.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
+    type ExecGuard = ([Option<Value>; 2], [Option<Value>; 2]);
+    let dom_guards: Vec<Vec<ExecGuard>> = if loops.is_empty() {
+        Vec::new()
+    } else {
+        let doms = dominators(p);
+        let saveexec_info: Vec<Option<(ExecGuard, usize)>> = (0..p.blocks.len())
+            .map(|b| {
+                saveexec_branch_info(p, b)
+                    .map(|(exec_b, mask_b, _, not_taken)| ((exec_b, mask_b), not_taken))
+            })
+            .collect();
+        (0..p.blocks.len())
+            .map(|b| {
+                let Some(ds) = &doms[b] else {
+                    return Vec::new();
+                };
+                let mut guards = Vec::new();
+                for &d in ds {
+                    if d != b
+                        && let Some((g, not_taken)) = saveexec_info[d]
+                        && ds.contains(&not_taken)
+                    {
+                        guards.push(g);
+                    }
+                }
+                guards
+            })
+            .collect()
+    };
+
+    // Collect all outermost candidate BVH loops for fixed-point cross-loop
+    // dead-body pruning: when a shader has multiple BVH loops (e.g. inside an
+    // outer ray-binning loop), lifting them together deletes each loop's
+    // software BVH4 body so dead scratch VGPRs (e.g. child-sorter registers)
+    // carried into another lifted loop's body do not create false live-outs.
+    let mut bvh_candidates: Vec<(usize, HashSet<usize>)> = Vec::new();
+    let mut claimed_cand: HashSet<usize> = HashSet::new();
+    for (h, body) in &loops {
+        if body.iter().any(|b| claimed_cand.contains(b)) {
+            continue;
+        }
+        let has_bvh = body.iter().any(|&b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .any(|inst| bvh_ray_operands(inst).is_some())
+        });
+        if has_bvh {
+            for &b in body {
+                claimed_cand.insert(b);
+            }
+            bvh_candidates.push((*h, body.clone()));
+        }
+    }
+
+    let mut ignored_blocks: HashSet<usize> = HashSet::new();
+    if bvh_candidates.len() > 1 {
+        for (h, body) in &bvh_candidates {
+            for &b in body {
+                if b != *h {
+                    ignored_blocks.insert(b);
+                }
+            }
+        }
+    }
+    let mut extra_live: Vec<(usize, Vec<Value>)> = Vec::new();
+    let mut prev_headers: HashSet<usize> = HashSet::new();
     let mut bvh_loops_seen = 0u32;
     let mut skip_reasons: Vec<String> = Vec::new();
-    for (header, mut body) in loops {
+    let max_passes = if bvh_candidates.len() > 1 { 6 } else { 1 };
+
+    for pass in 0..max_passes {
+        out = LiftedLoops::default();
+        bvh_loops_seen = 0;
+        skip_reasons.clear();
+        for (header, mut body) in loops.clone() {
         // Skip nested inner loops already absorbed by an outer lifted loop.
         if body.iter().any(|b| out.skipped.contains(b) || out.by_header.contains_key(b)) {
             continue;
@@ -2792,12 +3847,13 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 .iter()
                 .rev()
                 .find(|ins| ins.writes.iter().any(|&(wr, _)| wr == Reg::S(126)))
-                .filter(|ins| ins.name().starts_with("s_andn2_"))
+                .filter(|ins| ins.name().starts_with("s_andn2_") || ins.name().starts_with("s_xor_"))
                 .is_some_and(|ins| {
                     let saved = ins.reads.iter().find(|&&(r, _)| !matches!(r, Reg::S(126 | 127)));
                     saved.is_some_and(|&(_, sv)| {
+                        let root = exec_word_root(p, &def_inst, sv);
                         def_block
-                            .get(&sv)
+                            .get(&root)
                             .is_none_or(|db| !body.contains(db) && !post_exit.contains(db))
                     })
                 });
@@ -2831,32 +3887,18 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         let mut outside_phis: HashMap<Value, (usize, &[Value])> = HashMap::new();
         let mut live_work: Vec<(Value, &'static str)> = Vec::new();
         let mut live_visited: HashSet<Value> = HashSet::new();
-        type ExecGuard = ([Option<Value>; 2], [Option<Value>; 2]);
-        let mut active_work: Vec<(Value, (usize, &'static str), Option<ExecGuard>)> = Vec::new();
-        let mut active_visited: HashSet<(Value, Option<ExecGuard>)> = HashSet::new();
-        let block_guard = |start: usize| -> Option<ExecGuard> {
-            let mut cur = start;
-            for _ in 0..8 {
-                let preds = &p.blocks[cur].preds;
-                if preds.len() != 1 {
-                    return None;
-                }
-                let pred = preds[0];
-                if let Some((exec_b, mask_b, _, not_taken)) = saveexec_branch_info(p, pred)
-                    && not_taken == cur
-                {
-                    return Some((exec_b, mask_b));
-                }
-                cur = pred;
-            }
-            None
-        };
+        // Track `(value, user_block, user_exec)` in `active_work` so we can check all
+        // dominating `s_and_saveexec` guards (`dom_guards[user_block]`) and `if/else`
+        // `s_andn2` phantom paths at each post-loop phi edge.
+        let mut active_work: Vec<(Value, (usize, &'static str), usize, [Option<Value>; 2])> =
+            Vec::new();
+        let mut active_visited: HashSet<(Value, usize)> = HashSet::new();
         for (b, block) in p.blocks.iter().enumerate() {
             if body.contains(&b) {
                 continue;
             }
             let in_active = active_blocks.contains(&b);
-            let b_guard = if in_active { block_guard(b) } else { None };
+            let skip_body_insts = ignored_blocks.contains(&b);
             for phi in &block.phis {
                 outside_phis.insert(phi.value, (b, &phi.args));
                 for &arg in &phi.args {
@@ -2866,6 +3908,9 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         live_out.push(arg);
                     }
                 }
+            }
+            if skip_body_insts {
+                continue;
             }
             for inst in &block.insts {
                 for &(reg, r) in &inst.reads {
@@ -2899,14 +3944,39 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         if live_visited.insert(r) {
                             live_work.push((r, inst.name()));
                         }
-                        if in_active && active_visited.insert((r, b_guard)) {
-                            active_work.push((r, (b, inst.name()), b_guard));
+                        if in_active && active_visited.insert((r, b)) {
+                            let uexec = [inst.read(Reg::S(126)), inst.read(Reg::S(127))];
+                            active_work.push((r, (b, inst.name()), b, uexec));
                         }
                     }
                     if def_block.get(&r).is_some_and(|db| body.contains(db))
                         && live_seen.insert(r)
                     {
                         live_out.push(r);
+                    }
+                }
+            }
+        }
+        for &(hdr_j, ref vals) in &extra_live {
+            if hdr_j != header && active_blocks.contains(&hdr_j) {
+                let hdr_exec = [
+                    p.blocks[hdr_j]
+                        .phis
+                        .iter()
+                        .find(|ph| ph.reg == Reg::S(126))
+                        .map(|ph| ph.value),
+                    p.blocks[hdr_j]
+                        .phis
+                        .iter()
+                        .find(|ph| ph.reg == Reg::S(127))
+                        .map(|ph| ph.value),
+                ];
+                for &r in vals {
+                    if live_visited.insert(r) {
+                        live_work.push((r, "lifted_rt_in"));
+                    }
+                    if active_visited.insert((r, hdr_j)) {
+                        active_work.push((r, (hdr_j, "lifted_rt_in"), hdr_j, hdr_exec));
                     }
                 }
             }
@@ -2923,28 +3993,99 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 }
             }
         }
+        // Entry EXEC mask of the loop from its preheader (avoids chasing the
+        // loop latch back-edge in `header`'s EXEC phi): every lane active during
+        // `body` is guaranteed to be a subset of `exit_exec`.
+        let preheader_exec = |reg: Reg| -> Option<Value> {
+            p.blocks[header]
+                .phis
+                .iter()
+                .find(|ph| ph.reg == reg)
+                .and_then(|ph| {
+                    p.blocks[header]
+                        .preds
+                        .iter()
+                        .zip(ph.args.iter())
+                        .find(|&(&pr, _)| pr == preheader_idx)
+                        .map(|(_, &a)| a)
+                })
+                .or_else(|| {
+                    p.blocks[exit]
+                        .phis
+                        .iter()
+                        .find(|ph| ph.reg == reg)
+                        .map(|ph| ph.value)
+                })
+                .or_else(|| {
+                    p.blocks[exit]
+                        .insts
+                        .iter()
+                        .find_map(|ins| ins.read(reg))
+                })
+                .or_else(|| {
+                    p.blocks[header]
+                        .insts
+                        .iter()
+                        .find_map(|ins| ins.read(reg))
+                })
+        };
+        let exit_exec = [preheader_exec(Reg::S(126)), preheader_exec(Reg::S(127))];
         let mut real_live_active: HashMap<Value, (usize, &'static str)> = HashMap::new();
-        while let Some((v, user, guard)) = active_work.pop() {
+        while let Some((v, user, user_b, user_exec)) = active_work.pop() {
             if def_block.get(&v).is_some_and(|db| body.contains(db)) {
                 real_live_active.entry(v).or_insert(user);
             } else if let Some(&(b_phi, args)) = outside_phis.get(&v) {
                 let preds = &p.blocks[b_phi].preds;
+                let guards = &dom_guards[user_b];
                 for (pi, &a) in args.iter().enumerate() {
-                    // Correlated `s_and_saveexec` pruning: if the use is guarded by
+                    // Correlated `s_and_saveexec` pruning: if the use is dominated by
                     // `exec_b & mask_b != 0` and this phi edge is the `execz` skip edge
                     // of `exec_a & mask_a == 0` with `mask_a == mask_b` and `exec_b ⊆ exec_a`,
                     // this phi edge is dynamically infeasible whenever the use executes.
-                    if let Some((exec_b, mask_b)) = guard
+                    if !guards.is_empty()
                         && let Some(&pred) = preds.get(pi)
                         && let Some((exec_a, mask_a, taken, _)) = saveexec_branch_info(p, pred)
                         && taken == b_phi
-                        && mask_a == mask_b
-                        && exec_subset_of(p, &def_inst, exec_b, exec_a)
+                        && guards.iter().any(|&(exec_b, mask_b)| {
+                            mask_a == mask_b && exec_subset_of(p, &def_inst, exec_b, exec_a)
+                        })
                     {
                         continue;
                     }
-                    if active_visited.insert((a, guard)) {
-                        active_work.push((a, user, guard));
+                    // Universal RDNA `if / else` phantom-path pruning:
+                    // When `pred` is an `else`-flip block (`s_andn2 exec, s_saved, exec;
+                    // s_cbranch_execz b_phi`) and either `user_exec ⊆ s_saved` or
+                    // `exit_exec ⊆ s_saved`, any lane active in BOTH `body` and `user_b`
+                    // belongs to `s_saved`. Taking `pred -> b_phi` with any such lane
+                    // implies `exec_if == s_saved != 0`, so `a` (if it is a phi at `pred`)
+                    // cannot arrive via an `s_cbranch_execz pred` skip edge (`exec_if == 0`).
+                    if let Some(&pred) = preds.get(pi)
+                        && let Some((saved_exec, taken)) = andn2_else_branch_info(p, pred)
+                        && taken == b_phi
+                        && (exec_subset_of(p, &def_inst, user_exec, saved_exec)
+                            || exec_subset_of(p, &def_inst, exit_exec, saved_exec))
+                        && let Some(&(b_a, a_args)) = outside_phis.get(&a)
+                        && b_a == pred
+                    {
+                        let a_preds = &p.blocks[pred].preds;
+                        for (api, &aa) in a_args.iter().enumerate() {
+                            if let Some(&pp) = a_preds.get(api)
+                                && p.blocks[pp]
+                                    .insts
+                                    .last()
+                                    .is_some_and(|ins| ins.name() == "s_cbranch_execz")
+                                && matches!(p.blocks[pp].exit, crate::ir::Exit::Branch { taken: t, .. } if t == pred)
+                            {
+                                continue;
+                            }
+                            if active_visited.insert((aa, user_b)) {
+                                active_work.push((aa, user, user_b, user_exec));
+                            }
+                        }
+                        continue;
+                    }
+                    if active_visited.insert((a, user_b)) {
+                        active_work.push((a, user, user_b, user_exec));
                     }
                 }
             }
@@ -2960,8 +4101,10 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 .any(|&(_, res)| depends_on_in_body(p, &body, &def_inst, v, res[ch]))
         };
 
-        // Classify each live-out value. Reject if any live-out value is unknown.
+        // Classify each live-out value. Collect unclassified values so `find_inline_ahs`
+        // can attempt to lift them as loop-carried custom AHS payloads when `hw_bvh_alpha()`.
         let mut outputs = Vec::with_capacity(live_out.len());
+        let mut unclassified_vals: Vec<Value> = Vec::new();
         let mut bad_out: Option<String> = None;
         for v in live_out {
             // Skip EXEC/SCC/M0/VCC control registers if they happen to appear as live-outs.
@@ -3300,7 +4443,8 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                         );
                     }
                     bad_out = Some(format!("{desc}@{user}"));
-                    if !hw_bvh_diag() {
+                    unclassified_vals.push(v);
+                    if !hw_bvh_diag() && !hw_bvh_payload() {
                         break;
                     }
                     continue;
@@ -3309,7 +4453,62 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             outputs.push((v, kind));
         }
 
-        if let Some(desc) = bad_out {
+        // If there are unclassified live-outs and `hw_bvh_payload()` is enabled,
+        // seed `ahs_seed_blocks` with their non-copy leaf def blocks inside `body`
+        // so `find_inline_ahs` can attempt to lift them as loop-carried AHS payloads.
+        let mut ahs_seed_blocks = alpha_blocks.clone();
+        if !unclassified_vals.is_empty() && hw_bvh_payload() {
+            let mut valid_seeds = true;
+            for &u in &unclassified_vals {
+                let mut st = vec![u];
+                let mut vis = HashSet::new();
+                while let Some(c) = st.pop() {
+                    if !vis.insert(c) || vis.len() > 128 {
+                        continue;
+                    }
+                    let Some(&(cb, ci)) = def_inst.get(&c) else {
+                        continue;
+                    };
+                    if !body.contains(&cb) {
+                        continue;
+                    }
+                    match ci {
+                        None => {
+                            if let Some(ph) = p.blocks[cb].phis.iter().find(|ph| ph.value == c) {
+                                for &a in &ph.args {
+                                    st.push(a);
+                                }
+                            }
+                        }
+                        Some(ix) => {
+                            let ni = &p.blocks[cb].insts[ix];
+                            let nm = ni.name();
+                            if nm.starts_with("v_mov") || nm.starts_with("s_mov") {
+                                for &(reg, r) in &ni.reads {
+                                    if !matches!(reg, Reg::S(106 | 107 | 124 | 126 | 127) | Reg::Scc) {
+                                        st.push(r);
+                                    }
+                                }
+                            } else if cb == header || bvh_blocks.contains(&cb) {
+                                valid_seeds = false;
+                                break;
+                            } else {
+                                ahs_seed_blocks.insert(cb);
+                            }
+                        }
+                    }
+                }
+                if !valid_seeds {
+                    break;
+                }
+            }
+            if !valid_seeds {
+                ahs_seed_blocks.clear();
+            }
+        }
+
+        if bad_out.is_some() && ahs_seed_blocks.is_empty() {
+            let desc = bad_out.unwrap();
             if hw_bvh_diag() {
                 eprintln!(
                     "hw_bvh_diag: unclassified header={header} exit={exit} bad={desc} classified_so_far={outputs:?}"
@@ -3318,31 +4517,42 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             skip_reasons.push(format!("unclassified_live_out({desc})"));
             continue;
         }
-        if outputs.is_empty() {
+        if outputs.is_empty() && unclassified_vals.is_empty() {
             skip_reasons.push("no_live_outs".into());
             continue;
         }
 
-        let ahs = if !alpha_blocks.is_empty() {
+        let ahs = if !ahs_seed_blocks.is_empty() {
             match find_inline_ahs(
                 p,
                 header,
+                preheader_idx,
                 &body,
-                &alpha_blocks,
+                &ahs_seed_blocks,
                 &bvh_blocks,
                 &bvh_sites,
                 &def_block,
                 &def_inst,
                 &inst_ptr_defs,
                 &tri_ptr_defs,
-                &outputs,
+                &mut outputs,
+                &unclassified_vals,
             ) {
                 Ok(region) => Some(region),
                 Err(why) => {
-                    if hw_bvh_diag() {
-                        eprintln!("hw_bvh_diag: ahs_skip header={header} exit={exit} why={why}");
+                    if let Some(desc) = bad_out {
+                        if hw_bvh_diag() {
+                            eprintln!(
+                                "hw_bvh_diag: unclassified header={header} exit={exit} bad={desc} ahs_err={why}"
+                            );
+                        }
+                        skip_reasons.push(format!("unclassified_live_out({desc})"));
+                    } else {
+                        if hw_bvh_diag() {
+                            eprintln!("hw_bvh_diag: ahs_skip header={header} exit={exit} why={why}");
+                        }
+                        skip_reasons.push(why);
                     }
-                    skip_reasons.push(why);
                     continue;
                 }
             }
@@ -3360,6 +4570,16 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 out.skipped.insert(b);
             }
         }
+        let (_, _, tlas_s8) = find_blas_base_shr8(p, &body, &def_inst);
+        let tlas_load_site = tlas_s8.and_then(|v| find_tlas_load_site(p, &def_inst, v));
+        let mask = find_instance_mask(p, &body, &def_inst);
+        let force_non_opaque = ahs.is_some() && find_force_non_opaque(p, &body);
+        if hw_bvh_diag() {
+            eprintln!(
+                "hw_bvh_diag: lifted header={header} exit={exit} tlas={tlas_load_site:?} mask={mask:?} fno={force_non_opaque} ahs={}",
+                ahs.is_some()
+            );
+        }
         out.by_header.insert(
             header,
             RtLoop {
@@ -3371,12 +4591,49 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 direction,
                 tmax,
                 tmin: None,
-                mask: None,
+                mask,
                 any_hit: false,
+                force_non_opaque,
                 ahs,
+                tlas_load_site,
                 outputs,
             },
         );
+    }
+
+        if max_passes == 1 {
+            break;
+        }
+        let cur_headers: HashSet<usize> = out.by_header.keys().copied().collect();
+        if pass >= 1 && cur_headers == prev_headers {
+            break;
+        }
+        prev_headers = cur_headers;
+        ignored_blocks = out.skipped.clone();
+        extra_live.clear();
+        for (&hdr_j, rt) in &out.by_header {
+            let mut vals: Vec<Value> = Vec::new();
+            vals.extend_from_slice(&rt.origin);
+            vals.extend_from_slice(&rt.direction);
+            vals.push(rt.tmax);
+            if let Some(t) = rt.tmin {
+                vals.push(t);
+            }
+            if let Some(RayMask::Val(m) | RayMask::Shr24(m)) = rt.mask {
+                vals.push(m);
+            }
+            if let Some(ahs) = &rt.ahs {
+                for &(_, kind) in &ahs.inputs {
+                    if let CandInput::PassThrough(src) | CandInput::BlasBaseShr8(src) = kind {
+                        vals.push(src);
+                    }
+                }
+                for pl in &ahs.payloads {
+                    vals.push(pl.init);
+                }
+            }
+            extra_live.push((hdr_j, vals));
+        }
     }
 
     if bvh_loops_seen > 0 && !cfg!(test) {
@@ -3404,7 +4661,37 @@ impl<'a> Lower<'a> {
         };
 
         let cur = self.cur;
-        let tlas = self.s.root_rtas_handle(SLOT_TLAS);
+        let tlas_idx = rt
+            .tlas_load_site
+            .and_then(|site| self.scalar.get(&site).copied())
+            .and_then(|a| {
+                let rp = *self.x.native.layout.get(a.param)?;
+                if rp.root != crate::RootType::Table
+                    || a.dynamic.is_some()
+                    || a.offset % 32 != 0
+                {
+                    return None;
+                }
+                let key = (rp.slot, a.offset / 4);
+                if let Some(pos) = self.tlas_sources.iter().position(|&k| k == key) {
+                    Some(pos)
+                } else if self.tlas_sources.len() < MAX_HW_TLAS_SLOTS {
+                    let pos = self.tlas_sources.len();
+                    self.tlas_sources.push(key);
+                    let _ = self.host_word(
+                        crate::RootType::Other(USER_TLAS_SOURCE + pos as u32),
+                        key.0,
+                        key.1,
+                    );
+                    Some(pos)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let tlas_slot = SLOT_TLAS_SLOTS[tlas_idx];
+        let remap_slot = SLOT_HW_REMAP_SLOTS[tlas_idx];
+        let tlas = self.s.root_rtas_handle(tlas_slot);
 
         let to_f32 = |l: &mut Self, v: Value| -> Result<V, Stop> {
             let iv = l.i32_of(v).map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?;
@@ -3423,14 +4710,30 @@ impl<'a> Lower<'a> {
             None => self.s.m.f32(0.0f32.to_bits()),
         };
         let mask = match rt.mask {
-            Some(v) => self
-                .i32_of(v)
-                .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?,
+            Some(RayMask::Const(c)) => self.s.m.i32(c & 0xFF),
+            Some(RayMask::Val(v)) => {
+                let raw = self
+                    .i32_of(v)
+                    .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?;
+                let kff = self.s.m.i32(0xFF);
+                self.s.m.bin(cur, super::Bin::And, raw, kff)
+            }
+            Some(RayMask::Shr24(v)) => {
+                let raw = self
+                    .i32_of(v)
+                    .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?;
+                let k24 = self.s.m.i32(24);
+                self.s.m.bin(cur, super::Bin::LShr, raw, k24)
+            }
             None => self.s.m.i32(0xFF),
         };
 
         let mut flags = if rt.ahs.is_some() {
-            ray_flags::NONE
+            if rt.force_non_opaque {
+                ray_flags::FORCE_NON_OPAQUE
+            } else {
+                ray_flags::NONE
+            }
         } else {
             ray_flags::FORCE_OPAQUE
         };
@@ -3442,9 +4745,28 @@ impl<'a> Lower<'a> {
         self.s
             .ray_query_trace_inline(cur, rq, tlas, rf, mask, [ox, oy, oz], tmin, [dx, dy, dz], tmax);
 
+        // Pre-materialize initial values of any loop-carried AHS payloads in `cur`.
+        let payload_inits: Vec<V> = if let Some(ahs) = &rt.ahs {
+            let mut inits = Vec::with_capacity(ahs.payloads.len());
+            for pl in &ahs.payloads {
+                let iv = self
+                    .i32_of(pl.init)
+                    .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?;
+                inits.push(iv);
+            }
+            inits
+        } else {
+            Vec::new()
+        };
+
         let loop_bb = self.s.m.new_block();
         let done_bb = self.s.m.new_block();
         self.s.m.terminate(cur, Term::Br(loop_bb));
+
+        // Create loop-carried payload phis at the head of `loop_bb` (before `Proceed()`).
+        let payload_phis: Vec<V> = (0..payload_inits.len())
+            .map(|_| self.s.m.phi(loop_bb, self.s.t.i32))
+            .collect();
 
         let more = self.s.ray_query_proceed(loop_bb, rq);
         if let Some(ahs) = &rt.ahs {
@@ -3461,100 +4783,163 @@ impl<'a> Lower<'a> {
                 .m
                 .terminate(cand_check_bb, Term::CondBr(is_tri, ahs_setup_bb, loop_bb));
 
-            // Materialize DXR 1.1 candidate inputs in `ahs_setup_bb`.
+            // Materialize DXR 1.1 candidate inputs starting in `ahs_setup_bb`.
+            self.cur = ahs_setup_bb;
             let mut cand_t: Option<V> = None;
             let mut cand_bary: Option<[V; 2]> = None;
             let mut cand_hk: Option<V> = None;
             let mut cand_remap: Option<(V, V)> = None;
+            let mut cand_tri_raw: Option<V> = None;
             let mut cand_tri: Option<V> = None;
-            let mut ensure_cand_remap = |s: &mut super::super::shader::Shader| -> (V, V) {
+            let mut cand_blas_shr8: Option<V> = None;
+            let mut ensure_cand_remap = |s: &mut super::super::shader::Shader, bb: usize| -> (V, V) {
                 *cand_remap.get_or_insert_with(|| {
-                    let remap = s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
-                    let i_idx = s.ray_query_candidate_instance_index(ahs_setup_bb, rq);
+                    let remap = s.root_srv_handle(remap_slot);
+                    let i_idx = s.ray_query_candidate_instance_index(bb, rq);
                     let k3 = s.m.i32(3);
-                    let byte = s.m.bin(ahs_setup_bb, super::Bin::Shl, i_idx, k3);
+                    let byte = s.m.bin(bb, super::Bin::Shl, i_idx, k3);
                     let iu = s.m.undef(s.t.i32);
                     let m2 = s.m.i8(0x3);
                     let align = s.m.i32(4);
                     let r = s.op(
-                        ahs_setup_bb,
+                        bb,
                         "rawBufferLoad.f32",
                         super::Attr::ReadOnly,
                         s.t.res_ret,
                         139,
                         &[remap, byte, iu, m2, align],
                     );
-                    let f0 = s.m.extract(ahs_setup_bb, r, 0);
-                    let f1 = s.m.extract(ahs_setup_bb, r, 1);
+                    let f0 = s.m.extract(bb, r, 0);
+                    let f1 = s.m.extract(bb, r, 1);
                     (
-                        s.m.cast(ahs_setup_bb, Cast::Bitcast, f0, s.t.i32),
-                        s.m.cast(ahs_setup_bb, Cast::Bitcast, f1, s.t.i32),
+                        s.m.cast(bb, Cast::Bitcast, f0, s.t.i32),
+                        s.m.cast(bb, Cast::Bitcast, f1, s.t.i32),
                     )
                 })
             };
+            let mut ensure_cand_tri_raw =
+                |s: &mut super::super::shader::Shader, bb: usize, prim_base: V| -> V {
+                    *cand_tri_raw.get_or_insert_with(|| {
+                        let p_idx = s.ray_query_candidate_primitive_index(bb, rq);
+                        let remap = s.root_srv_handle(remap_slot);
+                        let k2 = s.m.i32(2);
+                        let p_off = s.m.bin(bb, super::Bin::Shl, p_idx, k2);
+                        let byte = s.m.bin(bb, super::Bin::Add, prim_base, p_off);
+                        let iu = s.m.undef(s.t.i32);
+                        let m1 = s.m.i8(0x1);
+                        let align = s.m.i32(4);
+                        let r = s.op(
+                            bb,
+                            "rawBufferLoad.f32",
+                            super::Attr::ReadOnly,
+                            s.t.res_ret,
+                            139,
+                            &[remap, byte, iu, m1, align],
+                        );
+                        let f0 = s.m.extract(bb, r, 0);
+                        s.m.cast(bb, Cast::Bitcast, f0, s.t.i32)
+                    })
+                };
             for &(val, kind) in &ahs.inputs {
+                let bb = self.cur;
                 let iv = match kind {
                     CandInput::HitT => *cand_t.get_or_insert_with(|| {
-                        let f = self.s.ray_query_candidate_t(ahs_setup_bb, rq);
-                        self.s.m.cast(ahs_setup_bb, Cast::Bitcast, f, self.s.t.i32)
+                        let f = self.s.ray_query_candidate_t(bb, rq);
+                        self.s.m.cast(bb, Cast::Bitcast, f, self.s.t.i32)
                     }),
                     CandInput::BaryU => {
                         let [bu, _] = *cand_bary.get_or_insert_with(|| {
-                            let [u, v] = self.s.ray_query_candidate_barycentrics(ahs_setup_bb, rq);
+                            let [u, v] = self.s.ray_query_candidate_barycentrics(bb, rq);
                             [
-                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, u, self.s.t.i32),
-                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, v, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, u, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, v, self.s.t.i32),
                             ]
                         });
                         bu
                     }
                     CandInput::BaryV => {
                         let [_, bv] = *cand_bary.get_or_insert_with(|| {
-                            let [u, v] = self.s.ray_query_candidate_barycentrics(ahs_setup_bb, rq);
+                            let [u, v] = self.s.ray_query_candidate_barycentrics(bb, rq);
                             [
-                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, u, self.s.t.i32),
-                                self.s.m.cast(ahs_setup_bb, Cast::Bitcast, v, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, u, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, v, self.s.t.i32),
                             ]
                         });
                         bv
                     }
                     CandInput::HitKind => *cand_hk.get_or_insert_with(|| {
-                        let ff = self.s.ray_query_candidate_front_face(ahs_setup_bb, rq);
+                        let (_, prim_base) = ensure_cand_remap(&mut self.s, bb);
+                        let raw_tri = ensure_cand_tri_raw(&mut self.s, bb, prim_base);
+                        let ff_raw = self.s.ray_query_candidate_front_face(bb, rq);
+                        let k_sign = self.s.m.i32(0x8000_0000);
+                        let k0 = self.s.m.i32(0);
+                        let odd_bits = self.s.m.bin(bb, super::Bin::And, raw_tri, k_sign);
+                        let odd = self.s.m.cmp(bb, super::pred::NE, odd_bits, k0);
+                        let ff = self.s.m.bin(bb, super::Bin::Xor, ff_raw, odd);
                         let k254 = self.s.m.i32(254);
                         let k255 = self.s.m.i32(255);
-                        self.s.m.select(ahs_setup_bb, ff, k254, k255)
+                        self.s.m.select(bb, ff, k254, k255)
                     }),
-                    CandInput::InstNodePtr => ensure_cand_remap(&mut self.s).0,
+                    CandInput::InstNodePtr => ensure_cand_remap(&mut self.s, bb).0,
                     CandInput::TriNodePtr => *cand_tri.get_or_insert_with(|| {
-                        let (_, prim_base) = ensure_cand_remap(&mut self.s);
-                        let p_idx = self.s.ray_query_candidate_primitive_index(ahs_setup_bb, rq);
-                        let remap = self.s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
-                        let k2 = self.s.m.i32(2);
-                        let p_off = self.s.m.bin(ahs_setup_bb, super::Bin::Shl, p_idx, k2);
-                        let byte = self.s.m.bin(ahs_setup_bb, super::Bin::Add, prim_base, p_off);
-                        let iu = self.s.m.undef(self.s.t.i32);
-                        let m1 = self.s.m.i8(0x1);
-                        let align = self.s.m.i32(4);
-                        let r = self.s.op(
-                            ahs_setup_bb,
-                            "rawBufferLoad.f32",
-                            super::Attr::ReadOnly,
-                            self.s.t.res_ret,
-                            139,
-                            &[remap, byte, iu, m1, align],
-                        );
-                        let f0 = self.s.m.extract(ahs_setup_bb, r, 0);
-                        self.s.m.cast(ahs_setup_bb, Cast::Bitcast, f0, self.s.t.i32)
+                        let (_, prim_base) = ensure_cand_remap(&mut self.s, bb);
+                        let raw_tri = ensure_cand_tri_raw(&mut self.s, bb, prim_base);
+                        let mask31 = self.s.m.i32(0x7FFF_FFFF);
+                        self.s.m.bin(bb, super::Bin::And, raw_tri, mask31)
                     }),
+                    CandInput::BlasBaseShr8(tlas_shr8_val) => {
+                        if let Some(cached) = cand_blas_shr8 {
+                            cached
+                        } else {
+                            let tlas_shr8 = self.i32_of(tlas_shr8_val).map_err(|w| {
+                                Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w })
+                            })?;
+                            let inst_ptr = ensure_cand_remap(&mut self.s, bb).0;
+                            let k8 = self.s.m.i32(8);
+                            let k24 = self.s.m.i32(24);
+                            let k3 = self.s.m.i32(3);
+                            let k29 = self.s.m.i32(29);
+                            let knot7 = self.s.m.i32(!7u32);
+                            let k60 = self.s.m.i32(60);
+                            let tlas_lo = self.s.m.bin(bb, super::Bin::Shl, tlas_shr8, k8);
+                            let tlas_hi = self.s.m.bin(bb, super::Bin::LShr, tlas_shr8, k24);
+                            let inst_aligned = self.s.m.bin(bb, super::Bin::And, inst_ptr, knot7);
+                            let inst_off_lo = self.s.m.bin(bb, super::Bin::Shl, inst_aligned, k3);
+                            let inst_off_hi = self.s.m.bin(bb, super::Bin::LShr, inst_ptr, k29);
+                            let sum_lo = self.s.m.bin(bb, super::Bin::Add, tlas_lo, inst_off_lo);
+                            let carry_i1 = self.s.m.cmp(bb, super::pred::ULT, sum_lo, tlas_lo);
+                            let carry = self.s.m.cast(bb, Cast::ZExt, carry_i1, self.s.t.i32);
+                            let sum_hi0 = self.s.m.bin(bb, super::Bin::Add, tlas_hi, inst_off_hi);
+                            let sum_hi = self.s.m.bin(bb, super::Bin::Add, sum_hi0, carry);
+                            let addr_lo = self.s.m.bin(bb, super::Bin::Or, sum_lo, k60);
+                            let (mem_h, mem_off) = self.memory(addr_lo, sum_hi, None, false);
+                            let bb2 = self.cur;
+                            let iu = self.s.m.undef(self.s.t.i32);
+                            let m1 = self.s.m.i8(0x1);
+                            let align = self.s.m.i32(4);
+                            let r = self.s.op(
+                                bb2,
+                                "rawBufferLoad.f32",
+                                super::Attr::ReadOnly,
+                                self.s.t.res_ret,
+                                139,
+                                &[mem_h, mem_off, iu, m1, align],
+                            );
+                            let f0 = self.s.m.extract(bb2, r, 0);
+                            let loaded = self.s.m.cast(bb2, Cast::Bitcast, f0, self.s.t.i32);
+                            cand_blas_shr8 = Some(loaded);
+                            loaded
+                        }
+                    }
                     CandInput::PassThrough(src) => self
                         .i32_of(src)
                         .map_err(|w| Stop::Fail(crate::ShaderError::Unsupported { offset: 0, what: w }))?,
                     CandInput::Const(bits) => self.s.m.i32(bits),
+                    CandInput::Payload(idx) => payload_phis[idx],
                 };
                 self.vals.insert(val, Val::I32(iv));
             }
-            // Rematerialize any pure pre-AHS prologue ALU instructions & phi aliases in `ahs_setup_bb`.
-            self.cur = ahs_setup_bb;
+            // Rematerialize any pure pre-AHS prologue ALU instructions & phi aliases in `self.cur`.
             for step in &ahs.prologue_steps {
                 match *step {
                     PrologueStep::Inst(pb, pi) => {
@@ -3569,6 +4954,84 @@ impl<'a> Lower<'a> {
                 }
             }
             let ahs_setup_tail = self.cur;
+
+            // Find every forced literal in the BDD `self.x.st.reach[ahs.entry]`
+            // (regardless of BDD variable ordering): if `reach[ahs.entry]` cannot
+            // be satisfied with `atom = false`, then `atom` MUST be `true` for
+            // every lane entering `ahs.entry` (and symmetrically for `atom = true`).
+            // Seeding those forced `Atom::Lane(v)` values in `self.lane_bits`
+            // satisfies `v_add_co_ci_u32` / `s_cbranch_execz` masks that conjoin
+            // `active[ahs.entry]` from skipped `body \ ahs_set` blocks!
+            let k_true = self.s.m.bool(true);
+            let k_false = self.s.m.bool(false);
+            let reach_bdd = self.x.st.reach[ahs.entry];
+            fn bdd_sat_with(
+                bools: &crate::structure::Bools,
+                b: crate::structure::Bool,
+                target: crate::structure::Atom,
+                val: bool,
+                memo: &mut HashMap<crate::structure::Bool, bool>,
+            ) -> bool {
+                if b == crate::structure::Bool::FALSE {
+                    return false;
+                }
+                if b == crate::structure::Bool::TRUE {
+                    return true;
+                }
+                if let Some(&ans) = memo.get(&b) {
+                    return ans;
+                }
+                let Some((atom, lo, hi)) = bools.node(b) else {
+                    return false;
+                };
+                let ans = if atom == target {
+                    bdd_sat_with(bools, if val { hi } else { lo }, target, val, memo)
+                } else {
+                    bdd_sat_with(bools, lo, target, val, memo)
+                        || bdd_sat_with(bools, hi, target, val, memo)
+                };
+                memo.insert(b, ans);
+                ans
+            }
+            for atom in self.x.st.bools.support(reach_bdd) {
+                let crate::structure::Atom::Lane(v) = atom else {
+                    continue;
+                };
+                if self.lane_bits.contains_key(&v) {
+                    continue;
+                }
+                let mut memo = HashMap::new();
+                let sat_f = bdd_sat_with(&self.x.st.bools, reach_bdd, atom, false, &mut memo);
+                if !sat_f {
+                    self.lane_bits.insert(v, k_true);
+                    continue;
+                }
+                memo.clear();
+                let sat_t = bdd_sat_with(&self.x.st.bools, reach_bdd, atom, true, &mut memo);
+                if !sat_t {
+                    self.lane_bits.insert(v, k_false);
+                }
+            }
+            // Also seed any skipped `EXEC` (`Reg::S(126 | 127)`) values defined in
+            // `body \ ahs_set` as `true` for lanes active at `ahs.entry`.
+            let ahs_block_set: HashSet<usize> = ahs.blocks.iter().copied().collect();
+            for &bb_ir in &rt.body {
+                if ahs_block_set.contains(&bb_ir) {
+                    continue;
+                }
+                for phi in &self.x.p.blocks[bb_ir].phis {
+                    if matches!(phi.reg, Reg::S(126 | 127)) {
+                        self.lane_bits.entry(phi.value).or_insert(k_true);
+                    }
+                }
+                for inst in &self.x.p.blocks[bb_ir].insts {
+                    for &(r, w) in &inst.writes {
+                        if matches!(r, Reg::S(126 | 127)) {
+                            self.lane_bits.entry(w).or_insert(k_true);
+                        }
+                    }
+                }
+            }
 
             // Allocate DXIL blocks for each IR block in `ahs.blocks`, temporarily
             // wire `self.block` so `self.exit(ab)` jumps to them (and `ahs.merge` -> `ahs_done_bb`).
@@ -3622,15 +5085,21 @@ impl<'a> Lower<'a> {
                     i += 1;
                 }
                 ahs_tails.insert(ab, self.cur);
+                self.tail[ab] = Some(self.cur);
                 self.exit(ab)?;
             }
 
-            // Fill internal phis of `ahs.blocks`.
+            // Fill internal phis of `ahs.blocks`, resolving critical-edge split
+            // blocks (`self.edges`) and skipping dead edges (`self.killed`).
             for (phi_v, ab, pi) in ahs_phis {
                 let phi = &self.x.p.blocks[ab].phis[pi];
                 let mut incoming = Vec::new();
                 for (&pred, &arg) in self.x.p.blocks[ab].preds.iter().zip(phi.args.iter()) {
-                    if let Some(&pred_bb) = ahs_tails.get(&pred) {
+                    if self.killed.contains(&(pred, ab)) {
+                        continue;
+                    }
+                    if let Some(&tail_bb) = ahs_tails.get(&pred) {
+                        let pred_bb = self.edges.get(&(pred, ab)).copied().unwrap_or(tail_bb);
                         let v = if matches!(phi.reg, Reg::Scc) {
                             match self.vals.get(&arg) {
                                 Some(&Val::Bit(bv)) => bv,
@@ -3652,18 +5121,72 @@ impl<'a> Lower<'a> {
             self.block[ahs.merge] = None;
             self.cur_ir = b;
 
+            // Merge loop-carried custom AHS payloads in `ahs_done_bb` and wire
+            // back to `loop_bb`'s `payload_phis` from `cur`, `cand_check_bb`,
+            // `ahs_done_bb` (reject), and `commit_bb` (accept).
+            for (pidx, pl) in ahs.payloads.iter().enumerate() {
+                let live_inc: Vec<(usize, Value)> = pl
+                    .incoming
+                    .iter()
+                    .copied()
+                    .filter(|&(pred, _)| {
+                        !self.killed.contains(&(pred, ahs.merge)) && ahs_tails.contains_key(&pred)
+                    })
+                    .collect();
+                let next_val = if live_inc.len() == 1 {
+                    let (_, av) = live_inc[0];
+                    self.i32_of(av).unwrap_or(payload_phis[pidx])
+                } else {
+                    let np = self.s.m.phi(ahs_done_bb, self.s.t.i32);
+                    let mut inc = Vec::with_capacity(live_inc.len());
+                    for (pred, arg) in live_inc {
+                        let tail_bb = ahs_tails[&pred];
+                        let pred_bb = self
+                            .edges
+                            .get(&(pred, ahs.merge))
+                            .copied()
+                            .unwrap_or(tail_bb);
+                        let av = self.i32_of(arg).unwrap_or(payload_phis[pidx]);
+                        inc.push((av, pred_bb));
+                    }
+                    self.s.m.set_phi(np, inc);
+                    np
+                };
+                self.s.m.set_phi(
+                    payload_phis[pidx],
+                    vec![
+                        (payload_inits[pidx], cur),
+                        (payload_phis[pidx], cand_check_bb),
+                        (next_val, ahs_done_bb),
+                        (next_val, commit_bb),
+                    ],
+                );
+            }
+
             // Evaluate commit probe in `ahs_done_bb`: if `probe != sentinel`, commit!
-            let probe_val = if ahs.probe_incoming.len() == 1 {
-                let (_, pv) = ahs.probe_incoming[0];
+            let live_probe: Vec<(usize, Value)> = ahs
+                .probe_incoming
+                .iter()
+                .copied()
+                .filter(|&(pred, _)| {
+                    !self.killed.contains(&(pred, ahs.merge)) && ahs_tails.contains_key(&pred)
+                })
+                .collect();
+            let probe_val = if live_probe.len() == 1 {
+                let (_, pv) = live_probe[0];
                 self.i32_of(pv).unwrap_or_else(|_| self.s.m.i32(ahs.sentinel))
             } else {
                 let pv_phi = self.s.m.phi(ahs_done_bb, self.s.t.i32);
-                let mut inc = Vec::with_capacity(ahs.probe_incoming.len());
-                for &(pred, arg) in &ahs.probe_incoming {
-                    if let Some(&pred_bb) = ahs_tails.get(&pred) {
-                        let av = self.i32_of(arg).unwrap_or_else(|_| self.s.m.i32(ahs.sentinel));
-                        inc.push((av, pred_bb));
-                    }
+                let mut inc = Vec::with_capacity(live_probe.len());
+                for (pred, arg) in live_probe {
+                    let tail_bb = ahs_tails[&pred];
+                    let pred_bb = self
+                        .edges
+                        .get(&(pred, ahs.merge))
+                        .copied()
+                        .unwrap_or(tail_bb);
+                    let av = self.i32_of(arg).unwrap_or_else(|_| self.s.m.i32(ahs.sentinel));
+                    inc.push((av, pred_bb));
                 }
                 self.s.m.set_phi(pv_phi, inc);
                 pv_phi
@@ -3695,9 +5218,10 @@ impl<'a> Lower<'a> {
         let mut inst_id: Option<V> = None;
         let mut prim_idx: Option<V> = None;
         let mut remap_pair: Option<(V, V)> = None;
+        let mut committed_tri_raw: Option<V> = None;
         let mut ensure_remap = |s: &mut super::super::shader::Shader| -> (V, V) {
             *remap_pair.get_or_insert_with(|| {
-                let remap = s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
+                let remap = s.root_srv_handle(remap_slot);
                 let raw_i_idx = s.ray_query_committed_instance_index(done_bb, rq);
                 // Guard against undefined/0xFFFFFFFF instance index on ray miss:
                 // root SRVs are unbounded, so an unguarded negative/huge offset
@@ -3723,6 +5247,30 @@ impl<'a> Lower<'a> {
                 (inst_ptr, prim_base)
             })
         };
+        let mut ensure_committed_tri_raw =
+            |s: &mut super::super::shader::Shader, prim_base: V, raw_p_idx: V| -> V {
+                *committed_tri_raw.get_or_insert_with(|| {
+                    let p_idx = s.m.select(done_bb, hit_bool, raw_p_idx, zero);
+                    let remap = s.root_srv_handle(remap_slot);
+                    let k2 = s.m.i32(2);
+                    let p_off = s.m.bin(done_bb, super::Bin::Shl, p_idx, k2);
+                    let raw_byte = s.m.bin(done_bb, super::Bin::Add, prim_base, p_off);
+                    let byte = s.m.select(done_bb, hit_bool, raw_byte, zero);
+                    let iu = s.m.undef(s.t.i32);
+                    let m1 = s.m.i8(0x1);
+                    let align = s.m.i32(4);
+                    let r = s.op(
+                        done_bb,
+                        "rawBufferLoad.f32",
+                        super::Attr::ReadOnly,
+                        s.t.res_ret,
+                        139,
+                        &[remap, byte, iu, m1, align],
+                    );
+                    let f0 = s.m.extract(done_bb, r, 0);
+                    s.m.cast(done_bb, Cast::Bitcast, f0, s.t.i32)
+                })
+            };
 
         for (val, kind) in &rt.outputs {
             let i32_val = match kind {
@@ -3736,7 +5284,16 @@ impl<'a> Lower<'a> {
                 OutputKind::BaryU => self.s.m.cast(done_bb, Cast::Bitcast, bary_u, self.s.t.i32),
                 OutputKind::BaryV => self.s.m.cast(done_bb, Cast::Bitcast, bary_v, self.s.t.i32),
                 OutputKind::HitKind => {
-                    let ff = self.s.ray_query_committed_front_face(done_bb, rq);
+                    let (_, prim_base) = ensure_remap(&mut self.s);
+                    let raw_p_idx = *prim_idx.get_or_insert_with(|| {
+                        self.s.ray_query_committed_primitive_index(done_bb, rq)
+                    });
+                    let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
+                    let ff_raw = self.s.ray_query_committed_front_face(done_bb, rq);
+                    let k_sign = self.s.m.i32(0x8000_0000);
+                    let odd_bits = self.s.m.bin(done_bb, super::Bin::And, raw_tri, k_sign);
+                    let odd = self.s.m.cmp(done_bb, super::pred::NE, odd_bits, zero);
+                    let ff = self.s.m.bin(done_bb, super::Bin::Xor, ff_raw, odd);
                     let k254 = self.s.m.i32(254);
                     let k255 = self.s.m.i32(255);
                     let hk = self.s.m.select(done_bb, ff, k254, k255);
@@ -3751,25 +5308,9 @@ impl<'a> Lower<'a> {
                     let raw_p_idx = *prim_idx.get_or_insert_with(|| {
                         self.s.ray_query_committed_primitive_index(done_bb, rq)
                     });
-                    let p_idx = self.s.m.select(done_bb, hit_bool, raw_p_idx, zero);
-                    let remap = self.s.root_srv_handle(super::super::shader::SLOT_HW_REMAP);
-                    let k2 = self.s.m.i32(2);
-                    let p_off = self.s.m.bin(done_bb, super::Bin::Shl, p_idx, k2);
-                    let raw_byte = self.s.m.bin(done_bb, super::Bin::Add, prim_base, p_off);
-                    let byte = self.s.m.select(done_bb, hit_bool, raw_byte, zero);
-                    let iu = self.s.m.undef(self.s.t.i32);
-                    let m1 = self.s.m.i8(0x1);
-                    let align = self.s.m.i32(4);
-                    let r = self.s.op(
-                        done_bb,
-                        "rawBufferLoad.f32",
-                        super::Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[remap, byte, iu, m1, align],
-                    );
-                    let f0 = self.s.m.extract(done_bb, r, 0);
-                    let tri_ptr = self.s.m.cast(done_bb, Cast::Bitcast, f0, self.s.t.i32);
+                    let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
+                    let mask31 = self.s.m.i32(0x7FFF_FFFF);
+                    let tri_ptr = self.s.m.bin(done_bb, super::Bin::And, raw_tri, mask31);
                     self.s.m.select(done_bb, hit_bool, tri_ptr, zero)
                 }
                 OutputKind::InstanceId => *inst_id.get_or_insert_with(|| {
@@ -3781,7 +5322,16 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_bb, hit_bool, raw, zero)
                 }),
                 OutputKind::FrontFace => {
-                    let ff_i1 = self.s.ray_query_committed_front_face(done_bb, rq);
+                    let (_, prim_base) = ensure_remap(&mut self.s);
+                    let raw_p_idx = *prim_idx.get_or_insert_with(|| {
+                        self.s.ray_query_committed_primitive_index(done_bb, rq)
+                    });
+                    let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
+                    let ff_raw = self.s.ray_query_committed_front_face(done_bb, rq);
+                    let k_sign = self.s.m.i32(0x8000_0000);
+                    let odd_bits = self.s.m.bin(done_bb, super::Bin::And, raw_tri, k_sign);
+                    let odd = self.s.m.cmp(done_bb, super::pred::NE, odd_bits, zero);
+                    let ff_i1 = self.s.m.bin(done_bb, super::Bin::Xor, ff_raw, odd);
                     let ff = self.s.m.cast(done_bb, Cast::ZExt, ff_i1, self.s.t.i32);
                     self.s.m.select(done_bb, hit_bool, ff, zero)
                 }
@@ -3796,6 +5346,7 @@ impl<'a> Lower<'a> {
                     self.lane_bits.insert(*val, self.s.m.bool(*bits != 0));
                     self.s.m.i32(*bits)
                 }
+                OutputKind::AhsPayload(idx) => payload_phis[*idx],
             };
             self.vals.insert(*val, Val::I32(i32_val));
         }
@@ -4165,7 +5716,16 @@ mod tests {
                             lifted_shaders += 1;
                             if do_translate {
                                 match crate::emit::translate(&bytes) {
-                                    Ok(_) => translate_ok += 1,
+                                    Ok(host) => {
+                                        translate_ok += 1;
+                                        if let Some(dump_dir) = std::env::var_os("VICTORY_TEST_DUMP_DXIL") {
+                                            let _ = std::fs::create_dir_all(&dump_dir);
+                                            let dst = std::path::Path::new(&dump_dir)
+                                                .join(path.file_name().unwrap())
+                                                .with_extension("dxil");
+                                            let _ = std::fs::write(dst, &host.dxil);
+                                        }
+                                    }
                                     Err(e) => {
                                         translate_err += 1;
                                         eprintln!("TRANSLATE ERR {:?}: {e:?}", path.file_name());

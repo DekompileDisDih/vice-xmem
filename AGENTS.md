@@ -67,6 +67,10 @@ Every major performance change should move the codebase toward these four pillar
    - Always verify with `cargo run --locked -p xtask -- policy` before committing.
 2. **D3D12 / DXIL Device-Removal & Validation Hazards:**
    - **Never** emit `phi %dx.types.Handle` in DXIL — DXIL validator rejects it. Perform buffer loads inside each branch and `phi` the loaded `i32`/`f32` values instead.
+   - **Never** wire `InlineAHS` phis (`ahs_phis`, `payloads`, `probe_incoming`) directly to `ahs_tails[&pred]` without resolving critical-edge split blocks via `self.edges.get(&(pred, target))` and skipping `self.killed` edges — mismatched PHI predecessors produce invalid DXIL and random color glitches.
+   - **Never** let `chosen_probe` in `rt_lift.rs` pick a secondary/AHS-private `HitT` (e.g. `10000.0f` payload) as `old_probe_phi` — `old_probe_phi` MUST reach primary `ray_extent` (`ops[0]`), otherwise `10000.0f != -1.0f` commits every non-opaque triangle as solid.
+   - **Always** preserve TLAS `InstanceMask`/`InstanceFlags` in `hw_bvh.rs` (`preserve_flags = 1`), extract `InstanceInclusionMask` + `RAY_FLAG_FORCE_NON_OPAQUE` in `rt_lift.rs`, and preserve odd-permutation `(bi, bj)` winding parity via bit 31 of `out_remap` (`((bi + 1) % 3) != bj`, XORed into `FrontFace`).
+   - **Never** ship or live-test `rt_lift.rs` changes without first validating lifted DXIL with `IDxcValidator::Validate` (`emit::validator::tests::validate_dxil_dir_if_env_set` + `dxc.exe -dumpbin`) and checking `play.log` for **zero** `shader does not translate; its pipelines' draws are dropped` warnings. Keep experimental `VICTORY_HW_BVH_PAYLOAD=1` off by default until GPU differential parity passes.
    - **Never** call `UpdateTileMappings` on a heap opened via `OpenExistingHeapFromAddress*` / `um.rs` — triggers immediate device removal.
    - **Never** let `hw_bvh::sync_frame*` clobber compute root signature, PSO, or bound descriptor tables (`memory_ready` must run before `record_tables`, and restore compute root sig + PSO when `hw_bvh_ran`).
    - **Never** misclassify `image_sample(tex, uv(bary_u, bary_v))` as a barycentric live-out in `rt_lift.rs` (causes black textures).
@@ -98,24 +102,18 @@ Never claim a performance or correctness win without running the matching check:
    # run with VK_DRIVER_FILES, WINEPREFIX, WINEDLLOVERRIDES='d3d12,d3d12core,dxgi=n;d3dcompiler_47,dxil=n,b', then rm shader_test.exe.
    ```
    - `emit::intersect_tests`: validates **311 ray/node cases** bit-exact on RX 9060 XT (`VICTORY_RT_FAST_MATH=0`).
-   - `emit::rayquery_tests`: validates DXR 1.1 `RayQuery` DXIL + hardware RT core execution.
+   - `emit::rayquery_tests`: validates DXR 1.1 `RayQuery` DXIL + hardware RT core execution + `FrontFace` vs `bvh::triangle(det > 0)` parity.
+   - `emit::validator::tests::validate_dxil_dir_if_env_set`: validates dumped `.dxil` containers (`VICTORY_TEST_DUMP_DXIL` → `VICTORY_VALIDATE_DXIL_DIR`) against Microsoft `dxil.dll` (`IDxcValidator::Validate`).
    - `victory-gpu::hw_bvh::tests::xbox_bvh4_to_native_tlas_roundtrip`: validates GPU BVH4→BLAS→TLAS roundtrip.
 3. **Release Build:**
    ```bash
    VALHALLA_HOME=/mnt/Games/victory/xmem-home ./valhalla/build.sh release
    ```
 4. **Live Benchmark (Standard Reference Command — 1080p, RT ON, FSR Quality, no FG):**
+   Machine-local paths live in `~/.config/vice-xmem/local.env` (outside repo), and verified defaults are built into `./valhalla/play.sh`:
    ```bash
-   VALHALLA_HOME=/mnt/Games/victory/xmem-home \
-   WINE_BIN=/mnt/Games/victory/proton-cachyos-11.0-20261125-base-247-gf18434dc-x86_64_v3/files/bin/wine \
-   WINESERVER_BIN=/mnt/Games/victory/proton-cachyos-11.0-20261125-base-247-gf18434dc-x86_64_v3/files/bin/wineserver \
-   GAME_EXE=game_scarlett_master.exe SAVES=/mnt/Games/victory/data \
-   VICTORY_HW_BVH=1 VICTORY_HW_BVH_ALPHA=1 VICTORY_HW_BVH_OPAQUE_SPLIT=1 \
-   VICTORY_HW_BVH_VRAM_MB=2560 VICTORY_SHARED_PRELUDE_ALLOC=1 VICTORY_MAP_GROUP=512 \
-   VICTORY_ASYNC_LAND=1 VICTORY_ASYNC_MAP=1 VICTORY_KEEP_HOST_BUFFERS=1 VICTORY_POOL_SMALL=1 \
-   VICTORY_KEEP_SHOWN=2 VICTORY_PARTLY_CLAMP=1 \
-   VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1 VICTORY_RT_FAST_MATH=1 \
-   VICTORY_TITLE_AFFINITY=spread VICTORY_PLACED_SHARDS=1 VICTORY_ROOM_PERCENT=86 \
-   RT_PRESET=performance FSR=1 ./valhalla/play.sh
+   ./valhalla/play.sh
+   # Deterministic bridge save test:
+   SAVES=/mnt/Games/victory/saves-backup-bridge ./valhalla/play.sh
    ```
-   Always record `fps`, `frame_ms`, `preparing_ms`, `refresh all_ms`, `sender busy_ms`, `clock busy_percent`, `draws`, and visual notes from `/mnt/Games/victory/xmem-home/logs/play.log` into `PERF_LOG.md`.
+   Always check `play.log` for **0** `shader does not translate` warnings and record `fps`, `frame_ms`, `preparing_ms`, `gpu_wait_ms`, `draws`, and visual parity notes into `PERF_LOG.md`.

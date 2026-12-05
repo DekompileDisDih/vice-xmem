@@ -1684,6 +1684,12 @@ impl State {
                 _ => 0,
             };
         }
+        if kind >= victory_shader::emit::USER_TLAS_SOURCE
+            && kind < victory_shader::emit::USER_TLAS_SOURCE
+                + victory_shader::emit::MAX_HW_TLAS_SLOTS as u32
+        {
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -1760,13 +1766,30 @@ impl State {
                 _ => {}
             }
         }
+        let mut tlas_addrs = [0u64; victory_shader::emit::MAX_HW_TLAS_SLOTS];
+        let mut tlas_count = 0usize;
         for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
+            } else if let RootType::Other(code) = u.root
+                && code >= victory_shader::emit::USER_TLAS_SOURCE
+                && code < victory_shader::emit::USER_TLAS_SOURCE
+                    + victory_shader::emit::MAX_HW_TLAS_SLOTS as u32
+            {
+                let idx = (code - victory_shader::emit::USER_TLAS_SOURCE) as usize;
+                tlas_addrs[idx] = self.view_address(compute, u.slot, u.dword);
+                tlas_count = tlas_count.max(idx + 1);
             }
         }
         crate::memory::ready(
-            list, heap, &addresses, &written, &constants, use_, t.threads,
+            list,
+            heap,
+            &addresses,
+            &tlas_addrs[..tlas_count],
+            &written,
+            &constants,
+            use_,
+            t.threads,
         )
     }
 
@@ -2161,8 +2184,13 @@ impl State {
             // or root parameters: `ensure_empty_tlas` calls
             // `BuildRaytracingAccelerationStructure`, which in vkd3d-proton
             // clobbers the compute root signature and PSO.
-            let fallback_tlas = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_TLAS)
-                && memory.as_ref().is_none_or(|m| m.tlas_va == 0)
+            let has_any_tlas = t
+                .host
+                .root_srvs
+                .iter()
+                .any(|&s| victory_shader::emit::hw_tlas_slot_index(s).is_some());
+            let fallback_tlas = if has_any_tlas
+                && memory.as_ref().is_none_or(|m| m.tlas_va == 0 && !m.explicit_tlas_slots)
             {
                 let va = crate::host::host()
                     .and_then(|host| crate::hw_bvh::current_tlas_va(host, list));
@@ -2303,11 +2331,13 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_HW_REMAP {
+                    if srv
+                        && let Some(tidx) = victory_shader::emit::hw_remap_slot_index(slot)
+                    {
                         // Ours: native DXR 1.1 instance/primitive remap buffer (`VICTORY_HW_BVH=1`).
                         let va = memory
                             .as_ref()
-                            .map(|m| m.remap_va)
+                            .map(|m| m.remap_vas[tidx])
                             .filter(|&va| va != 0)
                             .or_else(|| {
                                 crate::host::host()
@@ -2325,14 +2355,25 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                    if srv
+                        && let Some(tidx) = victory_shader::emit::hw_tlas_slot_index(slot)
+                    {
                         // Ours: native DXR 1.1 hardware TLAS (`VICTORY_HW_BVH=1`),
-                        // preferring the exact TLAS built for this dispatch's `tlas_addr`.
+                        // binding the exact TLAS built for slot `tidx` (or `empty_tlas`
+                        // if this shader declared explicit TLAS slots and slot `tidx` is empty).
+                        let explicit = memory.as_ref().is_some_and(|m| m.explicit_tlas_slots);
                         let va = memory
                             .as_ref()
-                            .map(|m| m.tlas_va)
+                            .map(|m| m.tlas_vas[tidx])
                             .filter(|&va| va != 0)
-                            .or(fallback_tlas);
+                            .or_else(|| {
+                                if explicit {
+                                    crate::host::host()
+                                        .and_then(|host| crate::hw_bvh::empty_tlas_va(host, list))
+                                } else {
+                                    fallback_tlas
+                                }
+                            });
                         if let Some(va) = va {
                             // SAFETY: an open list; the TLAS buffer lives in `hw_bvh::MANAGER`.
                             unsafe {

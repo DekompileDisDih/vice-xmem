@@ -5427,9 +5427,6 @@ impl Host {
                     }
                     self.queue.Signal(&self.fence, *submitted)
                 };
-                if any_hw_bvh {
-                    note_compute_wait_on_direct(*submitted);
-                }
                 SUBMIT_SPLIT_US[3].fetch_add(t_exec.elapsed().as_micros() as u64, Ordering::Relaxed);
                 let t_post = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]

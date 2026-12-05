@@ -40,6 +40,7 @@ pub(crate) mod op {
 pub(crate) mod ray_flags {
     pub const NONE: u32 = 0;
     pub const FORCE_OPAQUE: u32 = 0x01;
+    pub const FORCE_NON_OPAQUE: u32 = 0x02;
     pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
 }
 

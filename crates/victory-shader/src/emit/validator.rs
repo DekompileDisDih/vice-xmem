@@ -253,4 +253,34 @@ mod tests {
         assert_eq!(unsafe { blob_bytes(data.as_ptr(), 0) }, &[]);
         assert_eq!(unsafe { blob_bytes(data.as_ptr(), data.len()) }, data);
     }
+
+    #[test]
+    fn validate_dxil_dir_if_env_set() {
+        let Some(dir) = std::env::var_os("VICTORY_VALIDATE_DXIL_DIR") else {
+            return;
+        };
+        let mut v = super::Validator::load(None).expect("load dxil.dll");
+        let mut entries: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
+            .collect();
+        entries.sort();
+        let mut failures = Vec::new();
+        for path in &entries {
+            let mut bytes = std::fs::read(path).expect("read dxil");
+            match v.validate(&mut bytes) {
+                Ok(()) => eprintln!("VALID OK: {:?}", path.file_name().unwrap()),
+                Err(e) => {
+                    eprintln!("VALID ERR {:?}:\n{e}", path.file_name().unwrap());
+                    failures.push(format!("{:?}: {e}", path.file_name().unwrap()));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "DXIL validation failed for {} shader(s)",
+            failures.len()
+        );
+    }
 }

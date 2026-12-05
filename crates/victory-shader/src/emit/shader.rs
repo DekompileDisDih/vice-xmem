@@ -76,6 +76,38 @@ pub const SLOT_TLAS: u8 = 252;
 /// per TLAS instance, followed by packed `native_prim_idx -> xbox_tri_node_ptr`
 /// dwords).
 pub const SLOT_HW_REMAP: u8 = 251;
+/// Maximum distinct native DXR 1.1 TLASes a single translated shader can trace
+/// simultaneously (e.g. Near + Secondary + Far TLAS in `_WithFar` GI shaders).
+pub const MAX_HW_TLAS_SLOTS: usize = 4;
+/// Root SRV register slots in [`ROOT_CBV_SPACE`] for TLAS 0..3.
+pub const SLOT_TLAS_SLOTS: [u8; MAX_HW_TLAS_SLOTS] = [SLOT_TLAS, 250, 248, 246];
+/// Root SRV register slots in [`ROOT_CBV_SPACE`] for TLAS remap tables 0..3.
+pub const SLOT_HW_REMAP_SLOTS: [u8; MAX_HW_TLAS_SLOTS] = [SLOT_HW_REMAP, 249, 247, 245];
+/// `RootType::Other` base code (`USER_TLAS_SOURCE + k`, `k < MAX_HW_TLAS_SLOTS`)
+/// recording which descriptor-table `(slot, dword)` supplies TLAS `k`.
+pub const USER_TLAS_SOURCE: u32 = 0x110;
+
+/// Returns `Some(k)` if `slot` is one of [`SLOT_TLAS_SLOTS`].
+pub const fn hw_tlas_slot_index(slot: u8) -> Option<usize> {
+    match slot {
+        252 => Some(0),
+        250 => Some(1),
+        248 => Some(2),
+        246 => Some(3),
+        _ => None,
+    }
+}
+
+/// Returns `Some(k)` if `slot` is one of [`SLOT_HW_REMAP_SLOTS`].
+pub const fn hw_remap_slot_index(slot: u8) -> Option<usize> {
+    match slot {
+        251 => Some(0),
+        249 => Some(1),
+        247 => Some(2),
+        245 => Some(3),
+        _ => None,
+    }
+}
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

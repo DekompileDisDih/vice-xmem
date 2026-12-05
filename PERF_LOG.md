@@ -144,3 +144,19 @@
   - **Real FPS:** **`16.96 FPS` median** (`59.79 ms`, up from `15.77 FPS` / `63.40 ms`), **`33.42 FPS` peak** (`29.93 ms`), `draws = 7,709` med (up to `9,891`).
   - **Async Compute:** **`24.08` async compute submissions/frame** median (`27.92` max), `1,764` cached BLASes (`2,560 MiB`), `6,560` TLAS instances.
   - **Remaining bottleneck:** Heavy city streaming bursts still hit `map_ms = 26–52 ms` + `prep_ms = 23–39 ms` on `victory-submit`, leaving GPU idle `11–18 ms` (`80–87%` busy) → next up: Pillar 4 (`VICTORY_PIPE_SUBMIT=1`) + GPU shader profiling.
+
+### 2026-12-05 — RT Lifter Correctness, Multi-TLAS, Odd-Winding Parity, DXIL Validator Harness (`TRANSLATOR_VERSION = 28`)
+- **Changes:**
+  - `rt_lift.rs` + `rayquery.rs` + `hw_bvh.rs` + `draw.rs` + `memory.rs`:
+    - Multi-TLAS support (`SLOT_TLAS_SLOTS[0..4]`, `SLOT_HW_REMAP_SLOTS[0..4]`, `USER_TLAS_SOURCE`, `sync_tlas_slots_in_place`, `empty_tlas_va`).
+    - Exact `InstanceInclusionMask` (`0x48` / `0x58` / `0xDA`) and `RAY_FLAG_FORCE_NON_OPAQUE` (`0x02`) extraction; `hw_bvh.rs` always preserves TLAS `InstanceMask`/`InstanceFlags`.
+    - Odd-permutation `(bi, bj)` winding parity encoded in bit 31 of `out_remap` and XORed into `FrontFace` (verified bit-exact against `bvh::triangle(det > 0)` in `emit::rayquery_tests` on RX 9060 XT).
+    - Fixed `InlineAHS` critical-edge PHI predecessor resolution (`self.edges` / `self.killed`), primary `ray_extent` probe enforcement (`chosen_probe`), and BDD forced-literal seeding for `reach[ahs.entry]`.
+    - Added reusable Microsoft `dxil.dll` validator test (`emit::validator::tests::validate_dxil_dir_if_env_set`) — all 5 Top-5 GI shaders pass `IDxcValidator::Validate` (`VALID OK`).
+    - Gated experimental custom-`AhsPayload` GI lifting behind `VICTORY_HW_BVH_PAYLOAD=1` (off by default) after isolating remaining screen-space overlay / glow artifacts to `VICTORY_HW_BVH_PAYLOAD=1`.
+  - `host.rs`: Removed redundant `note_compute_wait_on_direct` stall after `hw_bvh` direct submits.
+  - `valhalla/play.sh` + `README.md`: Enabled verified defaults in `./valhalla/play.sh` with `~/.config/vice-xmem/local.env` auto-loading; documented `./valhalla/play.sh` vs upstream `./run.sh`.
+- **Live Result (Backed-up Bridge Save, 1080p, RT Performance, FSR Quality, no FG):**
+  - `fps = 23.4–27.2 FPS` (`frame_ms = 36.75–42.73 ms`, `preparing_ms = 4.7–12.5 ms`, `gpu_wait_ms = 10.2–18.3 ms`, `draws = 3,897–6,190`), **0 dropped shaders**, **0 errors**.
+  - **Visuals:** 100% parity with `VICTORY_HW_BVH=0` (under-bridge shadows, colors, and lighting clean; remaining distant grey squares & water grey artifact confirmed identical under `VICTORY_HW_BVH=0`).
+  - **Honest Note on `VICTORY_HW_BVH_PAYLOAD=1`:** Reached `30.5–31.4 FPS` when lifting the 13 GI shaders, but still produces moving dark shadows, color glows, and a camera-locked grey overlay (plus 3 dropped shaders) → kept off by default until offline GPU differential parity passes.

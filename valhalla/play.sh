@@ -1,23 +1,32 @@
 #!/bin/bash
-# Play with Valhalla-xmem.
-#   valhalla/play.sh                       1920x1080, no upscaler, ray tracing off
-#   XOUT=2560x1440 valhalla/play.sh        another output size
-#   FSR=1 valhalla/play.sh                 AMD FSR 4 Quality (VICTORY_FFX_SCALE=0.5 for Performance)
-#   FSR=1 FG=1 valhalla/play.sh            plus AMD frame generation
-#   valhalla/play.sh shaders               translate the title's shaders ahead (once, about a minute; no game)
-# Unattended runs: SECS=<seconds> (time limit), KEYS=<VICTORY_KEYS>, SAVES=<folder> (another save folder),
-# LOG=<file>. Any other VICTORY_* variable can be put in front as well.
-# Quit by closing the window; the script then stops the wineserver.
+# Play with vice-xmem (Valhalla-xmem self-contained launcher, keeps all runtime data in VALHALLA_HOME).
+# Defaults: 1920x1080, FSR=1 (Quality), RT_PRESET=performance, HW_BVH + InlineAHS + Opaque Split +
+# Async Compute + unified-memory streaming optimizations ON.
 #
-# Everything lives in VALHALLA_HOME (default: valhalla-xmem-home beside this repository), never in the
-# source tree (docs/asset-policy.md): bin/, drivers/, dlls/, prefix/, data/, logs/, game-dir.txt.
-# From outside it needs system Wine (tested: 11.23) and the title's folder (your own dump).
+#   ./valhalla/play.sh                       launch with verified vice-xmem defaults
+#   XOUT=2560x1440 ./valhalla/play.sh        override output resolution
+#   FSR=0 ./valhalla/play.sh                 disable FSR upscaling
+#   FG=1 ./valhalla/play.sh                  enable AMD frame generation
+#   ./valhalla/play.sh shaders               pre-translate shaders (once, ~1 min; no game window)
+#
+# Machine-local paths (VALHALLA_HOME, WINE_BIN, WINESERVER_BIN, GAME_EXE, SAVES) can be stored once
+# in ~/.config/vice-xmem/local.env (or $VALHALLA_HOME/local.env) using VAR="${VAR:-value}" so CLI
+# overrides always win. Unattended runs: SECS=<seconds>, KEYS=<VICTORY_KEYS>, SAVES=<dir>, LOG=<file>.
+# Any VICTORY_* variable can be overridden in front of ./valhalla/play.sh.
+#
+# Note: ./run.sh is the upstream VIctory-xmem launcher (uses ./setup.sh + run.conf); kept intact
+# for clean upstream merges. Everything here stays outside the repo (docs/asset-policy.md).
 set -u
 REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# Optional user-local machine config (kept outside the repo per docs/asset-policy.md).
+# Use VAR="${VAR:-value}" inside local.env so CLI overrides always win.
+_USER_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/vice-xmem/local.env"
+[ -f "$_USER_ENV" ] && source "$_USER_ENV"
 H="${VALHALLA_HOME:-$(dirname "$REPO")/valhalla-xmem-home}"
 case "$(readlink -f "$H")/" in "$REPO"/*) echo "VALHALLA_HOME must be outside the source tree"; exit 1;; esac
 mkdir -p "$H"
 H="$(cd "$H" && pwd)"
+[ -f "$H/local.env" ] && source "$H/local.env"
 # The title's folder: GAME=..., else the first line of $VALHALLA_HOME/game-dir.txt.
 [ -z "${GAME:-}" ] && [ -s "$H/game-dir.txt" ] && GAME="$(head -1 "$H/game-dir.txt")"
 if [ -z "${GAME:-}" ] || [ ! -f "$GAME/${GAME_EXE:-game.exe}" ]; then
@@ -62,12 +71,34 @@ for f in d3dcompiler_47.dll dxil.dll; do cmp -s "$H/dlls/$f" "$H/bin/$f" || cp "
 export VICTORY_GAME_DIR="$(win "$GAME")" VICTORY_CACHE_DIR="$(win "$H/data/cache")"
 export VICTORY_DATA_DIR="$(win "${SAVES:-$H/data/saves}")" VICTORY_DXIL="$(win "$H/dlls/dxil.dll")"
 export VICTORY_OUTPUT="${XOUT:-${VICTORY_OUTPUT:-1920x1080}}" VICTORY_FRAME_INTERVAL_MS="${VICTORY_FRAME_INTERVAL_MS:-16.667}"
-export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-0}"   # 1: ray tracing (about three times slower)
-if [ "${HW_BVH:-0}" = 1 ]; then
-  export VICTORY_BVH_BUILDER=1
-  export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
-  export VICTORY_HW_BVH=1
-  export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}dxr,dxr11"
+# vice-xmem default performance & stability flags (override any with VAR=0 on CLI).
+export VICTORY_BVH_BUILDER="${VICTORY_BVH_BUILDER:-1}"
+export VICTORY_BVH_IN_PLACE="${VICTORY_BVH_IN_PLACE:-1}"
+export VICTORY_HW_BVH="${VICTORY_HW_BVH:-1}"
+export VICTORY_HW_BVH_ALPHA="${VICTORY_HW_BVH_ALPHA:-1}"
+export VICTORY_HW_BVH_OPAQUE_SPLIT="${VICTORY_HW_BVH_OPAQUE_SPLIT:-1}"
+export VICTORY_HW_BVH_VRAM_MB="${VICTORY_HW_BVH_VRAM_MB:-2560}"
+export VICTORY_RT_FAST_MATH="${VICTORY_RT_FAST_MATH:-1}"
+export VICTORY_ASYNC_COMPUTE="${VICTORY_ASYNC_COMPUTE:-1}"
+export VICTORY_ASYNC_MAP="${VICTORY_ASYNC_MAP:-1}"
+export VICTORY_ASYNC_LAND="${VICTORY_ASYNC_LAND:-1}"
+export VICTORY_SHARED_PRELUDE_ALLOC="${VICTORY_SHARED_PRELUDE_ALLOC:-1}"
+export VICTORY_MAP_GROUP="${VICTORY_MAP_GROUP:-512}"
+export VICTORY_KEEP_HOST_BUFFERS="${VICTORY_KEEP_HOST_BUFFERS:-1}"
+export VICTORY_KEEP_SHOWN="${VICTORY_KEEP_SHOWN:-2}"
+export VICTORY_PARTLY_CLAMP="${VICTORY_PARTLY_CLAMP:-1}"
+export VICTORY_PLACED_SHARDS="${VICTORY_PLACED_SHARDS:-1}"
+export VICTORY_ROOM_PERCENT="${VICTORY_ROOM_PERCENT:-86}"
+export VICTORY_TITLE_AFFINITY="${VICTORY_TITLE_AFFINITY:-spread}"
+export VICTORY_OCCLUSION_FAR="${VICTORY_OCCLUSION_FAR:-1}"
+export VICTORY_PLACED_BY_VIEW="${VICTORY_PLACED_BY_VIEW:-1}"
+export VICTORY_SNAPSHOT_UAV_TABLES="${VICTORY_SNAPSHOT_UAV_TABLES:-1}"
+export VICTORY_VIEW_EVICT="${VICTORY_VIEW_EVICT:-1}"
+if [ "${VICTORY_HW_BVH}" = 1 ]; then
+  case ",${VKD3D_CONFIG:-}," in
+    *,dxr,*) ;;
+    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}dxr,dxr11" ;;
+  esac
 fi
 [ -n "${RT_PRESET:-}" ] && export VICTORY_RT_PRESET="$RT_PRESET"
 # Mouse and keyboard as on a PC: a click into the window captures the mouse, Esc/P frees it.
@@ -90,6 +121,7 @@ if [ "${FSR:-0}" = 1 ]; then
 fi
 [ "${FG:-0}" = 1 ] && [ "${FSR:-0}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; }
 [ -n "${KEYS:-}" ] && export VICTORY_KEYS="$KEYS"
+[ -n "${VICTORY_RECORD:-}" ] && [[ "$VICTORY_RECORD" = /* ]] && { mkdir -p "$VICTORY_RECORD"; export VICTORY_RECORD="$(win "$VICTORY_RECORD")"; }
 
 if [ "${1:-}" = shaders ]; then
   cd "$H/bin"

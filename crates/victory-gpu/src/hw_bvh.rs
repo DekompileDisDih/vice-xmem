@@ -215,7 +215,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 out_verts.Store3(out_no + 12u, p1);
                 out_verts.Store3(out_no + 24u, p2);
             }
-            out_remap.Store(prim * 4u, node_ptr_base | k);
+            uint odd_winding = (((bi + 1u) % 3u) != bj) ? 0x80000000u : 0u;
+            out_remap.Store(prim * 4u, (node_ptr_base | k) | odd_winding);
         } else {
             out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
             out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
@@ -312,7 +313,8 @@ void main(uint3 id : SV_DispatchThreadID) {
             out_verts.Store3(out_v + 0u, p0);
             out_verts.Store3(out_v + 12u, p1);
             out_verts.Store3(out_v + 24u, p2);
-            out_remap.Store(prim * 4u, node_ptr_base | k);
+            uint odd_winding = (((bi + 1u) % 3u) != bj) ? 0x80000000u : 0u;
+            out_remap.Store(prim * 4u, (node_ptr_base | k) | odd_winding);
         } else {
             out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
             out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
@@ -2265,7 +2267,7 @@ impl HwBvhManager {
             MISS_CAP,
             tlas_elem_offset,
             slot_bias,
-            u32::from(opaque_split()),
+            1u32,
         ];
         // SAFETY: valid root signature, PSO, and root descriptors.
         unsafe {
@@ -2506,6 +2508,53 @@ pub(crate) fn current_tlas_va(host: &Host, host_list: &crate::host::HostList) ->
         .uses_hw_bvh
         .store(true, std::sync::atomic::Ordering::Relaxed);
     Some(va)
+}
+
+/// Returns the GPU VA of the prebuilt immutable 0-instance `empty_tlas` (so an
+/// inactive/disabled TLAS slot in a multi-TLAS `_WithFar` shader cleanly traces
+/// zero hits without falling back to another TLAS).
+pub(crate) fn empty_tlas_va(host: &Host, host_list: &crate::host::HostList) -> Option<u64> {
+    if !enabled() {
+        return None;
+    }
+    let mut guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let mgr = HwBvhManager::new(host)?;
+        tracing::info!("hw_bvh: DXR 1.1 hardware BLAS/TLAS manager initialized (VICTORY_HW_BVH=1)");
+        *guard = Some(mgr);
+    }
+    let mgr = guard.as_mut()?;
+    if let Some(tlas) = &mgr.tlas {
+        host_list.keep(&tlas.tlas_buffer);
+        host_list
+            .uses_hw_bvh
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        return Some(tlas.gpu_va);
+    }
+    None
+}
+
+/// Synchronizes up to 4 explicit Xbox TLAS addresses (e.g. Near + Secondary + Far
+/// TLASes in `_WithFar` shaders) into native DXR 1.1 TLASes + remap tables.
+pub(crate) fn sync_tlas_slots_in_place(
+    host: &Host,
+    host_list: &crate::host::HostList,
+    tlas_addrs: &[u64],
+    frame: u64,
+) -> ([u64; 4], [u64; 4], bool) {
+    let mut tlas_vas = [0u64; 4];
+    let mut remap_vas = [0u64; 4];
+    let mut any_ran = false;
+    for (k, &addr) in tlas_addrs.iter().enumerate().take(4) {
+        if addr == 0 {
+            continue;
+        }
+        let (tva, rva, ran) = sync_frame_in_place(host, host_list, &[addr], frame);
+        tlas_vas[k] = tva;
+        remap_vas[k] = rva;
+        any_ran |= ran;
+    }
+    (tlas_vas, remap_vas, any_ran)
 }
 
 /// Called once per frame on the first `Use::Reads` dispatch in `memory.rs` when
@@ -3438,9 +3487,10 @@ mod tests {
             remap_rb.Unmap(0, None);
         }
 
-        // Verify `prim_remap` matches exact Xbox node pointers `(offset >> 3) | k`.
+        // Verify `prim_remap` matches exact Xbox node pointers `(offset >> 3) | k`
+        // plus bit 31 = odd-permutation winding flip (`id1 = (i=2, j=1)` is odd!).
         assert_eq!(remap[0], (node_base_offset >> 3) | 0);
-        assert_eq!(remap[1], (node_base_offset >> 3) | 1);
+        assert_eq!(remap[1], ((node_base_offset >> 3) | 1) | 0x8000_0000);
         assert_eq!(remap[2], 0xFFFF_FFFF); // inactive
         assert_eq!(remap[3], 0xFFFF_FFFF); // inactive
         assert_eq!(remap[4], ((node_base_offset + 64) >> 3) | 0);
@@ -3455,6 +3505,9 @@ mod tests {
             let got_v = f32::from_bits(r[3]);
             let got_inst = r[4];
             let got_prim = r[5];
+            let got_ff_raw = r[6] != 0;
+            let odd_winding = (remap[want_prim as usize] & 0x8000_0000) != 0;
+            let got_ff = got_ff_raw ^ odd_winding;
 
             let mut words28 = [0u32; 28];
             words28[..16].copy_from_slice(node);
@@ -3467,10 +3520,16 @@ mod tests {
             let ref_t = ref_out[0] / ref_out[1];
             let ref_u = ref_out[2] / ref_out[1];
             let ref_v = ref_out[3] / ref_out[1];
+            let ref_ff = ref_out[1] > 0.0;
 
             assert_eq!(status, 1, "ray {ray_idx}: expected COMMITTED_TRIANGLE_HIT");
             assert_eq!(got_inst, want_inst, "ray {ray_idx}: instance_id");
             assert_eq!(got_prim, want_prim, "ray {ray_idx}: prim_idx");
+            assert_eq!(
+                got_ff, ref_ff,
+                "ray {ray_idx}: front_face mismatch (raw={got_ff_raw}, odd={odd_winding}, ref_det={})",
+                ref_out[1]
+            );
             assert!((got_t - ref_t).abs() < 1e-4, "ray {ray_idx}: t got={got_t} ref={ref_t}");
             assert!((got_u - ref_u).abs() < 1e-4, "ray {ray_idx}: u got={got_u} ref={ref_u}");
             assert!((got_v - ref_v).abs() < 1e-4, "ray {ray_idx}: v got={got_v} ref={ref_v}");
