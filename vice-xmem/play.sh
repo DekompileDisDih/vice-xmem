@@ -3,16 +3,16 @@
 # Defaults: 1920x1080, FSR=1 (Quality), frame generation off, HW_BVH + InlineAHS + Opaque Split +
 # Async Compute + unified-memory streaming optimizations ON.
 #
-#   ./valhalla/play.sh                       launch with vice-xmem defaults
-#   XOUT=2560x1440 ./valhalla/play.sh        override output resolution
-#   FSR=0 ./valhalla/play.sh                 disable FSR upscaling
-#   FG=ml ./valhalla/play.sh                 enable AMD ML frame generation
-#   ./valhalla/play.sh shaders               pre-translate shaders (once, ~1 min; no game window)
+#   ./vice-xmem/play.sh                       launch with vice-xmem defaults
+#   XOUT=2560x1440 ./vice-xmem/play.sh        override output resolution
+#   FSR=0 ./vice-xmem/play.sh                 disable FSR upscaling
+#   FG=ml ./vice-xmem/play.sh                 enable AMD ML frame generation
+#   ./vice-xmem/play.sh shaders               pre-translate shaders (once, ~1 min; no game window)
 #
 # Machine-local paths (VALHALLA_HOME, WINE_BIN, WINESERVER_BIN, GAME_EXE, SAVES) can be stored once
 # in ~/.config/vice-xmem/local.env (or $VALHALLA_HOME/local.env) using VAR="${VAR:-value}" so CLI
 # overrides always win. Unattended runs: SECS=<seconds>, KEYS=<VICTORY_KEYS>, SAVES=<dir>, LOG=<file>.
-# Any VICTORY_* variable can be overridden in front of ./valhalla/play.sh.
+# Any VICTORY_* variable can be overridden in front of ./vice-xmem/play.sh.
 #
 # Note: ./run.sh is the upstream VIctory-xmem launcher (uses ./setup.sh + run.conf); kept intact
 # for clean upstream merges. Everything here stays outside the repo (docs/asset-policy.md).
@@ -36,7 +36,7 @@ fi
 WINE_BIN="${WINE_BIN:-/usr/bin/wine}" WINESERVER_BIN="${WINESERVER_BIN:-/usr/bin/wineserver}"
 for t in "$WINE_BIN" "$WINESERVER_BIN"; do [ -x "$t" ] || { echo "$t is missing: install Wine (tested: 11.23)"; exit 1; }; done
 [ -f "$RUNTIME/drivers/mesa/lib/libvulkan_radeon.so" ] && [ -f "$RUNTIME/drivers/vkd3d/d3d12core.dll" ] && [ -f "$RUNTIME/bin/victory.exe" ] ||
-  { echo "Not built yet: valhalla/build.sh drivers, then valhalla/build.sh"; exit 1; }
+  { echo "Not built yet: vice-xmem/build.sh drivers, then vice-xmem/build.sh"; exit 1; }
 win() { printf 'Z:%s' "${1//\//\\}"; }
 if pgrep -f '[v]ictory\.exe run' >/dev/null; then echo "The game is running already."; exit 1; fi
 

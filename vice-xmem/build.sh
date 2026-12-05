@@ -1,9 +1,9 @@
 #!/bin/bash
 # Builds Valhalla-xmem into VALHALLA_HOME (default: valhalla-xmem-home beside this repository).
-#   valhalla/build.sh drivers    the patched RADV (Mesa 26.3.1) and vkd3d-proton (71cae091) from patches/
+#   vice-xmem/build.sh drivers    the patched RADV (Mesa 26.3.1) and vkd3d-proton (71cae091) from patches/
 #                                (needs git, meson, ninja, python-mako, glslang, mingw-w64; a few minutes)
-#   valhalla/build.sh            victory.exe, diagnostics profile (scripted keys, frame generation) -> bin/
-#   valhalla/build.sh release    release profile with scripted keys (no frame generation)
+#   vice-xmem/build.sh            victory.exe, diagnostics profile (scripted keys, frame generation) -> bin/
+#   vice-xmem/build.sh release    release profile with scripted keys (no frame generation)
 # victory.exe is built for Windows with cargo-xwin (`cargo install cargo-xwin`; it fetches the
 # Windows SDK on first use). Build output goes to VALHALLA_HOME/build, not into the source tree.
 set -euo pipefail

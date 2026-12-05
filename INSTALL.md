@@ -1,4 +1,4 @@
-# Installing Valhalla-xmem
+# Installing Vice xmem
 
 This guide was tested on an Arch-based distribution with a Radeon RX 9070 XT. Other distributions work if they
 have Wine 11.23 or newer; the package names below are Arch's.
@@ -43,9 +43,8 @@ licence by using it).
 ## 3. Get the source
 
 ```sh
-mkdir valhalla && cd valhalla
-git clone <this repository> Valhalla-xmem
-cd Valhalla-xmem
+git clone https://github.com/DekompileDisDih/vice-xmem.git
+cd vice-xmem
 ```
 
 Everything that is built or derived goes to `../valhalla-xmem-home` (next to the repository, never inside it).
@@ -54,8 +53,8 @@ To put it elsewhere, set `VALHALLA_HOME=/some/path` for every command below.
 ## 4. Build
 
 ```sh
-valhalla/build.sh drivers    # patched RADV (Mesa 26.3.1) + vkd3d-proton, a few minutes
-valhalla/build.sh            # victory.exe, about a minute
+vice-xmem/build.sh drivers    # patched RADV (Mesa 26.3.1) + vkd3d-proton, a few minutes
+vice-xmem/build.sh            # victory.exe, about a minute
 ```
 
 The patched driver is used for this game only, through `VK_DRIVER_FILES`. Your system's Mesa is not touched.
@@ -96,8 +95,8 @@ The folder is the one that contains the title's `game.exe`. The launcher can als
 ## 7. Prepare and play
 
 ```sh
-valhalla/play.sh shaders                 # once: translates the title's shaders (about a minute)
-python3 valhalla/launcher/valhalla.py    # the launcher
+vice-xmem/play.sh shaders                 # once: translates the title's shaders (about a minute)
+python3 vice-xmem/launcher/valhalla.py    # the launcher
 ```
 
 In the launcher, choose FSR quality and optional frame generation on the Play screen, then press Play. The default output matches the primary monitor. The **first start builds every pipeline and takes about 5–7 minutes**; later
@@ -108,9 +107,9 @@ Under **System → Wine and Proton**, choose a Proton installation or browse to 
 Without the launcher:
 
 ```sh
-valhalla/play.sh                                   # 1920x1080, FSR 4 Quality
-XOUT=2560x1440 FSR=1 valhalla/play.sh              # 1440p with FSR 4 Quality
-XOUT=2560x1440 FSR=1 FG=ml valhalla/play.sh        # plus ML frame generation
+vice-xmem/play.sh                                   # 1920x1080, FSR 4 Quality
+XOUT=2560x1440 FSR=1 vice-xmem/play.sh              # 1440p with FSR 4 Quality
+XOUT=2560x1440 FSR=1 FG=ml vice-xmem/play.sh        # plus ML frame generation
 ```
 
 **Controls:** a controller works (DualSense/DualShock through SDL). Mouse and keyboard work as on a PC: click
@@ -133,8 +132,8 @@ The log of the last run is in `../valhalla-xmem-home/logs/play.log`.
 
 ```sh
 git pull
-valhalla/build.sh            # the program
-valhalla/build.sh drivers    # only if patches/ changed
+vice-xmem/build.sh            # the program
+vice-xmem/build.sh drivers    # only if patches/ changed
 ```
 
 ## AppImage releases

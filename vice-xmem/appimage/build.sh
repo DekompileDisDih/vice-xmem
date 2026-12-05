@@ -8,11 +8,11 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 sed -n 's/^pub const TRANSLATOR_VERSION: u32 = \([0-9]*\);$/\1/p' "$repo/crates/victory-shader/src/lib.rs" > "$work/translator-version.txt"
 test -s "$work/translator-version.txt"
-python3 -m PyInstaller --noconfirm --clean --onedir --name valhalla --distpath "$work/dist" --workpath "$work/build" --specpath "$work" --collect-all PySide6 --add-data "$repo/valhalla/launcher/vice-xmem.svg:." --add-data "$work/translator-version.txt:." "$repo/valhalla/launcher/valhalla.py"
+python3 -m PyInstaller --noconfirm --clean --onedir --name valhalla --distpath "$work/dist" --workpath "$work/build" --specpath "$work" --collect-all PySide6 --add-data "$repo/vice-xmem/launcher/vice-xmem.svg:." --add-data "$work/translator-version.txt:." "$repo/vice-xmem/launcher/valhalla.py"
 app="$work/AppDir"
-mkdir -p "$app/usr/valhalla/launcher" "$app/usr/runtime" "$app/usr/bin"
+mkdir -p "$app/usr/vice-xmem/launcher" "$app/usr/runtime" "$app/usr/bin"
 cp -a "$work/dist/valhalla" "$app/usr/bin/"
-cp "$repo/valhalla/play.sh" "$app/usr/valhalla/play.sh"
+cp "$repo/vice-xmem/play.sh" "$app/usr/vice-xmem/play.sh"
 cp -a "$VALHALLA_HOME/bin" "$VALHALLA_HOME/drivers" "$app/usr/runtime/"
 # Do not accidentally include user-provided DLLs or debug binaries.
 find "$app/usr/runtime/bin" -type f ! -name victory.exe -delete
@@ -42,7 +42,7 @@ Icon=valhalla
 Categories=Game;
 Terminal=false
 DESKTOP
-cp "$repo/valhalla/launcher/vice-xmem.svg" "$app/valhalla.svg"
+cp "$repo/vice-xmem/launcher/vice-xmem.svg" "$app/valhalla.svg"
 mkdir -p "${OUTPUT_DIR:-$PWD}"
 ARCH=x86_64 "$APPIMAGETOOL" "$app" "${OUTPUT_DIR:-$PWD}/Valhalla-x86_64.AppImage"
 (cd "${OUTPUT_DIR:-$PWD}" && sha256sum Valhalla-x86_64.AppImage > Valhalla-x86_64.AppImage.sha256)

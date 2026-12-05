@@ -151,7 +151,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = path == "valhalla/launcher/vice-xmem.svg"
+    let allowed = path == "vice-xmem/launcher/vice-xmem.svg"
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

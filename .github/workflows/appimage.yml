@@ -36,7 +36,7 @@ jobs:
         run: |
           cargo run --locked -p xtask -- policy
           cargo test --locked -p victory-shader -p victory-formats -p victory-core
-          python valhalla/launcher/valhalla.py --selftest
+          python vice-xmem/launcher/valhalla.py --selftest
       - name: Build runtime
         env:
           VALHALLA_HOME: ${{ runner.temp }}/valhalla-home
@@ -55,7 +55,7 @@ jobs:
           pkg-config --atleast-version=2.4.133 libdrm
           test "$(pkg-config --modversion wayland-client)" = "$(pkg-config --modversion wayland-scanner)"
           wayland-scanner --version
-          ./valhalla/build.sh drivers
+          ./vice-xmem/build.sh drivers
           cp -a "$RUNNER_TEMP/libdrm/lib/"libdrm.so* "$RUNNER_TEMP/libdrm/lib/"libdrm_amdgpu.so* "$VALHALLA_HOME/drivers/mesa/lib/"
           cp -a "$RUNNER_TEMP/wayland/lib/"libwayland-client.so* "$VALHALLA_HOME/drivers/mesa/lib/"
           patchelf --set-rpath '$ORIGIN' "$VALHALLA_HOME/drivers/mesa/lib/libvulkan_radeon.so"
@@ -65,7 +65,7 @@ jobs:
           git -C "$RUNNER_TEMP/libdrm-src" archive HEAD | tar -x -C "$VALHALLA_HOME/drivers/mesa/share/licenses/libdrm"
           mkdir -p "$VALHALLA_HOME/drivers/mesa/share/licenses/wayland"
           git -C "$RUNNER_TEMP/wayland-src" archive HEAD | tar -x -C "$VALHALLA_HOME/drivers/mesa/share/licenses/wayland"
-          ./valhalla/build.sh release
+          ./vice-xmem/build.sh release
       - name: Package AppImage
         env:
           VALHALLA_HOME: ${{ runner.temp }}/valhalla-home
@@ -75,7 +75,7 @@ jobs:
         run: |
           curl -fL --retry 3 -o "$APPIMAGETOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x "$APPIMAGETOOL"
-          APPIMAGE_EXTRACT_AND_RUN=1 ./valhalla/appimage/build.sh
+          APPIMAGE_EXTRACT_AND_RUN=1 ./vice-xmem/appimage/build.sh
       - uses: actions/upload-artifact@v4
         with:
           name: valhalla-appimage

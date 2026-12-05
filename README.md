@@ -2,6 +2,20 @@
 
 **vice-xmem** is a Linux / AMD GPU performance fork built on top of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) and [VIctory](https://github.com/Marvisak/VIctory), using a patched RADV unified-memory stack (`vkd3d-proton` + Proton/Wine) to run natively without per-frame memory copies.
 
+## Quick start
+
+You need Linux, an AMD graphics card, and your own copy of the game.
+
+1. Download the AppImage from the [latest release](https://github.com/DekompileDisDih/vice-xmem/releases/latest). Mark it as executable in your file manager and open it.
+2. When asked where to keep your data, choose the suggested folder. If you already use Vice, choose your existing Vice data folder instead.
+3. Open **System** and select your game folder. You can also use **Find game**.
+4. Choose Proton under **System**. We recommend Proton-CachyOS or Proton-GE.
+5. Press **Play** and follow any prompts to download the required files. The first start may take a while while the game prepares its shaders.
+
+You can change graphics and other options in the launcher. To import saves or check for updates, open **Tools**.
+
+For source builds and more detailed setup, see [INSTALL.md](INSTALL.md).
+
 ### What vice-xmem adds on top of VIctory-xmem
 - **Hardware DXR 1.1 Ray Tracing (`VICTORY_HW_BVH=1`):** Lifts Xbox software BVH4 ray-tracing loops (`454+` loops, including `InlineAHS` alpha-tested traversal via `VICTORY_HW_BVH_ALPHA=1` and compact single-geometry opaque/non-opaque BLAS splitting via `VICTORY_HW_BVH_OPAQUE_SPLIT=1`) directly onto AMD hardware RT cores (`RayQuery` / native DXR 1.1 BLAS & TLAS).
 - **True Async Compute (`VICTORY_ASYNC_COMPUTE=1`):** Routes title compute command lists onto a dedicated host `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue with exact per-producer GPU fence synchronization, overlapping compute work with graphics rasterization on AMD CUs.
@@ -20,23 +34,6 @@ Measured on Linux (CachyOS, patched RADV + `vkd3d-proton` + Proton-CachyOS `ntsy
 | Ryzen 7 5800X3D · RX 9060 XT 16 GB (RDNA 4) | Night-time city driving | **20.2 FPS** | **21.5 FPS** | 12.1 / 28.3 FPS | 5,318 | 8.4 / 12.4 GB (14.4 GB budget) | 11.0 / 12.0 GB |
 
 - **FSR 4 & ML Frame Generation:** `FSR=1` enables AMD FSR 4.1.2 ML upscaling (`1280×720 → 1920×1080`). Add `FG=1` for FSR 3.1 frame generation or `FG=ml` (`VICTORY_FIDELITYFX_FRAMEGEN=4`) for AMD ML frame generation.
-
-## Quick start
-
-```sh
-./valhalla/build.sh release
-./valhalla/play.sh
-```
-
-- Store your machine-local paths (`VALHALLA_HOME`, `WINE_BIN`, `WINESERVER_BIN`, `GAME_EXE`, `SAVES`) once in `~/.config/vice-xmem/local.env` (kept outside the repo) using `VAR="${VAR:-value}"` so CLI overrides always win.
-- `./valhalla/play.sh` defaults to `1920x1080`, `FSR=1` (FSR 4 Quality), frame generation off, `HW_BVH`, `ASYNC_COMPUTE`, and `VICTORY_HDR_CLAMP=1`. Set `RT_PRESET=performance` for the reference benchmark configuration. Override any setting inline:
-  ```sh
-  XOUT=2560x1440 ./valhalla/play.sh        # 1440p output
-  FG=ml ./valhalla/play.sh                 # AMD ML Frame Generation (VICTORY_FIDELITYFX_FRAMEGEN=4)
-  FG=1 ./valhalla/play.sh                  # FSR 3.1 Frame Generation
-  VICTORY_HW_BVH=0 ./valhalla/play.sh      # software BVH fallback
-  ```
-- Pre-translate shaders ahead of time once (~1 minute, no game window): `./valhalla/play.sh shaders`.
 
 ## Requirements
 

@@ -2,13 +2,13 @@
 """Valhalla launcher, by Slaktarn - adapted for Valhalla-xmem (lobomfz/VIctory-xmem base).
 
 Settings before the game starts, a system check, shader preparation, and
-Play / Stop. It starts the game through valhalla/play.sh with the settings as
+Play / Stop. It starts the game through vice-xmem/play.sh with the settings as
 its environment (system Wine, the folder's own RADV and prefix).
 Not offered under xmem (yet): safe/low memory mode, pipeline wait, F4 capture, hardware log.
 
-    python3 valhalla/launcher/valhalla.py            the window
-    python3 valhalla/launcher/valhalla.py --dry-run  print what Play would run
-    python3 valhalla/launcher/valhalla.py --selftest check the settings
+    python3 vice-xmem/launcher/valhalla.py            the window
+    python3 vice-xmem/launcher/valhalla.py --dry-run  print what Play would run
+    python3 vice-xmem/launcher/valhalla.py --selftest check the settings
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ import updater
 import dependencies
 
 HERE = Path(__file__).resolve().parent
-# The source tree (valhalla/launcher/ is in it); the runtime refuses to write in it.
+# The source tree (vice-xmem/launcher/ is in it); the runtime refuses to write in it.
 REPO = Path(os.environ.get("VICTORY_LAUNCH_ROOT", str(HERE.parent.parent)))
 HOME_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vice-xmem" / "launcher-home.json"
 HOME_OVERRIDE = bool(os.environ.get("VALHALLA_HOME"))
@@ -54,8 +54,9 @@ VKD3D_CACHE = DATA_ROOT / "vkd3d-cache"
 SETTINGS_FILE = DATA_ROOT / "launcher.json"
 LOG_FILE = BASE / "logs" / "play.log"
 EXE = RUNTIME / "bin" / "victory.exe"
-LAUNCH = REPO / "valhalla" / "play.sh"
-GAME_EXE_NAME = os.environ.get("GAME_EXE", "game.exe")
+LAUNCH = REPO / "vice-xmem" / "play.sh"
+GAME_EXE_NAMES = ((os.environ["GAME_EXE"],) if os.environ.get("GAME_EXE")
+                  else ("game.exe", "game_scarlett_master.exe"))
 FIDELITYFX = BASE / "dlls" / "fidelityfx"
 CAPTURES = DATA_ROOT / "captures"
 SHADER_CACHE = CACHE_DIR / "shaders"
@@ -118,6 +119,10 @@ def shaders_stale() -> bool:
 # The title's own key art and logo, read from its folder when the window opens.
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
+
+
+def game_executable(game_dir: Path) -> Path | None:
+    return next((game_dir / name for name in GAME_EXE_NAMES if (game_dir / name).is_file()), None)
 
 RESOLUTIONS = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"]
 # Name, render scale (of the output) for AMD FSR.
@@ -247,6 +252,9 @@ def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refre
         "GAME": str(s.game_path()),
         **data_env(),
     }
+    executable = game_executable(s.game_path())
+    if executable:
+        env["GAME_EXE"] = executable.name
     if s.skip_intro:
         # Enter every 2 s up to 40 s: through the opening screens (as Valhalla's SKIP_INTRO).
         env["KEYS"] = ",".join(f"{t}:Enter" for t in range(8, 41, 2))
@@ -356,7 +364,7 @@ def find_game_dirs(roots=None, depth=3, budget_s=3.0):
             if path in seen:
                 continue
             seen.add(path)
-            if (path / GAME_EXE_NAME).is_file() and (path / "shaders.rpf").is_file():
+            if game_executable(path) and (path / "shaders.rpf").is_file():
                 found.append(path)
                 continue
             if level < depth:
@@ -401,10 +409,11 @@ def system_info(game_dir: Path | None = None, settings: Settings | None = None) 
     wine = selected_wine(settings or Settings.load())
     rows.append(("Wine", str(wine[0]) if wine else "missing or invalid Proton/Wine (see System)", wine is not None))
     driver = (RUNTIME / "drivers" / "mesa" / "lib" / "libvulkan_radeon.so").exists()
-    rows.append(("xmem driver", "found" if driver else "missing (valhalla/build.sh drivers)", driver))
-    game = (game_dir or Settings.load().game_path()) / GAME_EXE_NAME
-    rows.append(("Game files", str(game.parent) if game.exists() else f"missing in {game.parent}", game.exists()))
-    rows.append(("Vice xmem build", "found" if EXE.exists() else "missing (valhalla/build.sh)", EXE.exists()))
+    rows.append(("xmem driver", "found" if driver else "missing (vice-xmem/build.sh drivers)", driver))
+    game_folder = game_dir or Settings.load().game_path()
+    game = game_executable(game_folder)
+    rows.append(("Game files", str(game_folder) if game else f"missing executable in {game_folder}", game is not None))
+    rows.append(("Vice xmem build", "found" if EXE.exists() else "missing (vice-xmem/build.sh)", EXE.exists()))
     for name in ("dxgi.dll", "d3dcompiler_47.dll", "dxil.dll"):
         fault = dll_fault(BASE / "dlls" / name)
         rows.append((name, fault or "found", not fault))
@@ -552,17 +561,29 @@ def run_window() -> int:
 
         def __init__(self) -> None:
             super().__init__()
-            self.art = next((QPixmap(str(p)) for p in key_art(Settings.load().game_path()) if p.exists()),
-                            QPixmap())
+            self.art = QPixmap()
             self.dim = 0.0
             self.front = QPixmap()
             self.back = QPixmap()
             self.size_cached = (0, 0)
+            self.set_game_art(Settings.load().game_path())
             self.offset = [0.0, 0.0]
             self.started = time.time()
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.step)
             self.timer.start(16)
+
+        def set_game_art(self, game_dir: Path) -> None:
+            self.art = QPixmap()
+            for path in key_art(game_dir):
+                art = QPixmap(str(path))
+                if not art.isNull():
+                    self.art = art
+                    break
+            self.front = QPixmap()
+            self.back = QPixmap()
+            self.size_cached = (0, 0)
+            self.update()
 
         def layers(self) -> None:
             w, h = self.width(), self.height()
@@ -965,7 +986,7 @@ def run_window() -> int:
             change.setObjectName("ghost")
             change.clicked.connect(self.choose_game_dir)
             ch.addWidget(change)
-            rows.add("Game folder", "Your own copy of the game (the folder with its executable; set GAME_EXE to that file's name). "
+            rows.add("Game folder", "Your own copy of the game (the folder with game.exe or game_scarlett_master.exe). "
                      "Vice xmem ships without any game files.", cell)
             find_game = QPushButton("Find game")
             find_game.setObjectName("ghost")
@@ -1684,6 +1705,7 @@ def run_window() -> int:
                 self.s.game_dir = chosen
                 self.s.save()
                 self.game_label.setText(chosen)
+                self.backdrop.set_game_art(Path(chosen))
                 self.refresh()
 
         def copy_report(self) -> None:
@@ -1725,13 +1747,13 @@ def run_window() -> int:
             chosen = QFileDialog.getExistingDirectory(self, "The game's folder", str(self.s.game_path()))
             if not chosen:
                 return
-            if not (Path(chosen) / GAME_EXE_NAME).exists():
-                QMessageBox.warning(self, "Vice xmem", f"{GAME_EXE_NAME} is not in that folder.")
+            if not game_executable(Path(chosen)):
+                QMessageBox.warning(self, "Vice xmem", f"None of these executables were found in that folder: {', '.join(GAME_EXE_NAMES)}.")
                 return
             self.s.game_dir = chosen
             self.s.save()
             self.game_label.setText(chosen)
-            QMessageBox.information(self, "Vice xmem", "Game folder set. Restart the launcher to see its art.")
+            self.backdrop.set_game_art(Path(chosen))
             self.refresh()
 
         def open_path(self, path: Path) -> None:
