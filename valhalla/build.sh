@@ -25,7 +25,7 @@ if [ "${1:-diag}" = drivers ]; then
     fi
   }
   src mesa https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1
-  [ -f "$D/mesa/build/build.ninja" ] || meson setup "$D/mesa/build" "$D/mesa" --prefix "$H/drivers/mesa" --buildtype release -Db_ndebug=true \
+  [ -f "$D/mesa/build/build.ninja" ] || meson setup "$D/mesa/build" "$D/mesa" --prefix "$H/drivers/mesa" --libdir lib --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
