@@ -240,13 +240,12 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
-    // Frame generation on the upscaled frames (ported from Valhalla; diagnostics builds):
-    // VICTORY_FIDELITYFX_FRAMEGEN=1 (analytical), =4 (experimental, with the title's camera).
-    #[cfg(feature = "diagnostics")]
+    // Frame generation on the upscaled frames:
+    // VICTORY_FIDELITYFX_FRAMEGEN=1 (analytical 3.x), =4 (driver ML 4.x).
     if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
         && matches!(mode.as_str(), "1" | "4")
     {
-        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+        match victory_gpu::external::use_frame_generation(dir) {
             Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
             Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
         }
