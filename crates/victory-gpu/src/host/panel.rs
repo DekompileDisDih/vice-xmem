@@ -813,6 +813,7 @@ impl Counters {
 
 struct Snapshot {
     fps: f64,
+    generated_fps: f64,
     ms: f64,
     low_1pct_fps: f64,
     worst_ms: f64,
@@ -1149,12 +1150,15 @@ impl GdiSurface {
             COL_BG,
         );
 
+        let head = if s.generated_fps > 0.0 {
+            format!("{:.0} -> {:.0} FG", s.fps, s.fps + s.generated_fps)
+        } else {
+            format!("{:.1} FPS", s.fps)
+        };
         if mode == MODE_FPS {
-            let head = format!("{:5.1} FPS", s.fps);
             self.text(self.font_head, 9, 6, self.wide - 18, &head, fps_col(s.fps));
             return;
         }
-        let head = format!("{:5.1} FPS  {:5.1} ms", s.fps, s.ms);
         self.text(self.font_head, 9, 6, HEAD_W, &head, fps_col(s.fps));
         // The size the title renders at, the output size, and what scales it;
         // just the size when it renders at the output size.
@@ -2028,6 +2032,7 @@ fn blit(
 pub(super) struct Panel {
     since: Instant,
     frames: u32,
+    generated_before: u64,
     last: Instant,
     worst: f64,
     cost: Duration,
@@ -2057,6 +2062,7 @@ impl Panel {
         Panel {
             since: now,
             frames: 0,
+            generated_before: crate::framegen::hud_generated(),
             last: now,
             worst: 0.0,
             cost: Duration::ZERO,
@@ -2096,6 +2102,7 @@ impl Panel {
             self.last = now;
             self.worst = 0.0;
             self.before = Counters::now();
+            self.generated_before = crate::framegen::hud_generated();
             self.cpu.sample(now);
             self.frames = 0;
         }
@@ -2130,6 +2137,9 @@ impl Panel {
         let secs = elapsed.as_secs_f64().max(1e-4);
         let ms = secs * 1e3 / frames;
         let fps = 1e3 / ms.max(0.001);
+        let generated = crate::framegen::hud_generated();
+        let generated_fps = generated.saturating_sub(self.generated_before) as f64 / secs;
+        self.generated_before = generated;
 
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
@@ -2181,6 +2191,7 @@ impl Panel {
 
         self.snapshot = Some(Snapshot {
             fps,
+            generated_fps,
             ms,
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
@@ -2412,6 +2423,7 @@ mod tests {
             .collect();
         Snapshot {
             fps: if stress { 9.4 } else { 7.8 },
+            generated_fps: if stress { 8.5 } else { 0.0 },
             ms: if stress { 106.7 } else { 128.4 },
             low_1pct_fps: if stress { 4.1 } else { 8.3 },
             worst_ms: if stress { 1250.3 } else { 238.5 },

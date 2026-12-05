@@ -9967,6 +9967,9 @@ impl Host {
         let started = std::time::Instant::now();
         // SAFETY: our swap chain; its current buffer holds G+U.
         let status = unsafe { swap_chain.Present(DIRECT_SYNC_INTERVAL, DXGI_PRESENT(0)) };
+        if status == windows::Win32::Foundation::S_OK {
+            crate::framegen::hud_direct_generated();
+        }
         crate::framegen::direct_presented(true, started.elapsed().as_micros() as u64);
         if crate::framegen::PresentTiming::enabled() {
             present_timing.record(

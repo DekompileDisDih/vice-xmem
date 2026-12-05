@@ -394,6 +394,17 @@ pub(crate) fn enabled() -> bool {
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static PROXY_FAILED: AtomicBool = AtomicBool::new(false);
+static HUD_GENERATED: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative generated frames; proxy generation is not proof of scanout.
+pub(crate) fn hud_generated() -> u64 {
+    HUD_GENERATED.load(Ordering::Relaxed)
+}
+
+/// A generated frame successfully submitted for presentation on the direct path.
+pub(crate) fn hud_direct_generated() {
+    HUD_GENERATED.fetch_add(1, Ordering::Relaxed);
+}
 
 pub(crate) fn proxy_failed() -> bool {
     PROXY_FAILED.load(Ordering::Acquire)
@@ -769,6 +780,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: as above; the SDK may have updated the count.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        HUD_GENERATED.fetch_add(u64::from(count), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
