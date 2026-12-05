@@ -1,12 +1,12 @@
 #!/bin/bash
 # Play with vice-xmem (Valhalla-xmem self-contained launcher, keeps all runtime data in VALHALLA_HOME).
-# Defaults: 1920x1080, FSR=1 (Quality), RT_PRESET=performance, HW_BVH + InlineAHS + Opaque Split +
+# Defaults: 1920x1080, FSR=1 (Quality), frame generation off, HW_BVH + InlineAHS + Opaque Split +
 # Async Compute + unified-memory streaming optimizations ON.
 #
-#   ./valhalla/play.sh                       launch with verified vice-xmem defaults
+#   ./valhalla/play.sh                       launch with vice-xmem defaults
 #   XOUT=2560x1440 ./valhalla/play.sh        override output resolution
 #   FSR=0 ./valhalla/play.sh                 disable FSR upscaling
-#   FG=1 ./valhalla/play.sh                  enable AMD frame generation
+#   FG=ml ./valhalla/play.sh                 enable AMD ML frame generation
 #   ./valhalla/play.sh shaders               pre-translate shaders (once, ~1 min; no game window)
 #
 # Machine-local paths (VALHALLA_HOME, WINE_BIN, WINESERVER_BIN, GAME_EXE, SAVES) can be stored once
@@ -26,6 +26,7 @@ H="${VALHALLA_HOME:-$(dirname "$REPO")/valhalla-xmem-home}"
 case "$(readlink -f "$H")/" in "$REPO"/*) echo "VALHALLA_HOME must be outside the source tree"; exit 1;; esac
 mkdir -p "$H"
 H="$(cd "$H" && pwd)"
+RUNTIME="${VICTORY_RUNTIME_DIR:-$H}"
 [ -f "$H/local.env" ] && source "$H/local.env"
 # The title's folder: GAME=..., else the first line of $VALHALLA_HOME/game-dir.txt.
 [ -z "${GAME:-}" ] && [ -s "$H/game-dir.txt" ] && GAME="$(head -1 "$H/game-dir.txt")"
@@ -34,7 +35,7 @@ if [ -z "${GAME:-}" ] || [ ! -f "$GAME/${GAME_EXE:-game.exe}" ]; then
 fi
 WINE_BIN="${WINE_BIN:-/usr/bin/wine}" WINESERVER_BIN="${WINESERVER_BIN:-/usr/bin/wineserver}"
 for t in "$WINE_BIN" "$WINESERVER_BIN"; do [ -x "$t" ] || { echo "$t is missing: install Wine (tested: 11.23)"; exit 1; }; done
-[ -f "$H/drivers/mesa/lib/libvulkan_radeon.so" ] && [ -f "$H/drivers/vkd3d/d3d12core.dll" ] && [ -f "$H/bin/victory.exe" ] ||
+[ -f "$RUNTIME/drivers/mesa/lib/libvulkan_radeon.so" ] && [ -f "$RUNTIME/drivers/vkd3d/d3d12core.dll" ] && [ -f "$RUNTIME/bin/victory.exe" ] ||
   { echo "Not built yet: valhalla/build.sh drivers, then valhalla/build.sh"; exit 1; }
 win() { printf 'Z:%s' "${1//\//\\}"; }
 if pgrep -f '[v]ictory\.exe run' >/dev/null; then echo "The game is running already."; exit 1; fi
@@ -46,7 +47,7 @@ export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47,dxil=n
 mkdir -p "$H/data/cache" "$H/data/saves" "$H/data/mesa-cache" "$H/data/vkd3d-cache" "$H/logs"
 # The driver description with the path this folder is at now (the folder may move).
 printf '{\n    "ICD": {\n        "api_version": "1.4.363",\n        "library_arch": "64",\n        "library_path": "%s"\n    },\n    "file_format_version": "1.0.1"\n}\n' \
-  "$H/drivers/mesa/lib/libvulkan_radeon.so" > "$H/data/radeon_icd.json"
+  "$RUNTIME/drivers/mesa/lib/libvulkan_radeon.so" > "$H/data/radeon_icd.json"
 export VK_DRIVER_FILES="$H/data/radeon_icd.json"
 export MESA_SHADER_CACHE_DIR="$H/data/mesa-cache" VKD3D_SHADER_CACHE_PATH="$H/data/vkd3d-cache"
 export RADV_PERFTEST="${RADV_PERFTEST-nosam}" DISABLE_LSFGVK=1
@@ -60,7 +61,11 @@ if [ ! -f "$WINEPREFIX/system.reg" ]; then
 fi
 # vkd3d-proton and DXVK's dxgi in the prefix, Microsoft's shader compiler beside the program.
 S="$WINEPREFIX/drive_c/windows/system32"
-for f in d3d12.dll d3d12core.dll; do cmp -s "$H/drivers/vkd3d/$f" "$S/$f" || cp "$H/drivers/vkd3d/$f" "$S/$f"; done
+mkdir -p "$H/bin"
+if [ "$RUNTIME" != "$H" ] && ! cmp -s "$RUNTIME/bin/victory.exe" "$H/bin/victory.exe"; then
+  cp "$RUNTIME/bin/victory.exe" "$H/bin/victory.exe.tmp" && mv "$H/bin/victory.exe.tmp" "$H/bin/victory.exe" || exit 1
+fi
+for f in d3d12.dll d3d12core.dll; do cmp -s "$RUNTIME/drivers/vkd3d/$f" "$S/$f" || cp "$RUNTIME/drivers/vkd3d/$f" "$S/$f"; done
 for f in dxgi.dll d3dcompiler_47.dll dxil.dll; do
   [ -f "$H/dlls/$f" ] || { echo "$H/dlls/$f is missing (README: Third-party DLLs)"; exit 1; }
 done
@@ -110,7 +115,7 @@ export VICTORY_NATIVE_INPUT="${VICTORY_NATIVE_INPUT:-0}"
 # One pad for the title, fed by a controller, the keyboard and the mouse; otherwise a connected
 # controller silences the mouse.
 export VICTORY_ONE_PAD="${VICTORY_ONE_PAD:-1}"
-if [ "${FSR:-0}" = 1 ]; then
+if [ "${FSR:-1}" = 1 ]; then
   # FSR 4 needs AMD's driver part (amdxcffx64.dll) and Proton's bridge to it (amdxc64.dll, a Wine builtin
   # DLL: no "=n" override, or Wine refuses it). vkd3d-proton loads amdxc64.dll when it makes the device;
   # without it FidelityFX offers FSR 3.1 only and the title's own FSR runs, which leaves the world black.
@@ -118,13 +123,17 @@ if [ "${FSR:-0}" = 1 ]; then
     { echo "FSR needs $H/dlls/fsr4/ and $H/dlls/fidelityfx/ (README: Third-party DLLs); start without FSR=1"; exit 1; }
   for f in amdxc64.dll amdxcffx64.dll; do cmp -s "$H/dlls/fsr4/$f" "$S/$f" || cp "$H/dlls/fsr4/$f" "$S/$f"; done
   case "${FG:-0}" in
+    1|4|ml|ML) [ -f "$H/dlls/fidelityfx/amd_fidelityfx_framegeneration_dx12.dll" ] ||
+      { echo "Frame generation needs $H/dlls/fidelityfx/amd_fidelityfx_framegeneration_dx12.dll"; exit 1; } ;;
+  esac
+  case "${FG:-0}" in
     1) export VICTORY_FIDELITYFX_FRAMEGEN=1 ;;
     4|ml|ML) export VICTORY_FIDELITYFX_FRAMEGEN=4 ;;
   esac
   export VICTORY_FIDELITYFX_DIR="$(win "$H/dlls/fidelityfx")" FSR4_UPGRADE=1 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE="${VICTORY_FFX_SCALE:-0.6667}"
 fi
 case "${FG:-0}" in
-  1|4|ml|ML) [ "${FSR:-0}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; } ;;
+  1|4|ml|ML) [ "${FSR:-1}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; } ;;
 esac
 [ -n "${KEYS:-}" ] && export VICTORY_KEYS="$KEYS"
 [ -n "${VICTORY_RECORD:-}" ] && [[ "$VICTORY_RECORD" = /* ]] && { mkdir -p "$VICTORY_RECORD"; export VICTORY_RECORD="$(win "$VICTORY_RECORD")"; }

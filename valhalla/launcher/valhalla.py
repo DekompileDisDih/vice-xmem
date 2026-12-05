@@ -8,7 +8,7 @@ Not offered under xmem (yet): safe/low memory mode, pipeline wait, F4 capture, h
 
     python3 valhalla/launcher/valhalla.py            the window
     python3 valhalla/launcher/valhalla.py --dry-run  print what Play would run
-    python3 valhalla/launcher/valhalla.py --selftest check the settings and presets
+    python3 valhalla/launcher/valhalla.py --selftest check the settings
 """
 from __future__ import annotations
 
@@ -20,22 +20,36 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+sys.dont_write_bytecode = True
+import updater
 
 HERE = Path(__file__).resolve().parent
 # The source tree (valhalla/launcher/ is in it); the runtime refuses to write in it.
-REPO = HERE.parent.parent
-# Everything built and kept outside it (docs/asset-policy.md): VALHALLA_HOME, as play.sh has it.
-BASE = Path(os.environ.get("VALHALLA_HOME") or REPO.parent / "valhalla-xmem-home").expanduser().resolve()
+REPO = Path(os.environ.get("VICTORY_LAUNCH_ROOT", str(HERE.parent.parent)))
+HOME_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vice-xmem" / "launcher-home.json"
+HOME_OVERRIDE = bool(os.environ.get("VALHALLA_HOME"))
+try:
+    saved_home = json.loads(HOME_CONFIG.read_text()).get("home", "")
+    if not isinstance(saved_home, str) or not Path(saved_home).is_absolute():
+        saved_home = ""
+except (OSError, ValueError, AttributeError):
+    saved_home = ""
+default_home = ((Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vice-xmem")
+                if os.environ.get("VICTORY_LAUNCH_ROOT") else REPO.parent / "valhalla-xmem-home")
+BASE = Path(os.environ.get("VALHALLA_HOME") or saved_home or default_home).expanduser().resolve()
+os.environ["VALHALLA_HOME"] = str(BASE)
+RUNTIME = Path(os.environ.get("VICTORY_RUNTIME_DIR", str(BASE))).expanduser().resolve()
 DATA_ROOT = BASE / "data"
 CACHE_DIR = DATA_ROOT / "cache"
 SAVES_DIR = DATA_ROOT / "saves"
 VKD3D_CACHE = DATA_ROOT / "vkd3d-cache"
 SETTINGS_FILE = DATA_ROOT / "launcher.json"
 LOG_FILE = BASE / "logs" / "play.log"
-EXE = BASE / "bin" / "victory.exe"
+EXE = RUNTIME / "bin" / "victory.exe"
 LAUNCH = REPO / "valhalla" / "play.sh"
 GAME_EXE_NAME = os.environ.get("GAME_EXE", "game.exe")
 FIDELITYFX = BASE / "dlls" / "fidelityfx"
@@ -51,8 +65,8 @@ def inside_repo(p: Path) -> bool:
 
 
 def data_env() -> dict[str, str]:
-    """Where the saves go (play.sh puts the caches in data/ itself)."""
-    return {"SAVES": str(SAVES_DIR)}
+    """Let play.sh resolve SAVES, including its machine-local configuration."""
+    return {}
 
 
 def make_data_dirs() -> None:
@@ -87,28 +101,29 @@ FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), 
 
 @dataclass
 class Settings:
-    preset: str = "High"
-    resolution: str = "2560x1440"
-    upscaler: str = "fsr"  # "fsr": AMD FSR 4 on the PC; "game": the title's own
+    resolution: str = "auto"
+    upscaler: str = "fsr"  # FSR 4 Quality
     fsr_quality: str = "Quality"
     fsr4: bool = False  # not offered under xmem
-    frame_generation: bool = False  # AMD frame generation (FG=1 in play.sh), needs FSR
-    frame_cap: str = "60 fps"
+    frame_generation: bool = False  # Off until enabled by the user.
+    frame_generation_mode: str = "ml"  # ML (4.x); 1 selects FSR 3.1.
+    frame_cap: str = "auto"
     console: str = "series-x"  # or "series-s": lighter settings, lower resolution
     reflections_hold: bool = True
     ambient: float = 0.8
-    ray_tracing: bool = False  # experimental, about a third slower
+    ray_tracing: bool = True
     safe_mode: bool = False  # without the newest, faster ways
     low_memory: bool = False  # for PCs with 16 GB
     pipeline_wait_ms: int = 30
     stats_overlay: bool = True
-    skip_intro: bool = True
+    skip_intro: bool = False
     mouse_keyboard: bool = True  # PC controls: mouse turns the camera (VICTORY_KBM_PC)
     mouse_sens: float = 1.0
     mouse_invert_y: bool = False
     f4_capture: bool = False  # F4 saves the next frame (for bug reports)
     hw_log: bool = True
     game_dir: str = ""  # the game's folder (its own files); empty: game/ beside Valhalla
+    proton_dir: str = "auto"  # Discover Steam compatibility tools; fall back to system Wine.
 
     def game_path(self) -> Path:
         if self.game_dir:
@@ -135,43 +150,51 @@ class Settings:
         SETTINGS_FILE.write_text(json.dumps(asdict(self), indent=2))
 
 
-PRESETS: dict[str, dict] = {
-    # Valhalla-xmem (30.11.2026, RX 9070 XT, Ryzen 5 7500F, free roam): 1440p with FSR 4 Quality 26.1 ms
-    # a frame (run 226), without FSR ~26-32 ms (runs 196, 204-212). Series S stops within a second
-    # (Valhalla, 29.11.), so Series X.
-    "Low": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Performance", frame_cap="30 fps", console="series-x",
-                ray_tracing=False),
-    "Medium": dict(resolution="1920x1080", upscaler="fsr", fsr_quality="Quality", frame_cap="60 fps", console="series-x",
-                   ray_tracing=False),
-    "High": dict(resolution="2560x1440", upscaler="fsr", fsr_quality="Quality", frame_cap="60 fps", console="series-x",
-                 ray_tracing=False),
-    "Ultra": dict(resolution="3840x2160", upscaler="fsr", fsr_quality="Quality", frame_cap="60 fps", console="series-x",
-                  ray_tracing=False),
-}
-
-
-def apply_preset(s: Settings, name: str) -> Settings:
-    values = PRESETS.get(name)
-    if values is None:
-        s.preset = "Custom"
-        return s
-    for k, v in values.items():
-        setattr(s, k, v)
-    s.preset = name
-    return s
-
-
 def windows_path(p: Path) -> str:
     """The Wine drive Z: path of a Linux path."""
     return "Z:" + str(p).replace("/", "\\")
 
 
-def launch_env(s: Settings) -> dict[str, str]:
+def proton_bins(directory: Path) -> tuple[Path, Path] | None:
+    """Accept a Proton root containing files/bin/wine and wineserver."""
+    wine, server = directory / "files/bin/wine", directory / "files/bin/wineserver"
+    if all(p.is_file() and os.access(p, os.X_OK) for p in (wine, server)):
+        return wine, server
+    return None
+
+
+def discover_proton() -> list[Path]:
+    root = Path.home() / ".local/share/Steam/compatibilitytools.d"
+    try:
+        return sorted((p for p in root.iterdir() if proton_bins(p)),
+                      key=lambda p: (p.name.casefold() != "proton-cachyos latest", p.name.casefold()))
+    except OSError:
+        return []
+
+
+def selected_wine(s: Settings) -> tuple[Path, Path] | None:
+    if s.proton_dir == "auto":
+        found = discover_proton()
+        if found:
+            return proton_bins(found[0])
+        wine = Path(os.environ.get("WINE_BIN", "/usr/bin/wine"))
+        server = Path(os.environ.get("WINESERVER_BIN", "/usr/bin/wineserver"))
+        return (wine, server) if all(p.is_file() and os.access(p, os.X_OK) for p in (wine, server)) else None
+    if s.proton_dir == "system":
+        wine, server = Path("/usr/bin/wine"), Path("/usr/bin/wineserver")
+        return (wine, server) if all(p.is_file() and os.access(p, os.X_OK) for p in (wine, server)) else None
+    return proton_bins(Path(s.proton_dir).expanduser())
+
+
+def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refresh: float = 60.0) -> dict[str, str]:
     """The settings as play.sh's environment."""
     env: dict[str, str] = {
         "LOG": str(LOG_FILE),
-        "XOUT": s.resolution,
-        "VICTORY_FRAME_INTERVAL_MS": dict(FRAME_CAPS).get(s.frame_cap, "16.667"),
+        "XOUT": monitor_resolution if s.resolution == "auto" else s.resolution,
+        "FSR": "1" if s.upscaler == "fsr" else "0",
+        "FG": s.frame_generation_mode if s.upscaler == "fsr" and s.frame_generation else "0",
+        "VICTORY_FRAME_INTERVAL_MS": (f"{1000 / monitor_refresh:.3f}" if s.frame_cap == "auto" and math.isfinite(monitor_refresh) and monitor_refresh > 0
+                                      else dict(FRAME_CAPS).get(s.frame_cap, "16.667")),
         "VICTORY_AMBIENT": f"{s.ambient:g}",
         "VICTORY_PANEL": "1" if s.stats_overlay else "0",
         "VICTORY_KBM_PC": "1" if s.mouse_keyboard else "0",
@@ -184,13 +207,25 @@ def launch_env(s: Settings) -> dict[str, str]:
     if s.skip_intro:
         # Enter every 2 s up to 40 s: through the opening screens (as Valhalla's SKIP_INTRO).
         env["KEYS"] = ",".join(f"{t}:Enter" for t in range(8, 41, 2))
+    bins = selected_wine(s)
+    if bins is not None:
+        env["WINE_BIN"], env["WINESERVER_BIN"] = map(str, bins)
     if s.console == "series-s":
         env["CONSOLE"] = "series-s"
     if s.upscaler == "fsr":
-        env["FSR"] = "1"
-        if s.frame_generation:
-            env["FG"] = "1"
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
+    return env
+
+
+def child_env() -> dict[str, str]:
+    """Do not pass PyInstaller's private library search path to Wine."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is None:
+            env.pop("LD_LIBRARY_PATH", None)
+        else:
+            env["LD_LIBRARY_PATH"] = original
     return env
 
 
@@ -226,17 +261,7 @@ def last_fps() -> str | None:
     return f"{float(fps):.1f} fps · {float(ms):.1f} ms a frame · {float(draws):.0f} draws"
 
 
-def wine_version() -> str | None:
-    """System Wine's version (xmem needs plain Wine: under Proton 11.0 the world stayed black)."""
-    if not Path("/usr/bin/wine").exists():
-        return None
-    try:
-        return subprocess.run(["/usr/bin/wine", "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return "?"
-
-
-def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
+def system_info(game_dir: Path | None = None, settings: Settings | None = None) -> list[tuple[str, str, bool]]:
     """(what, found, all right) for the system check."""
     rows = []
     cpu = "?"
@@ -268,13 +293,16 @@ def system_info(game_dir: Path | None = None) -> list[tuple[str, str, bool]]:
         except (OSError, subprocess.SubprocessError):
             pass
     rows.append(("Graphics card", gpu, gpu != "?"))
-    wine = wine_version()
-    rows.append(("Wine", wine or "missing (system Wine 11.23 or newer)", wine is not None))
-    driver = (BASE / "drivers" / "mesa" / "lib" / "libvulkan_radeon.so").exists()
+    wine = selected_wine(settings or Settings.load())
+    rows.append(("Wine", str(wine[0]) if wine else "missing or invalid Proton/Wine (see System)", wine is not None))
+    driver = (RUNTIME / "drivers" / "mesa" / "lib" / "libvulkan_radeon.so").exists()
     rows.append(("xmem driver", "found" if driver else "missing (valhalla/build.sh drivers)", driver))
     game = (game_dir or Settings.load().game_path()) / GAME_EXE_NAME
     rows.append(("Game files", str(game.parent) if game.exists() else f"missing in {game.parent}", game.exists()))
-    rows.append(("Valhalla build", "found" if EXE.exists() else "missing (valhalla/build.sh)", EXE.exists()))
+    rows.append(("Vice xmem build", "found" if EXE.exists() else "missing (valhalla/build.sh)", EXE.exists()))
+    for name in ("dxgi.dll", "d3dcompiler_47.dll", "dxil.dll"):
+        present = (BASE / "dlls" / name).is_file()
+        rows.append((name, "found" if present else f"missing in {BASE / 'dlls'}", present))
     fsr = (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
     rows.append(("AMD FidelityFX", "found" if fsr else "missing (FSR off)", fsr))
     rows.append(("Launch script", "found" if LAUNCH.exists() else "missing", LAUNCH.exists()))
@@ -291,7 +319,16 @@ ACCENT2 = "#ffa14d"
 
 STYLE = """
 * { font-family: "Inter", "Noto Sans", sans-serif; font-size: 10pt; color: #eef0f3; }
-QLabel#wordmark { font-size: 15pt; font-weight: 700; letter-spacing: 3px; color: #ffffff; }
+QDialog, QMessageBox { background-color: #17151e; color: #eef0f3; }
+QDialog QLabel, QMessageBox QLabel { background: transparent; color: #eef0f3; }
+QDialog QPushButton, QMessageBox QPushButton { background: #302835; color: #f5eef4; border: 1px solid #665465;
+    border-radius: 4px; padding: 7px 18px; min-width: 60px; }
+QDialog QPushButton:hover, QMessageBox QPushButton:hover { background: #493246; border-color: #ff68b2; }
+QProgressBar { background: #302835; border: 1px solid #665465; border-radius: 4px; min-height: 14px;
+    color: #ffffff; text-align: center; }
+QProgressBar::chunk { background: #e94d9b; border-radius: 3px; }
+QLabel#wordmark { font-size: 22pt; font-weight: 800; font-style: italic; letter-spacing: 2px; color: #ff68b2; }
+QLabel#wordmarksub { font-size: 8pt; font-weight: 600; letter-spacing: 3px; color: rgba(212,218,241,0.58); }
 QLabel#credit { font-size: 9pt; color: rgba(255,255,255,0.62); }
 QPushButton#nav { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 8px 2px;
     margin: 0 12px; color: rgba(255,255,255,0.66); font-size: 10pt; font-weight: 600; letter-spacing: 1px; }
@@ -348,17 +385,35 @@ QStackedWidget, QWidget#page { background: transparent; }
 
 
 def run_window() -> int:
-    from PySide6.QtCore import QProcess, QProcessEnvironment, QRectF, QSize, Qt, QTimer
+    from PySide6.QtCore import QProcess, QProcessEnvironment, QRectF, QSize, Qt, QTimer, QThread, Signal
     from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
     from PySide6.QtWidgets import (
         QAbstractButton, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
-        QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
+        QDialog, QGraphicsDropShadowEffect, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
         QStackedWidget, QVBoxLayout, QWidget,
     )
 
     app = QApplication(sys.argv)
-    app.setApplicationName("Valhalla")
+    app.setApplicationName("Vice xmem")
     app.setStyleSheet(STYLE)
+
+    class UpdateWorker(QThread):
+        result = Signal(object, str)
+
+        def __init__(self, release=None, target=None):
+            super().__init__()
+            self.release, self.target = release, target
+            self.output = (None, "")
+
+        def run(self):
+            try:
+                if self.release is None:
+                    self.output = (updater.latest(), "")
+                else:
+                    updater.install(self.release, self.target)
+                    self.output = (None, "")
+            except Exception as exc:
+                self.output = (None, str(exc))
 
     class Backdrop(QWidget):
         """The title's key art over the whole window in two layers: a soft,
@@ -563,7 +618,13 @@ def run_window() -> int:
             self.started_at = 0.0
             self.game: subprocess.Popen | None = None
             self.tool: QProcess | None = None
-            self.setWindowTitle("Valhalla")
+            self.update_worker = None
+            self.release = None
+            self.loading_dialog = None
+            self.loading_phase = None
+            self.log_offset = 0
+            self.log_mtime = 0
+            self.setWindowTitle("Vice xmem")
             self.resize(1120, 740)
             self.setMinimumSize(980, 640)
             self.backdrop = Backdrop()
@@ -575,7 +636,22 @@ def run_window() -> int:
             # The top bar.
             bar = QHBoxLayout()
             bar.setContentsMargins(40, 18, 40, 0)
-            bar.addWidget(label("VALHALLA", "wordmark"))
+            brand = QWidget()
+            brand_layout = QVBoxLayout(brand)
+            brand_layout.setContentsMargins(4, 0, 4, 0)
+            brand_layout.setSpacing(0)
+            wordmark = label("Vice", "wordmark")
+            wordmark.setFixedHeight(30)
+            glow = QGraphicsDropShadowEffect(wordmark)
+            glow.setBlurRadius(18)
+            glow.setColor(QColor(255, 53, 164, 190))
+            glow.setOffset(0, 0)
+            wordmark.setGraphicsEffect(glow)
+            brand_layout.addWidget(wordmark)
+            submark = label("xmem", "wordmarksub")
+            submark.setFixedHeight(12)
+            brand_layout.addWidget(submark, alignment=Qt.AlignRight)
+            bar.addWidget(brand)
             bar.addSpacing(34)
             self.stack = QStackedWidget()
             self.nav = QButtonGroup(self)
@@ -591,7 +667,6 @@ def run_window() -> int:
             self.side_status = label("", "credit")
             bar.addWidget(self.side_status)
             bar.addSpacing(18)
-            bar.addWidget(label("by Slaktarn", "credit"))
             v.addLayout(bar)
             v.addWidget(self.stack, 1)
 
@@ -608,7 +683,14 @@ def run_window() -> int:
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.tick)
             self.timer.start(2000)
+            self.loading_timer = QTimer(self)
+            self.loading_timer.timeout.connect(self.poll_loading_log)
+            self.loading_timer.start(500)
             self.tick()
+            if not HOME_OVERRIDE and not HOME_CONFIG.exists():
+                QTimer.singleShot(0, self.first_run_home)
+            if os.environ.get("APPIMAGE"):
+                QTimer.singleShot(1000, lambda: self.check_updates(silent=True))
 
         # Pages.
         def go(self, i: int) -> None:
@@ -623,23 +705,23 @@ def run_window() -> int:
             v.setContentsMargins(48, 20, 48, 40)
             v.setSpacing(10)
             v.addStretch(1)
-            presets = QHBoxLayout()
-            presets.setSpacing(0)
-            self.preset_buttons = QButtonGroup(self)
-            names = ["Low", "Medium", "High", "Ultra", "S70", "Custom"]
-            for i, name in enumerate(names):
-                b = QPushButton(name.upper())
-                b.setObjectName("segfirst" if i == 0 else "seglast" if i == len(names) - 1 else "seg")
-                b.setCheckable(True)
-                b.setCursor(Qt.PointingHandCursor)
-                b.setProperty("preset", name)
-                b.clicked.connect(lambda _=False, n=name: self.choose_preset(n))
-                self.preset_buttons.addButton(b)
-                presets.addWidget(b)
-            presets.addStretch(1)
-            v.addWidget(label("PRESET", "group"))
-            v.addLayout(presets)
-            v.addSpacing(6)
+            rows = group(v, "AMD FidelityFX")
+            self.upscaler = QComboBox()
+            self.upscaler.addItem("FSR 4.1.2 upscaling", "fsr")
+            self.upscaler.addItem("Game upscaling", "game")
+            rows.add("Upscaling", "FSR 4 uses AMD's upscaler; the game option uses its own.", self.upscaler)
+            self.fsr_quality = QComboBox()
+            for name, scale in FSR_QUALITY:
+                self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
+            rows.add("FSR quality", "Rendering resolution before FSR upscales to the output.", self.fsr_quality)
+            self.frame_generation = QComboBox()
+            self.frame_generation.addItem("Off", "0")
+            self.frame_generation.addItem("FSR ML (4.x)", "ml")
+            self.frame_generation.addItem("FSR 3.1", "1")
+            rows.add("Frame generation", "Requires FSR upscaling. ML may fall back to FSR 3.1 if unsupported.", self.frame_generation)
+            self.ray_tracing = Toggle()
+            rows.add("Ray tracing", "Enable the BVH builder used by the game's ray-traced lighting.", self.ray_tracing)
+            self.fsr4 = Toggle()
             self.chips = QHBoxLayout()
             self.chips.setSpacing(8)
             self.chip_labels = [label("", "chip") for _ in range(5)]
@@ -672,24 +754,15 @@ def run_window() -> int:
             area, v = page("Graphics", "Picture and AMD FidelityFX. Changes apply the next time the game starts.")
             rows = group(v, "Display")
             self.resolution = QComboBox()
-            self.resolution.addItems(RESOLUTIONS)
+            self.resolution.addItem("Match primary monitor", "auto")
+            for resolution in RESOLUTIONS:
+                self.resolution.addItem(resolution, resolution)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
             self.frame_cap = QComboBox()
-            self.frame_cap.addItems([n for n, _ in FRAME_CAPS])
-            rows.add("Frame rate cap", "The pace the game runs its frames at.", self.frame_cap)
-            rows = group(v, "AMD FidelityFX")
-            self.upscaler = QComboBox()
-            self.upscaler.addItem("AMD FSR", "fsr")
-            self.upscaler.addItem("The game's own", "game")
-            rows.add("Upscaler", "AMD FSR 4 on the PC, or the game's own upscaling.", self.upscaler)
-            self.fsr_quality = QComboBox()
-            for name, scale in FSR_QUALITY:
-                self.fsr_quality.addItem(f"{name} ({scale * 100:.0f}%)", name)
-            rows.add("FSR quality", "The share of the output the game renders before upscaling.", self.fsr_quality)
-            self.fsr4 = Toggle()
-            self.frame_generation = Toggle()
-            rows.add("Frame generation", "AMD frame generation (needs AMD FSR): about 40% more frames on screen "
-                     "(1440p: ~27 real, ~53 shown fps); the game still reacts at its real frame rate.", self.frame_generation)
+            self.frame_cap.addItem("Match primary monitor", "auto")
+            for name, _ in FRAME_CAPS:
+                self.frame_cap.addItem(name, name)
+            rows.add("Frame rate cap", "Match the monitor refresh rate, or choose a fixed frame rate.", self.frame_cap)
             rows = group(v, "Lighting")
             slider = QWidget()
             sh = QHBoxLayout(slider)
@@ -703,28 +776,17 @@ def run_window() -> int:
             sh.addWidget(self.ambient_label)
             rows.add("Indirect light", "The strength of the light that stands in for ray-traced bounce light.", slider)
             self.reflections_hold = Toggle()
-            self.ray_tracing = Toggle()
-            rows.add("Ray tracing", "Experimental. The game's ray-traced indirect light, about a third slower.",
-                     self.ray_tracing)
             v.addStretch(1)
             self.stack.addWidget(area)
 
         def build_performance(self) -> None:
-            area, v = page("Performance", "The console the game believes it runs on, and how Valhalla works.")
+            area, v = page("Performance", "The console the game believes it runs on, and how Vice xmem works.")
             rows = group(v, "Console profile")
-            pick = QWidget()
-            ph = QVBoxLayout(pick)
-            ph.setContentsMargins(0, 0, 0, 0)
-            self.series_x = QRadioButton("Xbox Series X")
-            self.series_s = QRadioButton("Xbox Series S")
-            g = QButtonGroup(self)
-            g.addButton(self.series_x)
-            g.addButton(self.series_s)
-            ph.addWidget(self.series_x)
-            ph.addWidget(self.series_s)
-            rows.add("Console", "The game picks its resolution, memory budgets and effects by it. "
-                     "Series S suits weaker graphics cards. Note (29.11.2026): with this build "
-                     "Series S stops within a second of starting (3 of 3 runs); use Series X.", pick)
+            self.console_profile = QComboBox()
+            self.console_profile.addItem("Series X (recommended)", "series-x")
+            self.console_profile.addItem("Series S (experimental)", "series-s")
+            rows.add("Game profile", "Series X is recommended. Series S uses lighter settings but has failed to start in testing.",
+                     self.console_profile)
             rows = group(v, "Engine")
             self.safe_mode = Toggle()
             self.low_memory = Toggle()
@@ -755,7 +817,12 @@ def run_window() -> int:
             self.stack.addWidget(area)
 
         def build_system(self) -> None:
-            area, v = page("System", "What Valhalla found on this PC.")
+            area, v = page("System", "What Vice xmem found on this PC.")
+            rows = group(v, "Data folder")
+            change_home = QPushButton("Change…")
+            change_home.setObjectName("ghost")
+            change_home.clicked.connect(self.choose_home)
+            rows.add("Data location", f"{BASE} — saves, settings, caches and DLLs. Changing this requires a restart.", change_home)
             rows = group(v, "The game")
             self.game_label = label(str(self.s.game_path()), "rowdesc")
             cell = QWidget()
@@ -767,16 +834,40 @@ def run_window() -> int:
             change.clicked.connect(self.choose_game_dir)
             ch.addWidget(change)
             rows.add("Game folder", "Your own copy of the game (the folder with its executable; set GAME_EXE to that file's name). "
-                     "Valhalla ships without any game files.", cell)
+                     "Vice xmem ships without any game files.", cell)
+            rows = group(v, "Wine and Proton")
+            cell = QWidget()
+            ch = QHBoxLayout(cell)
+            ch.setContentsMargins(0, 0, 0, 0)
+            self.proton_choice = QComboBox()
+            self.proton_choice.addItem("Automatic (prefer Proton-CachyOS, then system Wine)", "auto")
+            self.proton_choice.addItem("System Wine", "system")
+            for path in discover_proton():
+                self.proton_choice.addItem(path.name, str(path))
+            if self.proton_choice.findData(self.s.proton_dir) < 0:
+                self.proton_choice.addItem(self.s.proton_dir, self.s.proton_dir)
+            self.proton_choice.setCurrentIndex(self.proton_choice.findData(self.s.proton_dir))
+            self.proton_choice.currentIndexChanged.connect(self.proton_changed)
+            ch.addWidget(self.proton_choice)
+            browse = QPushButton("Browse…")
+            browse.setObjectName("ghost")
+            browse.clicked.connect(self.choose_proton)
+            ch.addWidget(browse)
+            rows.add("Proton", "Choose a Steam compatibility tool or a Proton folder containing files/bin/wine and wineserver.", cell)
             rows = group(v, "This PC")
-            for what, found, ok in system_info():
+            for what, found, ok in system_info(settings=self.s):
                 value = label(found, "rowdesc")
+                if what == "Wine":
+                    self.wine_status = value
                 value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 cell = QWidget()
                 ch = QHBoxLayout(cell)
                 ch.setContentsMargins(0, 0, 0, 0)
                 ch.addWidget(value)
-                ch.addWidget(label("●", "ok" if ok else "bad"))
+                indicator = label("●", "ok" if ok else "bad")
+                if what == "Wine":
+                    self.wine_indicator = indicator
+                ch.addWidget(indicator)
                 rows.add(what, "", cell)
             v.addStretch(1)
             self.stack.addWidget(area)
@@ -790,6 +881,14 @@ def run_window() -> int:
             rows.add("Shaders and pipelines", "After an update: translates every shader and builds the pipelines "
                      "the game used ahead, so the first minutes stutter less.", self.prepare_button)
             rows = group(v, "Files")
+            b = QPushButton("Check")
+            b.setObjectName("ghost")
+            b.clicked.connect(lambda: self.check_updates())
+            rows.add("Updates", "Check for the latest stable release and read its notes.", b)
+            b = QPushButton("Import")
+            b.setObjectName("ghost")
+            b.clicked.connect(self.import_saves)
+            rows.add("Import saves", "Copy saves into the managed folder and back up existing saves. A SAVES override can select another folder.", b)
             b = QPushButton("Open")
             b.setObjectName("ghost")
             b.clicked.connect(lambda: self.open_path(LOG_FILE))
@@ -808,14 +907,14 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.frame_generation, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fsr4, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
                     self.mouse_keyboard, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.frame_generation, self.console_profile):
                 w.currentIndexChanged.connect(self.changed)
-            for w in self.toggles() + [self.series_x, self.series_s]:
+            for w in self.toggles():
                 w.toggled.connect(self.changed)
             self.ambient.valueChanged.connect(self.changed)
             self.pipeline_wait.valueChanged.connect(self.changed)
@@ -824,16 +923,18 @@ def run_window() -> int:
         def show_settings(self) -> None:
             s = self.s
             self.loading = True
-            self.resolution.setCurrentText(s.resolution)
-            self.frame_cap.setCurrentText(s.frame_cap)
+            if self.resolution.findData(s.resolution) < 0:
+                self.resolution.addItem(s.resolution, s.resolution)
+            self.resolution.setCurrentIndex(self.resolution.findData(s.resolution))
+            self.frame_cap.setCurrentIndex(max(0, self.frame_cap.findData(s.frame_cap)))
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
             self.ray_tracing.setChecked(s.ray_tracing)
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
             self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
             self.fsr4.setChecked(s.fsr4)
-            self.frame_generation.setChecked(s.frame_generation)
-            (self.series_s if s.console == "series-s" else self.series_x).setChecked(True)
+            self.frame_generation.setCurrentIndex(max(0, self.frame_generation.findData(s.frame_generation_mode if s.frame_generation else "0")))
+            self.console_profile.setCurrentIndex(max(0, self.console_profile.findData(s.console)))
             self.safe_mode.setChecked(s.safe_mode)
             self.low_memory.setChecked(s.low_memory)
             self.pipeline_wait.setValue(int(s.pipeline_wait_ms))
@@ -844,23 +945,24 @@ def run_window() -> int:
             self.mouse_invert_y.setChecked(s.mouse_invert_y)
             self.f4_capture.setChecked(s.f4_capture)
             self.hw_log.setChecked(s.hw_log)
-            for b in self.preset_buttons.buttons():
-                b.setChecked(b.property("preset") == s.preset)
             self.refresh()
             self.loading = False
 
         def read_settings(self) -> None:
             s = self.s
-            s.resolution = self.resolution.currentText()
-            s.frame_cap = self.frame_cap.currentText()
+            s.resolution = self.resolution.currentData()
+            s.frame_cap = self.frame_cap.currentData()
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
             s.ray_tracing = self.ray_tracing.isChecked()
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
-            s.frame_generation = self.frame_generation.isChecked()
-            s.console = "series-s" if self.series_s.isChecked() else "series-x"
+            fg = self.frame_generation.currentData()
+            s.frame_generation = fg != "0"
+            if s.frame_generation:
+                s.frame_generation_mode = fg
+            s.console = self.console_profile.currentData()
             s.safe_mode = self.safe_mode.isChecked()
             s.low_memory = self.low_memory.isChecked()
             s.pipeline_wait_ms = self.pipeline_wait.value()
@@ -874,18 +976,25 @@ def run_window() -> int:
 
         def refresh(self) -> None:
             s = self.s
-            fsr = self.upscaler.currentData() == "fsr" and (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
-            for w in (self.fsr_quality, self.fsr4, self.frame_generation):
+            fsr = self.upscaler.currentData() == "fsr"
+            for w in (self.fsr_quality, self.frame_generation):
                 w.setEnabled(fsr)
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
-            up = f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
-            chips = [s.resolution, up.upper(),
+            up = f"FSR 4 {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
+            chips = [self.monitor_resolution() if s.resolution == "auto" else s.resolution, up.upper(),
                      "FRAME GENERATION" if s.upscaler == "fsr" and s.frame_generation else "NO FRAME GENERATION",
-                     "SERIES S" if s.console == "series-s" else "SERIES X", s.frame_cap.upper()]
+                     "SERIES S" if s.console == "series-s" else "SERIES X",
+                     f"{self.monitor_refresh():g} FPS" if s.frame_cap == "auto" else s.frame_cap.upper()]
             for c, text in zip(self.chip_labels, chips):
                 c.setText(text)
-            bad = [what for what, _, ok in system_info() if not ok]
-            self.checks_line.setText("Everything Valhalla needs is in place." if not bad
+            info = system_info(settings=self.s)
+            self.wine_status.setText(next(found for what, found, _ in info if what == "Wine"))
+            wine_ok = next(ok for what, _, ok in info if what == "Wine")
+            self.wine_indicator.setObjectName("ok" if wine_ok else "bad")
+            self.wine_indicator.style().unpolish(self.wine_indicator)
+            self.wine_indicator.style().polish(self.wine_indicator)
+            bad = [what for what, _, ok in info if not ok]
+            self.checks_line.setText("Everything Vice xmem needs is in place." if not bad
                                      else "Missing: " + ", ".join(bad) + "  (see System)")
             for w in self.toggles():
                 w.update()
@@ -894,31 +1003,44 @@ def run_window() -> int:
             if self.loading:
                 return
             self.read_settings()
-            if self.s.preset != "Custom" and any(
-                getattr(self.s, k) != v for k, v in PRESETS.get(self.s.preset, {}).items()
-            ):
-                self.s.preset = "Custom"
-                for b in self.preset_buttons.buttons():
-                    b.setChecked(b.property("preset") == "Custom")
             self.refresh()
             self.s.save()
             self.tick()
 
-        def choose_preset(self, name: str) -> None:
-            apply_preset(self.s, name)
-            self.show_settings()
-            self.s.save()
-            self.tick()
+        def monitor_resolution(self) -> str:
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return "1920x1080"
+            size = screen.geometry().size()
+            scale = screen.devicePixelRatio()
+            return f"{round(size.width() * scale)}x{round(size.height() * scale)}"
+
+        def monitor_refresh(self) -> float:
+            screen = QApplication.primaryScreen()
+            rate = screen.refreshRate() if screen else 60.0
+            return rate if math.isfinite(rate) and rate > 0 else 60.0
 
         # Play, stop and the status.
         def play(self) -> None:
-            if game_pids():
-                QMessageBox.information(self, "Valhalla", "The game is running already.")
+            if self.update_worker is not None and self.update_worker.isRunning():
+                QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
                 return
-            missing = [what for what, _, ok in system_info() if not ok and what in
-                       ("Wine", "xmem driver", "Game files", "Valhalla build", "Launch script", "Data folder")]
+            if game_pids():
+                QMessageBox.information(self, "Vice xmem", "The game is running already.")
+                return
+            missing = [what for what, _, ok in system_info(settings=self.s) if not ok and what in
+                       ("Wine", "xmem driver", "Game files", "Vice xmem build", "Launch script", "Data folder", "dxgi.dll", "d3dcompiler_47.dll", "dxil.dll")]
+            if self.upscaler.currentData() == "fsr":
+                for path in (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll",
+                             BASE / "dlls/fsr4/amdxc64.dll", BASE / "dlls/fsr4/amdxcffx64.dll"):
+                    if not path.is_file():
+                        missing.append(str(path))
+                if self.frame_generation.currentData() != "0":
+                    path = FIDELITYFX / "amd_fidelityfx_framegeneration_dx12.dll"
+                    if not path.is_file():
+                        missing.append(str(path))
             if missing:
-                QMessageBox.warning(self, "Valhalla", "Missing: " + ", ".join(missing))
+                QMessageBox.warning(self, "Vice xmem", "Missing: " + ", ".join(missing))
                 return
             self.read_settings()
             self.s.save()
@@ -932,10 +1054,17 @@ def run_window() -> int:
                 self.nav.button(4).setChecked(True)
                 self.prepare()
                 return
-            env = dict(os.environ)
-            env.update(launch_env(self.s))
+            env = child_env()
+            env.update(launch_env(self.s, self.monitor_resolution(), self.monitor_refresh()))
             make_data_dirs()
             (BASE / "logs").mkdir(exist_ok=True)
+            try:
+                self.log_mtime = LOG_FILE.stat().st_mtime_ns
+            except OSError:
+                self.log_mtime = 0
+            self.log_offset = 0
+            self.log_pending = ""
+            self.show_loading("Starting game", "Checking and preparing shader and pipeline caches…", "game")
             self.game = subprocess.Popen(["bash", str(LAUNCH)], cwd=REPO, env=env,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
@@ -965,7 +1094,7 @@ def run_window() -> int:
             else:
                 s = self.s
                 parts = [s.resolution,
-                         (f"FSR {'4' if s.fsr4 else '3.1'} {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
+                         (f"FSR 4 {s.fsr_quality}" if s.upscaler == "fsr" else "Game upscaler"),
                          ("Frame generation" if s.upscaler == "fsr" and s.frame_generation else None),
                          ("Series S" if s.console == "series-s" else "Series X"), s.frame_cap]
                 self.status.setText("Ready")
@@ -973,18 +1102,25 @@ def run_window() -> int:
 
         # Tools.
         def prepare(self) -> None:
+            if self.update_worker is not None and self.update_worker.isRunning():
+                QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
+                return
             if self.tool is not None:
                 return
+            if selected_wine(self.s) is None:
+                QMessageBox.warning(self, "Wine and Proton", "The selected Proton or Wine installation is missing or invalid. Choose a valid installation under System.")
+                return
             if inside_repo(DATA_ROOT):
-                QMessageBox.warning(self, "Valhalla", f"{DATA_ROOT} is inside the source tree: "
+                QMessageBox.warning(self, "Vice xmem", f"{DATA_ROOT} is inside the source tree: "
                                     "set VALHALLA_HOME to a folder outside it (docs/asset-policy.md).")
                 return
             make_data_dirs()
             self.console_out.clear()
+            self.show_loading("Preparing shaders", "Scanning and translating shaders. This can take several minutes.", "shaders")
             # The shaders; the pipelines are built at the first Play (a few minutes, once).
             steps = [["bash", str(LAUNCH), "shaders"]]
-            env = dict(os.environ)
-            env.update({"GAME": str(self.s.game_path())})
+            env = child_env()
+            env.update(launch_env(self.s, self.monitor_resolution(), self.monitor_refresh()))
             self.prepare_button.setEnabled(False)
             self.prepare_button.setText("Preparing…")
             self.run_steps(steps, env)
@@ -992,6 +1128,7 @@ def run_window() -> int:
         def run_steps(self, steps: list[list[str]], env: dict[str, str]) -> None:
             if not steps:
                 self.tool = None
+                self.hide_loading()
                 self.prepare_button.setEnabled(True)
                 self.prepare_button.setText("Prepare")
                 self.console_out.appendPlainText("\nDone.")
@@ -1000,7 +1137,7 @@ def run_window() -> int:
                     if shaders_prepared():
                         self.play()
                     else:
-                        QMessageBox.warning(self, "Valhalla", "The shaders were not prepared: see Tools.")
+                        QMessageBox.warning(self, "Vice xmem", "The shaders were not prepared: see Tools.")
                 return
             proc = QProcess(self)
             proc.setWorkingDirectory(str(REPO))
@@ -1009,13 +1146,261 @@ def run_window() -> int:
                 penv.insert(k, v)
             proc.setProcessEnvironment(penv)
             proc.setProcessChannelMode(QProcess.MergedChannels)
-            proc.readyReadStandardOutput.connect(
-                lambda: self.console_out.appendPlainText(
-                    re.sub(r"\x1b\[[0-9;]*m", "", bytes(proc.readAllStandardOutput()).decode(errors="replace")).rstrip()))
-            proc.finished.connect(lambda *_: self.run_steps(steps[1:], env))
+            proc.readyReadStandardOutput.connect(lambda: self.read_prepare_output(proc))
+            proc.finished.connect(lambda code, status: self.prepare_finished(proc, code, status, steps[1:], env))
+            proc.errorOccurred.connect(lambda error: self.prepare_start_failed(proc) if error == QProcess.FailedToStart else None)
             self.console_out.appendPlainText("$ " + " ".join(steps[0][1:]))
             self.tool = proc
             proc.start(steps[0][0], steps[0][1:])
+
+        def prepare_start_failed(self, proc: QProcess) -> None:
+            self.tool = None
+            self.play_after_prepare = False
+            self.prepare_button.setEnabled(True)
+            self.prepare_button.setText("Prepare")
+            self.hide_loading()
+            QMessageBox.warning(self, "Preparation failed", f"Could not start shader preparation: {proc.errorString()}")
+
+        def read_prepare_output(self, proc: QProcess) -> None:
+            output = re.sub(r"\x1b\[[0-9;]*m", "", bytes(proc.readAllStandardOutput()).decode(errors="replace"))
+            if output:
+                self.console_out.appendPlainText(output.rstrip())
+                for line in output.splitlines():
+                    match = re.search(r"(\d+) shaders in the cache", line)
+                    if match and self.loading_phase == "shaders":
+                        self.loading_detail.setText(f"{int(match.group(1)):,} shaders processed or already cached")
+
+        def prepare_finished(self, proc, code, status, steps, env) -> None:
+            self.read_prepare_output(proc)
+            if code != 0 or status != QProcess.NormalExit:
+                self.tool = None
+                self.play_after_prepare = False
+                self.prepare_button.setEnabled(True)
+                self.prepare_button.setText("Prepare")
+                self.hide_loading()
+                QMessageBox.warning(self, "Preparation failed", f"Shader preparation stopped (exit {code}). See Tools for output.")
+                return
+            self.run_steps(steps, env)
+
+        def show_loading(self, title, message, phase) -> None:
+            self.hide_loading()
+            dialog = QDialog(self)
+            dialog.setWindowTitle(title)
+            dialog.setMinimumWidth(490)
+            layout = QVBoxLayout(dialog)
+            layout.setContentsMargins(28, 24, 28, 24)
+            layout.addWidget(label(title.upper(), "pagetitle"))
+            layout.addWidget(label(message, "rowdesc", True))
+            self.loading_detail = label("Preparing…", "rowtitle", True)
+            layout.addWidget(self.loading_detail)
+            self.loading_bar = QProgressBar()
+            self.loading_bar.setRange(0, 0)
+            layout.addWidget(self.loading_bar)
+            dismiss = QPushButton("Hide")
+            dismiss.clicked.connect(dialog.hide)
+            layout.addWidget(dismiss, alignment=Qt.AlignRight)
+            self.loading_dialog = dialog
+            self.loading_phase = phase
+            dialog.show()
+
+        def hide_loading(self) -> None:
+            if self.loading_dialog is not None:
+                self.loading_dialog.close()
+                self.loading_dialog.deleteLater()
+            self.loading_dialog = None
+            self.loading_phase = None
+
+        def poll_loading_log(self) -> None:
+            if self.loading_phase != "game":
+                return
+            if self.game is not None and self.game.poll() is not None:
+                self.hide_loading()
+                return
+            try:
+                stat = LOG_FILE.stat()
+                if self.log_offset == 0 and stat.st_mtime_ns <= self.log_mtime:
+                    return
+                with LOG_FILE.open("rb") as log:
+                    log.seek(self.log_offset)
+                    chunk = log.read(1024 * 1024)
+                    self.log_offset = log.tell()
+            except OSError:
+                chunk = b""
+            self.log_pending += chunk.decode(errors="replace")
+            lines = self.log_pending.split("\n")
+            self.log_pending = lines.pop()[-4096:]
+            for line in lines:
+                known = re.search(r"title pipelines known from earlier runs pipelines=(\d+) shaders=(\d+)", line)
+                progress = re.search(r"^(\d+) of (\d+),\s*[\d.]+ s", line.strip())
+                repaired = re.search(r"(\d+) shader translations repaired", line)
+                if known:
+                    self.loading_detail.setText(f"Catalog: {int(known.group(2)):,} shaders and {int(known.group(1)):,} pipelines")
+                elif repaired:
+                    self.loading_detail.setText(f"{int(repaired.group(1)):,} shader translations repaired")
+                elif progress and int(progress.group(2)) > 0:
+                    current, total = map(int, progress.groups())
+                    self.loading_bar.setRange(0, total)
+                    self.loading_bar.setValue(min(current, total))
+                    self.loading_detail.setText(f"Pipelines prepared this run: {current:,} / {total:,}")
+                if "vice-xmem: startup preparation complete" in line or "native pipelines on disk (" in line:
+                    self.hide_loading()
+                    return
+
+        def closeEvent(self, event) -> None:
+            if self.update_worker is not None and self.update_worker.isRunning():
+                QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
+                event.ignore()
+                return
+            super().closeEvent(event)
+
+        def check_updates(self, silent=False) -> None:
+            if self.update_worker is not None and self.update_worker.isRunning():
+                return
+            self.update_worker = UpdateWorker()
+            worker = self.update_worker
+            worker.finished.connect(lambda: self.update_checked(*worker.output, silent))
+            worker.start()
+
+        def update_checked(self, release, error, silent) -> None:
+            if error:
+                if not silent:
+                    QMessageBox.warning(self, "Updates", error)
+                return
+            if release["version"] == os.environ.get("VICTORY_VERSION"):
+                if not silent:
+                    QMessageBox.information(self, "Updates", "You have the latest stable release.")
+                return
+            if QMessageBox.question(self, "Update available", f"{release['version']} is available.\n\n{release['notes'][:4000]}\n\nInstall now?") != QMessageBox.Yes:
+                return
+            if game_pids() or (self.game is not None and self.game.poll() is None) or self.tool is not None:
+                QMessageBox.warning(self, "Updates", "Stop the game and preparation before updating.")
+                return
+            from PySide6.QtWidgets import QFileDialog
+            target = os.environ.get("APPIMAGE", "")
+            if not target or not os.access(Path(target).parent, os.W_OK):
+                target, _ = QFileDialog.getSaveFileName(self, "Save AppImage", str(Path.home() / updater.ASSET))
+            if not target:
+                return
+            self.update_worker = UpdateWorker(release, target)
+            worker = self.update_worker
+            worker.finished.connect(lambda: self.update_finished(*worker.output))
+            self.update_worker.start()
+
+        def update_finished(self, result, error) -> None:
+            if error:
+                QMessageBox.warning(self, "Updates", f"Update failed: {error}")
+            else:
+                QMessageBox.information(self, "Updates", "Update installed. Close and reopen the AppImage to use it.")
+
+        def import_saves(self) -> None:
+            from PySide6.QtWidgets import QFileDialog
+            if game_pids() or (self.game is not None and self.game.poll() is None):
+                QMessageBox.warning(self, "Import saves", "Stop the game before importing saves.")
+                return
+            chosen = QFileDialog.getExistingDirectory(self, "Choose a save folder")
+            if not chosen:
+                return
+            source = Path(chosen).resolve()
+            destination = SAVES_DIR.resolve()
+            if source == destination or source in destination.parents or destination in source.parents:
+                QMessageBox.warning(self, "Import saves", "Choose a folder outside the managed save directory.")
+                return
+            if QMessageBox.question(self, "Import saves", f"Copy saves from {source} to {destination}? Existing saves will be backed up.") != QMessageBox.Yes:
+                return
+            try:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="save-import-", dir=destination.parent) as tmp:
+                    staged = Path(tmp) / "saves"
+                    shutil.copytree(source, staged, symlinks=False)
+                    backup = None
+                    if destination.exists():
+                        backup = Path(tempfile.mkdtemp(prefix="saves-backup-", dir=destination.parent))
+                        backup.rmdir()
+                        destination.rename(backup)
+                    try:
+                        staged.rename(destination)
+                    except OSError:
+                        if backup is not None:
+                            backup.rename(destination)
+                        raise
+                QMessageBox.information(self, "Import saves", f"Saves imported to {destination}." + (f"\nBackup: {backup}" if backup else ""))
+            except (OSError, shutil.Error) as exc:
+                QMessageBox.warning(self, "Import saves", f"Import failed: {exc}")
+
+        def remember_home(self, path: Path) -> bool:
+            if inside_repo(path):
+                QMessageBox.warning(self, "Data folder", "Choose a folder outside the source tree.")
+                return False
+            try:
+                if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+                    raise OSError("The folder must exist and be writable.")
+                HOME_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=HOME_CONFIG.parent,
+                                                 prefix=".launcher-home-", delete=False) as output:
+                    name = output.name
+                    try:
+                        json.dump({"home": str(path)}, output)
+                    except Exception:
+                        os.unlink(name)
+                        raise
+                try:
+                    os.replace(name, HOME_CONFIG)
+                finally:
+                    if os.path.exists(name):
+                        os.unlink(name)
+                return True
+            except OSError as exc:
+                QMessageBox.warning(self, "Data folder", f"Could not save the data folder: {exc}")
+                return False
+
+        def first_run_home(self) -> None:
+            answer = QMessageBox.question(self, "Choose data folder",
+                f"Use {BASE} for saves, settings, caches and DLLs?\n\nChoose No to select an existing folder. "
+                "No files will be moved.")
+            if answer == QMessageBox.Yes:
+                try:
+                    BASE.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    QMessageBox.warning(self, "Data folder", f"Could not create the folder: {exc}")
+                    return
+                self.remember_home(BASE)
+            else:
+                self.choose_home()
+
+        def proton_changed(self) -> None:
+            if self.loading:
+                return
+            self.s.proton_dir = self.proton_choice.currentData()
+            self.s.save()
+            self.refresh()
+
+        def choose_proton(self) -> None:
+            from PySide6.QtWidgets import QFileDialog
+            chosen = QFileDialog.getExistingDirectory(self, "Choose a Proton directory", str(Path.home() / ".local/share/Steam/compatibilitytools.d"))
+            if not chosen:
+                return
+            path = Path(chosen).expanduser().resolve()
+            if proton_bins(path) is None:
+                QMessageBox.warning(self, "Proton", "Choose a Proton directory containing executable files/bin/wine and files/bin/wineserver.")
+                return
+            index = self.proton_choice.findData(str(path))
+            if index < 0:
+                self.proton_choice.addItem(path.name, str(path))
+                index = self.proton_choice.count() - 1
+            self.proton_choice.setCurrentIndex(index)
+
+        def choose_home(self) -> None:
+            from PySide6.QtWidgets import QFileDialog
+            chosen = QFileDialog.getExistingDirectory(self, "Choose a data folder", str(BASE))
+            if not chosen:
+                return
+            path = Path(chosen).expanduser().resolve()
+            if not self.remember_home(path):
+                return
+            if HOME_OVERRIDE:
+                QMessageBox.information(self, "Data folder", "Saved for future launches. The current VALHALLA_HOME environment variable overrides this choice; remove it and restart to use the selected folder. No files were moved.")
+            elif path != BASE:
+                QMessageBox.information(self, "Data folder", "Restart the launcher to use the selected folder. No files were moved.")
 
         def choose_game_dir(self) -> None:
             from PySide6.QtWidgets import QFileDialog
@@ -1023,17 +1408,17 @@ def run_window() -> int:
             if not chosen:
                 return
             if not (Path(chosen) / GAME_EXE_NAME).exists():
-                QMessageBox.warning(self, "Valhalla", f"{GAME_EXE_NAME} is not in that folder.")
+                QMessageBox.warning(self, "Vice xmem", f"{GAME_EXE_NAME} is not in that folder.")
                 return
             self.s.game_dir = chosen
             self.s.save()
             self.game_label.setText(chosen)
-            QMessageBox.information(self, "Valhalla", "Game folder set. Restart the launcher to see its art.")
+            QMessageBox.information(self, "Vice xmem", "Game folder set. Restart the launcher to see its art.")
             self.refresh()
 
         def open_path(self, path: Path) -> None:
             if not path.exists():
-                QMessageBox.information(self, "Valhalla", f"{path} does not exist yet.")
+                QMessageBox.information(self, "Vice xmem", f"{path} does not exist yet.")
                 return
             subprocess.Popen(["xdg-open", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
@@ -1044,27 +1429,21 @@ def run_window() -> int:
 
 
 def selftest() -> int:
-    """The presets and settings give the environments play.sh was tested with."""
-    s = apply_preset(Settings(), "High")
-    env = launch_env(s)
-    assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["VICTORY_FFX_SCALE"] == "0.6667", env
-    assert env["VICTORY_FRAME_INTERVAL_MS"] == "16.667" and env["VICTORY_BVH_BUILDER"] == "0", env
-    assert "CONSOLE" not in env and env["KEYS"].startswith("8:Enter,10:Enter"), env
-    med = launch_env(apply_preset(Settings(), "Medium"))
-    assert med["XOUT"] == "1920x1080", med
-    assert launch_env(apply_preset(Settings(), "Low"))["VICTORY_FFX_SCALE"] == "0.5"
-    assert "FSR" not in launch_env(Settings(upscaler="game"))
-    fsr = launch_env(Settings(upscaler="fsr", resolution="1920x1080", fsr_quality="Quality"))
-    assert fsr["FSR"] == "1" and fsr["VICTORY_FFX_SCALE"] == "0.6667", fsr
-    assert launch_env(Settings(ray_tracing=True))["VICTORY_BVH_BUILDER"] == "1"
-    assert launch_env(Settings(frame_generation=True))["FG"] == "1" and "FG" not in launch_env(Settings())
-    assert "FG" not in launch_env(Settings(upscaler="game", frame_generation=True))
-    assert "KEYS" not in launch_env(Settings(skip_intro=False))
-    s2 = apply_preset(Settings(), "Medium")
-    assert s2.preset == "Medium" and apply_preset(s2, "nope").preset == "Custom"
+    """Check default display and FSR environment mappings."""
+    env = launch_env(Settings(), "2560x1440")
+    assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["FG"] == "0"
+    assert env["VICTORY_BVH_BUILDER"] == "1" and env["VICTORY_FFX_SCALE"] == "0.6667"
+    assert launch_env(Settings(frame_generation=True))["FG"] == "ml"
+    assert launch_env(Settings(frame_generation=True, frame_generation_mode="1"))["FG"] == "1"
+    assert launch_env(Settings(upscaler="game", frame_generation=True))["FSR"] == "0"
+    assert launch_env(Settings(resolution="1280x720"))["XOUT"] == "1280x720"
+    assert launch_env(Settings(), monitor_refresh=144)["VICTORY_FRAME_INTERVAL_MS"] == "6.944"
+    assert launch_env(Settings(), monitor_refresh=0)["VICTORY_FRAME_INTERVAL_MS"] == "16.667"
+    assert launch_env(Settings(frame_cap="30 fps"), monitor_refresh=144)["VICTORY_FRAME_INTERVAL_MS"] == "33.333"
+    assert "KEYS" not in env
     assert windows_path(Path("/a/b")) == "Z:\\a\\b"
     # Saves and the log stay outside the source tree (docs/asset-policy.md).
-    assert not inside_repo(Path(env["SAVES"])) and not inside_repo(LOG_FILE) and not inside_repo(DATA_ROOT)
+    assert not inside_repo(SAVES_DIR) and not inside_repo(LOG_FILE) and not inside_repo(DATA_ROOT)
     # Every variable the launcher sets is read: by play.sh or the runtime's sources.
     every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True)
     names = set(launch_env(every))

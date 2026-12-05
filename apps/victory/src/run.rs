@@ -153,6 +153,9 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    if execute {
+        println!("vice-xmem: startup preparation complete");
+    }
     let fsr = fsr
         .map(|preset| fsr_4k::requested_output().map(|output| (preset, output)))
         .transpose()?;

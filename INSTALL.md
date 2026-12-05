@@ -81,7 +81,7 @@ Make these folders and put the files in them:
     └── amdxcffx64.dll       <Proton>/contrib/amdxcffx64.dll
 ```
 
-Without `fidelityfx/` and `fsr4/` the game runs, but only without FSR and frame generation.
+Without `fidelityfx/` and `fsr4/`, select the game's upscaler in the launcher or set `FSR=0` in the shell.
 
 ## 6. Point it at your dump
 
@@ -98,16 +98,17 @@ valhalla/play.sh shaders                 # once: translates the title's shaders 
 python3 valhalla/launcher/valhalla.py    # the launcher
 ```
 
-In the launcher, choose a preset (High: 2560x1440 with FSR 4 Quality), switch on frame generation under Graphics
-if you like, and press Play. The **first start builds every pipeline and takes about 5–7 minutes**; later
+In the launcher, choose FSR quality and optional frame generation on the Play screen, then press Play. The default output matches the primary monitor. The **first start builds every pipeline and takes about 5–7 minutes**; later
 starts take under a minute.
+
+Under **System → Wine and Proton**, choose a Proton installation or browse to a Proton root containing `files/bin/wine` and `files/bin/wineserver`. Automatic selection searches `~/.local/share/Steam/compatibilitytools.d`, preferring `Proton-CachyOS Latest` when present and otherwise using the first installation alphabetically; if none are found, it uses system Wine. Your choice applies to shader preparation and play.
 
 Without the launcher:
 
 ```sh
-valhalla/play.sh                                   # 1920x1080, no upscaler
+valhalla/play.sh                                   # 1920x1080, FSR 4 Quality
 XOUT=2560x1440 FSR=1 valhalla/play.sh              # 1440p with FSR 4 Quality
-XOUT=2560x1440 FSR=1 FG=1 valhalla/play.sh         # plus frame generation
+XOUT=2560x1440 FSR=1 FG=ml valhalla/play.sh        # plus ML frame generation
 ```
 
 **Controls:** a controller works (DualSense/DualShock through SDL). Mouse and keyboard work as on a PC: click
@@ -133,3 +134,11 @@ git pull
 valhalla/build.sh            # the program
 valhalla/build.sh drivers    # only if patches/ changed
 ```
+
+## AppImage releases
+
+The manually triggered **Build AppImage** workflow produces an x86-64 AppImage and SHA-256 checksum as workflow artifacts. Supplying an existing tag also publishes a GitHub release; run the workflow on that tag's commit. The AppImage bundles the launcher, project executable and patched graphics drivers. Wine or Proton and the third-party DLLs above remain separate requirements.
+
+Make the downloaded AppImage executable and run it. On first launch, accept the default data folder (`$XDG_DATA_HOME/vice-xmem`, or `~/.local/share/vice-xmem`) or select an existing installation. Put the third-party DLLs in that directory's `dlls/` folder. Change the location later under System and restart the launcher; selecting a folder does not move any files. The choice is stored in `$XDG_CONFIG_HOME/vice-xmem/launcher-home.json` (or `~/.config/vice-xmem/launcher-home.json`). An explicitly set `VALHALLA_HOME` overrides it. Select the game folder under System; Tools can import saves after backing up the existing managed saves.
+
+The launcher checks for stable releases at startup and offers the release notes before installing. Tools also has a manual check. An update verifies the downloaded AppImage against the release checksum, retains a copy of the previous AppImage, and takes effect when reopened. The checksum detects download corruption; it is not a cryptographic signature independent of GitHub. If the original location is not writable, choose another location for the new AppImage.

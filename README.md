@@ -29,7 +29,7 @@ Measured on Linux (CachyOS, patched RADV + `vkd3d-proton` + Proton-CachyOS `ntsy
 ```
 
 - Store your machine-local paths (`VALHALLA_HOME`, `WINE_BIN`, `WINESERVER_BIN`, `GAME_EXE`, `SAVES`) once in `~/.config/vice-xmem/local.env` (kept outside the repo) using `VAR="${VAR:-value}"` so CLI overrides always win.
-- `./valhalla/play.sh` enables all verified vice-xmem defaults (`1920x1080`, `FSR=1` FSR 4.1.2 Quality, `RT_PRESET=performance`, `HW_BVH`, `ASYNC_COMPUTE`, `VICTORY_HDR_CLAMP=1`). Override any setting inline:
+- `./valhalla/play.sh` defaults to `1920x1080`, `FSR=1` (FSR 4 Quality), frame generation off, `HW_BVH`, `ASYNC_COMPUTE`, and `VICTORY_HDR_CLAMP=1`. Set `RT_PRESET=performance` for the reference benchmark configuration. Override any setting inline:
   ```sh
   XOUT=2560x1440 ./valhalla/play.sh        # 1440p output
   FG=ml ./valhalla/play.sh                 # AMD ML Frame Generation (VICTORY_FIDELITYFX_FRAMEGEN=4)
@@ -259,6 +259,8 @@ If you share a build, share this repository's source only and let each user
 supply their own copy. Do not put proprietary files in a release archive.
 
 ## Credits
+
+The launcher was originally created by Slaktarn and adapted for this fork.
 
 [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and contributors,
 through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),

@@ -1,0 +1,76 @@
+name: Build AppImage
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing tag for an optional release (leave blank for artifact only)'
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches checkout
+        if: inputs.release_tag != ''
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm mingw-w64 meson ninja-build python3-mako python3-yaml python3-packaging python3-pip python3-venv glslang-tools libdrm-dev libwayland-dev wayland-protocols libx11-dev libxcb1-dev libxrandr-dev libxshmfence-dev libxxf86vm-dev libexpat1-dev libzstd-dev libelf-dev libfuse2 libvulkan-dev pkg-config bison flex
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/venv/bin/pip" install pyinstaller PySide6 meson mako pyyaml packaging
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-xwin
+        run: cargo install cargo-xwin --locked
+      - name: Check policy and portable tests
+        run: |
+          cargo run --locked -p xtask -- policy
+          cargo test --locked -p victory-shader -p victory-formats -p victory-core
+          python valhalla/launcher/valhalla.py --selftest
+      - name: Build runtime
+        env:
+          VALHALLA_HOME: ${{ runner.temp }}/valhalla-home
+        run: |
+          ./valhalla/build.sh drivers
+          ./valhalla/build.sh release
+      - name: Package AppImage
+        env:
+          VALHALLA_HOME: ${{ runner.temp }}/valhalla-home
+          OUTPUT_DIR: ${{ runner.temp }}/output
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          VICTORY_VERSION: ${{ inputs.release_tag || github.sha }}
+        run: |
+          curl -fL --retry 3 -o "$APPIMAGETOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$APPIMAGETOOL"
+          APPIMAGE_EXTRACT_AND_RUN=1 ./valhalla/appimage/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: valhalla-appimage
+          path: ${{ runner.temp }}/output/*
+  release:
+    if: inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: valhalla-appimage
+          path: output
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null
+          gh release create "$TAG" output/* --verify-tag --generate-notes
