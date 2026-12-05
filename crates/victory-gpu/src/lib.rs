@@ -68,6 +68,8 @@ pub mod object;
 #[cfg(windows)]
 mod pillarbox;
 #[cfg(windows)]
+pub use pillarbox::{forget_movie_aspect, note_movie_aspect, ultrawide_media_enabled};
+#[cfg(windows)]
 pub mod pipeline;
 #[cfg(windows)]
 mod card_pool;

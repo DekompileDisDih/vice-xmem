@@ -141,6 +141,11 @@ pub fn run(
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
+    let ultrawide = victory_loader::resolution::asked_ultrawide_output()?;
+    anyhow::ensure!(
+        ultrawide.is_none() || matches!(console, Console::SeriesX),
+        "Native ultrawide requires the Series X profile"
+    );
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -206,7 +211,15 @@ pub fn run(
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
         }
-        victory_loader::load(&prepared, &images)?
+        if let Some((w, h)) = ultrawide {
+            victory_loader::resolution::prepare_ultrawide(&mut prepared, w, h)?;
+            let display_mode = format!("{w}x{h}");
+            // SAFETY: the title has not queried DXGI yet, and its Windows environment is thread-safe.
+            unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", &display_mode) };
+            victory_loader::load(&prepared, &cfg.cache_subdir(&format!("images/ultrawide-{display_mode}"))?)?
+        } else {
+            victory_loader::load(&prepared, &images)?
+        }
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -404,13 +417,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
             match fsr {
-                None => victory_loader::resolution::apply_asked(image.base(), size),
+                None => victory_loader::resolution::apply_asked(image.base(), size, ultrawide.is_some()),
                 Some((_, fsr_4k::STOCK_OUTPUT)) => {
                     victory_loader::resolution::apply_ui_plane(image.base(), size, (3840, 2160))
                 }
-                Some(_) => {
+                Some(_) if ultrawide.is_none() => {
                     victory_loader::resolution::apply_prepared_ui_defaults(image.base(), size)
                 }
+                Some(_) => {}
             }
         };
     }

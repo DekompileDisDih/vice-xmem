@@ -11,6 +11,9 @@ pub(super) const STOCK_OUTPUT: [u32; 2] = [3840, 2160];
 /// title's modes), else the stock 3840x2160. Unlike the title's own
 /// upscaler, FSR keeps 4K as its default.
 pub(super) fn requested_output() -> Result<[u32; 2]> {
+    if let Some((w, h)) = victory_loader::resolution::asked_ultrawide_output()? {
+        return Ok([w, h]);
+    }
     match std::env::var("VICTORY_OUTPUT") {
         Err(std::env::VarError::NotPresent) => Ok(STOCK_OUTPUT),
         Ok(value) if value.trim() == "native" => Ok(STOCK_OUTPUT),
@@ -124,7 +127,9 @@ pub(super) fn prepare_fsr(
             "Unexpected Series X FSR scale instructions"
         );
     }
-    if output != STOCK_OUTPUT {
+    if victory_loader::resolution::asked_ultrawide_output()? == Some((output[0], output[1])) {
+        victory_loader::resolution::prepare_ultrawide(image, output[0], output[1])?;
+    } else if output != STOCK_OUTPUT {
         victory_loader::resolution::prepare_output(image, output[0], output[1])?;
     }
     // The original selector has already run its capability check. An

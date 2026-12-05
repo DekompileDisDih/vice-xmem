@@ -24,9 +24,13 @@ use windows::core::{PCSTR, s};
 use crate::host::Host;
 
 const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> frame : register(t0);
 SamplerState smooth_ : register(s0);
+cbuffer Fit : register(b0) {
+    float2 centre_origin;
+    float2 centre_scale;
+};
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
 V vs(uint id : SV_VertexID) {
@@ -39,7 +43,107 @@ V vs(uint id : SV_VertexID) {
 float4 ps(V v) : SV_Target {
     return frame.SampleLevel(smooth_, v.uv, 0);
 }
+[RootSignature(RS)]
+float4 ps_blur(V v) : SV_Target {
+    float2 uv = (v.uv - centre_origin) * centre_scale;
+    // Reflect the adjacent edge of the centre image into each side.
+    float edge_distance = max(-uv.x, uv.x - 1.0);
+    float2 step_uv = float2(abs(ddx(uv.x) / ddy(uv.y)), 1.0) * 0.009;
+    uv.x = uv.x < 0 ? -uv.x : 2.0 - uv.x;
+    // Normalized discrete Gaussian, sigma 1.5 samples.
+    static const float weights[4] = {0.270682, 0.216745, 0.111281, 0.036633};
+    float3 colour = 0;
+    [unroll] for (int y = -3; y <= 3; ++y) {
+        [unroll] for (int x = -3; x <= 3; ++x) {
+            float2 tap = uv + float2(x, y) * step_uv;
+            tap.x = 1.0 - abs(1.0 - abs(tap.x));
+            colour += weights[abs(x)] * weights[abs(y)] * frame.SampleLevel(smooth_, tap, 0).rgb;
+        }
+    }
+    float3 edge = frame.SampleLevel(smooth_, uv, 0).rgb;
+    return float4(lerp(edge, colour, smoothstep(0.0, 0.015, edge_distance)), 1);
+}
 "#;
+
+/// Native ultrawide protects the aspect of startup screens and Bink movies.
+/// VICTORY_ULTRAWIDE_MEDIA=0 disables this treatment within the opt-in mode.
+pub fn ultrawide_media_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_ULTRAWIDE").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_ULTRAWIDE_MEDIA").is_none_or(|v| v != "0")
+    })
+}
+
+type MovieAspect = (usize, (u32, u32), std::time::Instant);
+static MOVIE: std::sync::Mutex<Option<MovieAspect>> = std::sync::Mutex::new(None);
+
+/// Bink's source dimensions, sampled while playback advances.
+pub fn note_movie_aspect(handle: usize, width: u32, height: u32) {
+    if ultrawide_media_enabled() && width != 0 && height != 0 {
+        *MOVIE.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((handle, (width, height), std::time::Instant::now()));
+    }
+}
+
+pub fn forget_movie_aspect(handle: usize) {
+    if ultrawide_media_enabled() {
+        let mut movie = MOVIE.lock().unwrap_or_else(|e| e.into_inner());
+        if movie.is_some_and(|(active, ..)| active == handle) {
+            *movie = None;
+        }
+    }
+}
+
+/// Draw counts are sampled in title present order on the submission lane.
+/// Require consecutive world-like frames before treating the startup as over.
+#[derive(Default)]
+struct Startup {
+    drawn: u64,
+    consecutive_world: u8,
+}
+
+impl Startup {
+    fn aspect(&mut self, drawn: u64, movie: Option<(u32, u32)>) -> Option<(u32, u32)> {
+        let draws = drawn.saturating_sub(self.drawn);
+        self.drawn = drawn;
+        if self.consecutive_world < 2 {
+            self.consecutive_world = if draws >= 500 {
+                self.consecutive_world + 1
+            } else {
+                0
+            };
+        }
+        movie.or_else(|| (self.consecutive_world < 2).then_some((16, 9)))
+    }
+}
+
+pub(crate) fn media_aspect() -> Option<(u32, u32)> {
+    if !ultrawide_media_enabled() {
+        return None;
+    }
+    static STARTUP: std::sync::Mutex<Startup> = std::sync::Mutex::new(Startup {
+        drawn: 0,
+        consecutive_world: 0,
+    });
+    let movie = MOVIE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_millis(400))
+        .map(|(_, size, _)| size);
+    STARTUP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .aspect(crate::draw::drawn(), movie)
+}
+
+/// Use the frame's own aspect when the movie already matches it, allowing
+/// for the small rounding differences between common 21:9 modes.
+pub(crate) fn narrower_media(frame: (u32, u32), media: (u32, u32)) -> bool {
+    frame.1 != 0
+        && media.1 != 0
+        && f64::from(frame.0) / f64::from(frame.1) > f64::from(media.0) / f64::from(media.1) + 0.04
+}
 
 /// Whether the frame is fitted into a window of another shape: with
 /// `VICTORY_FULLSCREEN=1` and `VICTORY_PILLARBOX=1`.
@@ -123,8 +227,10 @@ pub(crate) struct Scaler {
     root: ID3D12RootSignature,
     vs: ID3DBlob,
     ps: ID3DBlob,
+    blur: Option<ID3DBlob>,
+    blur_failed: bool,
     /// A pipeline for each render-target format.
-    pipelines: HashMap<i32, ID3D12PipelineState>,
+    pipelines: HashMap<(i32, bool), ID3D12PipelineState>,
     /// A view of the frame for each presenter list slot, as in
     /// [`crate::compose::Composer`]: a slot's view is only made again once
     /// the present that read it has finished.
@@ -172,6 +278,8 @@ impl Scaler {
             root,
             vs,
             ps,
+            blur: None,
+            blur_failed: false,
             pipelines: HashMap::new(),
             views: Vec::new(),
         })
@@ -181,10 +289,19 @@ impl Scaler {
         &mut self,
         host: &Host,
         format: DXGI_FORMAT,
+        blur: bool,
     ) -> windows::core::Result<ID3D12PipelineState> {
-        if let Some(pso) = self.pipelines.get(&format.0) {
+        if let Some(pso) = self.pipelines.get(&(format.0, blur)) {
             return Ok(pso.clone());
         }
+        if blur && self.blur.is_none() {
+            self.blur = Some(compile(s!("ps_blur"), s!("ps_5_1"))?);
+        }
+        let pixel = if blur {
+            self.blur.as_ref().unwrap_or(&self.ps)
+        } else {
+            &self.ps
+        };
         let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
             // SAFETY: the blob outlives the pipeline's creation.
             pShaderBytecode: unsafe { b.GetBufferPointer() },
@@ -195,7 +312,7 @@ impl Scaler {
             // SAFETY: a borrowed pointer, valid through the call.
             pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
             VS: code(&self.vs),
-            PS: code(&self.ps),
+            PS: code(pixel),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
                 FillMode: D3D12_FILL_MODE_SOLID,
@@ -215,7 +332,7 @@ impl Scaler {
             D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         // SAFETY: a complete description.
         let pso: ID3D12PipelineState = unsafe { host.device.CreateGraphicsPipelineState(&desc)? };
-        self.pipelines.insert(format.0, pso.clone());
+        self.pipelines.insert((format.0, blur), pso.clone());
         Ok(pso)
     }
 
@@ -230,11 +347,24 @@ impl Scaler {
         slot: usize,
         list: &ID3D12GraphicsCommandList,
         (frame, view): (&ID3D12Resource, DXGI_FORMAT),
-        frame_size: (u32, u32),
+        rect: (u32, u32, u32, u32),
         (back, target): (&ID3D12Resource, DXGI_FORMAT),
         back_size: (u32, u32),
+        blur: bool,
     ) -> windows::core::Result<()> {
-        let pso = self.pipeline(host, target)?;
+        let pso = self.pipeline(host, target, false)?;
+        let background = if blur && !self.blur_failed {
+            match self.pipeline(host, target, true) {
+                Ok(pso) => Some(pso),
+                Err(error) => {
+                    tracing::warn!(%error, "ultrawide blur unavailable, keeping the fitted frame");
+                    self.blur_failed = true;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         while self.views.len() <= slot {
             // SAFETY: plain object creation.
             let heap = unsafe {
@@ -249,7 +379,7 @@ impl Scaler {
             self.views.push(heap);
         }
         let views = &self.views[slot];
-        let (left, top, width, height) = fit(frame_size, back_size);
+        let (left, top, width, height) = rect;
         // SAFETY: an open list; the slot's view is not read by a present in
         // flight; live textures.
         unsafe {
@@ -285,6 +415,34 @@ impl Scaler {
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
+            if let Some(background) = background {
+                list.SetPipelineState(&background);
+                let fit = [
+                    left as f32 / back_size.0 as f32,
+                    top as f32 / back_size.1 as f32,
+                    back_size.0 as f32 / width as f32,
+                    back_size.1 as f32 / height as f32,
+                ];
+                list.SetGraphicsRoot32BitConstants(1, fit.len() as u32, fit.as_ptr().cast(), 0);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: back_size.0 as f32,
+                    Height: back_size.1 as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                for (from, to) in [(0, left), (left + width, back_size.0)] {
+                    if from < to {
+                        list.RSSetScissorRects(&[RECT {
+                            left: from as i32,
+                            right: to as i32,
+                            top: 0,
+                            bottom: back_size.1 as i32,
+                        }]);
+                        list.DrawInstanced(3, 1, 0, 0);
+                    }
+                }
+                list.SetPipelineState(&pso);
+            }
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: left as f32,
                 TopLeftY: top as f32,
@@ -307,7 +465,31 @@ impl Scaler {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{Startup, compile, fit, narrower_media};
+    use windows::core::s;
+
+    #[test]
+    fn blur_shader_compiles_with_the_presenter_root_signature() {
+        compile(s!("ps_blur"), s!("ps_5_1")).expect("compile the blur shader");
+    }
+
+    #[test]
+    fn media_centres_legacy_art_and_keeps_native_wide_art() {
+        assert!(narrower_media((3440, 1440), (3840, 2160)));
+        assert_eq!(fit((3840, 2160), (3440, 1440)), (440, 0, 2560, 1440));
+        assert!(!narrower_media((3440, 1440), (2560, 1080)));
+    }
+
+    #[test]
+    fn startup_handles_a_decode_burst_and_later_movies() {
+        let mut startup = Startup::default();
+        assert_eq!(startup.aspect(600, None), Some((16, 9)));
+        assert_eq!(startup.aspect(615, None), Some((16, 9)));
+        assert_eq!(startup.aspect(2000, Some((3440, 1440))), Some((3440, 1440)));
+        assert_eq!(startup.aspect(3400, None), None);
+        assert_eq!(startup.aspect(3405, None), None);
+        assert_eq!(startup.aspect(3410, Some((1920, 1080))), Some((1920, 1080)));
+    }
 
     #[test]
     fn bars_at_the_sides_of_a_wider_window() {
