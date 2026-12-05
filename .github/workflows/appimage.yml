@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing tag for an optional release (leave blank for artifact only)'
+        description: 'Tag to publish or update (leave blank for artifact only)'
         required: false
         type: string
 permissions:
@@ -87,6 +87,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: valhalla-appimage
@@ -96,6 +97,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ inputs.release_tag }}
+          BUILD_SHA: ${{ github.sha }}
         run: |
-          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null
-          gh release create "$TAG" output/* --verify-tag --generate-notes
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$BUILD_SHA"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" output/* --clobber
+          else
+            gh release create "$TAG" output/* --verify-tag --generate-notes
+          fi
