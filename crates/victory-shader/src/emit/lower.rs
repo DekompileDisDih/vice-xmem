@@ -30,6 +30,22 @@ pub(super) mod intersect;
 #[path = "rt_lift.rs"]
 pub(super) mod rt_lift;
 
+/// Whether pixel float colour outputs are clamped to the console HDR range
+/// `[-65024, 65024]` with NaN zeroed (`VICTORY_HDR_CLAMP`; off by default
+/// unless set to anything but `0`). Ported from ReVIctory/MiniVI.
+pub fn hdr_clamp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_HDR_CLAMP").is_some_and(|v| v != "0"))
+}
+
+/// Whether accesses outside a program's own shared memory (`SharedMemorySizeInDW`)
+/// read 0 and drop writes as on console (`VICTORY_LDS_BOUNDS=0` disables; on by
+/// default). Ported from ReVIctory/foxhound.
+pub fn lds_bounds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
+}
+
 #[path = "halves.rs"]
 mod halves;
 
@@ -2435,6 +2451,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            s.title_lds_dwords = s.lds_dwords;
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
@@ -2591,6 +2608,7 @@ impl<'a> Lower<'a> {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.title_lds_dwords = s.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -6350,6 +6368,27 @@ impl<'a> Lower<'a> {
         self.as_float(r)
     }
 
+    /// Holds a pixel float colour output to `[-65024, 65024]` and zeroes its
+    /// NaN (`VICTORY_HDR_CLAMP`). Ported from ReVIctory/MiniVI.
+    fn clamp_hdr(&mut self, f: V) -> V {
+        if !hdr_clamp_on() {
+            return f;
+        }
+        const HDR_MAX: f32 = 65024.0;
+        let c = self.cur;
+        let zero = self.s.m.f32(0.0f32.to_bits());
+        let min = self.s.m.f32((-HDR_MAX).to_bits());
+        let max = self.s.m.f32(HDR_MAX.to_bits());
+        let lo = self.binary(35, f, min); // FMax
+        let hi = self.binary(36, lo, max); // FMin
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+        self.s.m.select(c, nan, zero, hi)
+    }
+
     /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
     /// as zero, so the test is on the exponent bits rather than a float
     /// compare (whose result would depend on the host's denormal mode).
@@ -7823,16 +7862,48 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
-        // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // shortcut: LDS addresses are taken as dword-aligned.
+        // Outside the program's shared memory the console reads 0 and drops
+        // writes; group-shared memory of the host is undefined there (and
+        // behind the program's dwords lie ours). When `VICTORY_LDS_BOUNDS` is
+        // on (default), clamp OOB indices to the last dword inside, replace
+        // OOB reads with 0, and drop OOB writes/atomics.
+        let limit = if lds_bounds_on() {
+            self.s.title_lds_dwords
+        } else {
+            0
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            if limit == 0 {
+                return (l.s.m.element(c, lds, index), None);
+            }
+            let end = l.s.m.i32(limit);
+            let inside = l.s.m.cmp(c, pred::IULT, index, end);
+            let last = l.s.m.i32(limit - 1);
+            let index = l.s.m.select(c, inside, index, last);
+            (l.s.m.element(c, lds, index), Some(inside))
+        };
+        let both = |l: &mut Self, g: Option<V>, inside: Option<V>| -> Option<V> {
+            match (g, inside) {
+                (Some(g), Some(i)) => Some(l.s.m.bin(l.cur, Bin::And, g, i)),
+                (g, None) => g,
+                (None, i) => i,
+            }
+        };
+        let read_bounded = |l: &mut Self, x: V, inside: Option<V>| -> V {
+            match inside {
+                Some(i) => {
+                    let zero = l.s.m.i32(0);
+                    l.s.m.select(l.cur, i, x, zero)
+                }
+                None => x,
+            }
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -7866,7 +7937,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -7876,6 +7947,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = read_bounded(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -7918,7 +7990,8 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let here = both(self, guard, inside);
+                let at = self.begin_guarded(here);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -7937,8 +8010,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = read_bounded(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -7962,8 +8036,11 @@ impl<'a> Lower<'a> {
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, inside) = dword(self, off);
+                let here = both(self, None, inside);
+                let at2 = self.begin_guarded(here);
                 self.s.m.store(self.cur, p, x);
+                self.end_guarded(at2, &[]);
             }
             self.end_guarded(at, &[]);
             return Ok(());
@@ -7998,7 +8075,19 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        let outside = match inside {
+            Some(i) => {
+                let zero = self.s.m.i32(0);
+                let missed = match guard {
+                    Some(g) => self.s.m.select(self.cur, g, zero, outside),
+                    None => zero,
+                };
+                self.s.m.select(self.cur, i, outside, missed)
+            }
+            None => outside,
+        };
+        let guard = both(self, guard, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -18607,7 +18696,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
-            let x = if target { self.nan_guard(x, true) } else { x };
+            let x = if target {
+                let x = self.nan_guard(x, true);
+                self.clamp_hdr(x)
+            } else {
+                x
+            };
             let x = match sick {
                 Some((hit, marks)) if suffix == ".f32" && col < 4 => {
                     self.s.m.select(self.cur, hit, marks[usize::from(col)], x)

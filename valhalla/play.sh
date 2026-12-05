@@ -94,6 +94,7 @@ export VICTORY_OCCLUSION_FAR="${VICTORY_OCCLUSION_FAR:-1}"
 export VICTORY_PLACED_BY_VIEW="${VICTORY_PLACED_BY_VIEW:-1}"
 export VICTORY_SNAPSHOT_UAV_TABLES="${VICTORY_SNAPSHOT_UAV_TABLES:-1}"
 export VICTORY_VIEW_EVICT="${VICTORY_VIEW_EVICT:-1}"
+export VICTORY_HDR_CLAMP="${VICTORY_HDR_CLAMP:-1}"
 if [ "${VICTORY_HW_BVH}" = 1 ]; then
   case ",${VKD3D_CONFIG:-}," in
     *,dxr,*) ;;
@@ -116,10 +117,15 @@ if [ "${FSR:-0}" = 1 ]; then
   [ -f "$H/dlls/fsr4/amdxc64.dll" ] && [ -f "$H/dlls/fsr4/amdxcffx64.dll" ] && [ -f "$H/dlls/fidelityfx/amd_fidelityfx_upscaler_dx12.dll" ] ||
     { echo "FSR needs $H/dlls/fsr4/ and $H/dlls/fidelityfx/ (README: Third-party DLLs); start without FSR=1"; exit 1; }
   for f in amdxc64.dll amdxcffx64.dll; do cmp -s "$H/dlls/fsr4/$f" "$S/$f" || cp "$H/dlls/fsr4/$f" "$S/$f"; done
-  [ "${FG:-0}" = 1 ] && export VICTORY_FIDELITYFX_FRAMEGEN=1
+  case "${FG:-0}" in
+    1) export VICTORY_FIDELITYFX_FRAMEGEN=1 ;;
+    4|ml|ML) export VICTORY_FIDELITYFX_FRAMEGEN=4 ;;
+  esac
   export VICTORY_FIDELITYFX_DIR="$(win "$H/dlls/fidelityfx")" FSR4_UPGRADE=1 VICTORY_UPSCALER=7 VICTORY_FFX_SCALE="${VICTORY_FFX_SCALE:-0.6667}"
 fi
-[ "${FG:-0}" = 1 ] && [ "${FSR:-0}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; }
+case "${FG:-0}" in
+  1|4|ml|ML) [ "${FSR:-0}" != 1 ] && { echo "Frame generation needs FSR=1"; exit 1; } ;;
+esac
 [ -n "${KEYS:-}" ] && export VICTORY_KEYS="$KEYS"
 [ -n "${VICTORY_RECORD:-}" ] && [[ "$VICTORY_RECORD" = /* ]] && { mkdir -p "$VICTORY_RECORD"; export VICTORY_RECORD="$(win "$VICTORY_RECORD")"; }
 

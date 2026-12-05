@@ -11,6 +11,16 @@ This repository contains source code only. Use only a lawfully obtained copy of
 the game; the project does not help obtain it and does not support unlawfully
 obtained copies.
 
+## Performance
+
+Measured on Linux (CachyOS, patched RADV + `vkd3d-proton` + Proton-CachyOS `ntsync`), **1920×1080**, **RT Performance**, **FSR 4.1.2 Quality** (`1280×720 → 1920×1080`), **Frame Generation OFF** (real rendered FPS):
+
+| Hardware | Scenario | Avg FPS | Median FPS | Min / Max FPS | Avg Draws | VRAM (Avg / Peak) | System RAM (Avg / Peak) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Ryzen 7 5800X3D · RX 9060 XT 16 GB (RDNA 4) | Night-time city driving | **20.2 FPS** | **21.5 FPS** | 12.1 / 28.3 FPS | 5,318 | 8.4 / 12.4 GB (14.4 GB budget) | 11.0 / 12.0 GB |
+
+- **FSR 4 & ML Frame Generation:** `FSR=1` enables AMD FSR 4.1.2 ML upscaling (`1280×720 → 1920×1080`). Add `FG=1` for FSR 3.1 frame generation or `FG=ml` (`VICTORY_FIDELITYFX_FRAMEGEN=4`) for AMD ML frame generation.
+
 ## Quick start
 
 There are two launchers in this repo:
