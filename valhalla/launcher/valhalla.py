@@ -18,7 +18,9 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
+import struct
 import sys
 import tempfile
 import threading
@@ -57,6 +59,7 @@ GAME_EXE_NAME = os.environ.get("GAME_EXE", "game.exe")
 FIDELITYFX = BASE / "dlls" / "fidelityfx"
 CAPTURES = DATA_ROOT / "captures"
 SHADER_CACHE = CACHE_DIR / "shaders"
+PREPARED_VERSION = DATA_ROOT / "prepared-translator-version.txt"
 
 
 def inside_repo(p: Path) -> bool:
@@ -82,6 +85,36 @@ def shaders_prepared() -> bool:
         return any(SHADER_CACHE.iterdir())
     except OSError:
         return False
+
+
+def translator_version() -> str | None:
+    try:
+        bundled = Path(getattr(sys, "_MEIPASS", "")) / "translator-version.txt"
+        if getattr(sys, "frozen", False):
+            version = bundled.read_text().strip()
+            return version if version.isdecimal() else None
+        source = (REPO / "crates/victory-shader/src/lib.rs").read_text()
+        match = re.search(r"pub const TRANSLATOR_VERSION: u32 = (\d+);", source)
+        return match.group(1) if match else None
+    except OSError:
+        return None
+
+
+def mark_shaders_prepared() -> None:
+    version = translator_version()
+    if version:
+        PREPARED_VERSION.parent.mkdir(parents=True, exist_ok=True)
+        PREPARED_VERSION.write_text(version + "\n")
+
+
+def shaders_stale() -> bool:
+    version = translator_version()
+    if not version or not shaders_prepared():
+        return False
+    try:
+        return PREPARED_VERSION.read_text().strip() != version
+    except OSError:
+        return False  # Existing installs predate the version marker.
 # The title's own key art and logo, read from its folder when the window opens.
 def key_art(game_dir: Path) -> list[Path]:
     return [game_dir / "xbs_splash.png", game_dir / "xbs_logo_480.png"]
@@ -191,10 +224,16 @@ def selected_wine(s: Settings) -> tuple[Path, Path] | None:
 
 def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refresh: float = 60.0) -> dict[str, str]:
     """The settings as play.sh's environment."""
+    try:
+        monitor_width, monitor_height = (int(value) for value in monitor_resolution.lower().split("x"))
+        ultrawide = monitor_height > 0 and monitor_width / monitor_height > 16 / 9 + 0.02
+    except (ValueError, TypeError):
+        ultrawide = False
     env: dict[str, str] = {
         "LOG": str(LOG_FILE),
         "XOUT": monitor_resolution if s.resolution == "auto" else s.resolution,
         "VICTORY_FULLSCREEN": "1" if s.fullscreen else "0",
+        "VICTORY_PILLARBOX": "1" if s.fullscreen and ultrawide else "0",
         "FSR": "1" if s.upscaler == "fsr" else "0",
         "FG": s.frame_generation_mode if s.upscaler == "fsr" and s.frame_generation else "0",
         "VICTORY_FRAME_INTERVAL_MS": (f"{1000 / monitor_refresh:.3f}" if s.frame_cap == "auto" and math.isfinite(monitor_refresh) and monitor_refresh > 0
@@ -265,6 +304,68 @@ def last_fps() -> str | None:
     return f"{float(fps):.1f} fps · {float(ms):.1f} ms a frame · {float(draws):.0f} draws"
 
 
+def last_session() -> str:
+    try:
+        with LOG_FILE.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, stream.tell() - 2_000_000))
+            tail = stream.read().decode(errors="replace")
+        fps = [float(value) for value in re.findall(r"stats: frame fps=([\d.]+)", tail)]
+        if fps:
+            return f"Last session: {statistics.median(fps):.1f} FPS median across {len(fps)} logged samples"
+    except (OSError, ValueError):
+        pass
+    return "No previous frame-rate samples"
+
+
+def dll_fault(path: Path) -> str:
+    """Check that a required DLL is a complete 64-bit PE image."""
+    try:
+        data = path.read_bytes()
+        if data[:2] != b"MZ":
+            return "not a Windows DLL"
+        pe = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[pe:pe + 4] != b"PE\0\0":
+            return "invalid PE header"
+        machine, sections = struct.unpack_from("<HH", data, pe + 4)
+        if machine != 0x8664:
+            return "not an x86-64 DLL"
+        if not 1 <= sections <= 96:
+            return "invalid section count"
+        table = pe + 24 + struct.unpack_from("<H", data, pe + 20)[0]
+        end = max(sum(struct.unpack_from("<II", data, table + 40 * i + 16)) for i in range(sections))
+        return "truncated DLL" if end > len(data) else ""
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, struct.error):
+        return "unreadable or invalid DLL"
+
+
+def find_game_dirs(roots=None, depth=3, budget_s=3.0):
+    """Search common locations for the configured executable, with a time bound."""
+    if roots is None:
+        home = Path.home()
+        roots = [home / "Games", home / "Downloads", home / ".local/share/Steam/steamapps/common", Path("/mnt/Games"), Path("/media"), Path("/run/media")]
+    deadline = time.monotonic() + budget_s
+    found, seen = [], set()
+    pending = [(p, 0) for p in roots]
+    while pending and time.monotonic() < deadline and len(found) < 5:
+        path, level = pending.pop(0)
+        try:
+            path = path.resolve()
+            if path in seen:
+                continue
+            seen.add(path)
+            if (path / GAME_EXE_NAME).is_file() and (path / "shaders.rpf").is_file():
+                found.append(path)
+                continue
+            if level < depth:
+                pending.extend((p, level + 1) for p in path.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name not in {"target", "node_modules", "deps"})
+        except OSError:
+            continue
+    return found
+
+
 def system_info(game_dir: Path | None = None, settings: Settings | None = None) -> list[tuple[str, str, bool]]:
     """(what, found, all right) for the system check."""
     rows = []
@@ -305,8 +406,8 @@ def system_info(game_dir: Path | None = None, settings: Settings | None = None) 
     rows.append(("Game files", str(game.parent) if game.exists() else f"missing in {game.parent}", game.exists()))
     rows.append(("Vice xmem build", "found" if EXE.exists() else "missing (valhalla/build.sh)", EXE.exists()))
     for name in ("dxgi.dll", "d3dcompiler_47.dll", "dxil.dll"):
-        present = (BASE / "dlls" / name).is_file()
-        rows.append((name, "found" if present else f"missing in {BASE / 'dlls'}", present))
+        fault = dll_fault(BASE / "dlls" / name)
+        rows.append((name, fault or "found", not fault))
     fsr = (FIDELITYFX / "amd_fidelityfx_upscaler_dx12.dll").exists()
     rows.append(("AMD FidelityFX", "found" if fsr else "missing (FSR off)", fsr))
     rows.append(("Launch script", "found" if LAUNCH.exists() else "missing", LAUNCH.exists()))
@@ -774,6 +875,8 @@ def run_window() -> int:
             v.addLayout(row)
             self.checks_line = label("", "rowdesc", True)
             v.addWidget(self.checks_line)
+            self.last_session_label = label(last_session(), "rowdesc", True)
+            v.addWidget(self.last_session_label)
             self.summary_labels = {}
             self.stack.addWidget(hero)
 
@@ -864,6 +967,10 @@ def run_window() -> int:
             ch.addWidget(change)
             rows.add("Game folder", "Your own copy of the game (the folder with its executable; set GAME_EXE to that file's name). "
                      "Vice xmem ships without any game files.", cell)
+            find_game = QPushButton("Find game")
+            find_game.setObjectName("ghost")
+            find_game.clicked.connect(self.find_game)
+            rows.add("Find game", "Search common game folders for your executable and shader archive.", find_game)
             rows = group(v, "Wine and Proton")
             cell = QWidget()
             ch = QHBoxLayout(cell)
@@ -936,6 +1043,14 @@ def run_window() -> int:
             b.setObjectName("ghost")
             b.clicked.connect(lambda: self.open_path(CAPTURES))
             rows.add("Captures", str(CAPTURES), b)
+            b = QPushButton("Copy")
+            b.setObjectName("ghost")
+            b.clicked.connect(self.copy_report)
+            rows.add("Diagnostic report", "Copy system details and the end of the game log; review it before sharing.", b)
+            b = QPushButton("Clear…")
+            b.setObjectName("ghost")
+            b.clicked.connect(self.clear_caches)
+            rows.add("Clear caches", "Remove generated caches. Saves and launcher settings are kept.", b)
             v.addSpacing(10)
             v.addWidget(label("OUTPUT", "group"))
             self.console_out = QPlainTextEdit()
@@ -1107,6 +1222,17 @@ def run_window() -> int:
                 return
             self.read_settings()
             self.s.save()
+            if shaders_stale() and QMessageBox.question(self, "Shader update", "The shader translator changed. Prepare shaders again before playing? This can take several minutes.") == QMessageBox.Yes:
+                self.play_after_prepare = True
+                self.go(4)
+                self.nav.button(4).setChecked(True)
+                self.prepare()
+                return
+            if shaders_prepared() and not PREPARED_VERSION.exists():
+                try:
+                    mark_shaders_prepared()
+                except OSError:
+                    pass
             # The first start on a PC: the shaders are translated and the
             # pipelines built first (else the world is black while they are
             # made in play), then the game starts by itself.
@@ -1131,10 +1257,12 @@ def run_window() -> int:
             self.game = subprocess.Popen(["bash", str(LAUNCH)], cwd=REPO, env=env,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                          start_new_session=True)
+            self.stopping = False
             self.started_at = time.time()
             self.tick()
 
         def stop(self) -> None:
+            self.stopping = True
             for pid in game_pids():
                 try:
                     os.kill(pid, signal.SIGTERM)
@@ -1144,6 +1272,12 @@ def run_window() -> int:
 
         def tick(self) -> None:
             running = bool(game_pids()) or (self.game is not None and self.game.poll() is None)
+            if self.game is not None and self.game.poll() is not None:
+                code = self.game.returncode
+                self.game = None
+                self.last_session_label.setText(last_session())
+                if code and not getattr(self, "stopping", False):
+                    QMessageBox.warning(self, "Game stopped", f"The game exited with code {code}. Open the log or copy a diagnostic report from Tools.")
             self.play_button.setEnabled(not running)
             self.stop_button.setEnabled(running)
             if running:
@@ -1195,6 +1329,10 @@ def run_window() -> int:
             if not steps:
                 self.tool = None
                 self.hide_loading()
+                try:
+                    mark_shaders_prepared()
+                except OSError:
+                    pass
                 self.prepare_button.setEnabled(True)
                 self.prepare_button.setText("Prepare")
                 self.console_out.appendPlainText("\nDone.")
@@ -1535,6 +1673,53 @@ def run_window() -> int:
             elif path != BASE:
                 QMessageBox.information(self, "Data folder", "Restart the launcher to use the selected folder. No files were moved.")
 
+        def find_game(self) -> None:
+            found = find_game_dirs()
+            if not found:
+                QMessageBox.information(self, "Find game", "No matching game folder was found. Select it manually.")
+                return
+            from PySide6.QtWidgets import QInputDialog
+            chosen, accepted = QInputDialog.getItem(self, "Find game", "Choose a game folder:", [str(p) for p in found], 0, False)
+            if accepted and chosen:
+                self.s.game_dir = chosen
+                self.s.save()
+                self.game_label.setText(chosen)
+                self.refresh()
+
+        def copy_report(self) -> None:
+            lines = [f"{name}: {value}" for name, value, _ in system_info(settings=self.s)]
+            try:
+                with LOG_FILE.open("rb") as stream:
+                    stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, stream.tell() - 12000))
+                    lines += ["", "Game log (end):", stream.read().decode(errors="replace")]
+            except OSError:
+                lines.append("Game log unavailable.")
+            report = "\n".join(lines)
+            for private in sorted({str(Path.home()), str(BASE), str(self.s.game_path())}, key=len, reverse=True):
+                if private and private != "/":
+                    report = report.replace(private, "<path>").replace(private.replace("/", "\\"), "<path>")
+            QApplication.clipboard().setText(report)
+            QMessageBox.information(self, "Diagnostic report", "Copied to clipboard. Review it before sharing.")
+
+        def clear_caches(self) -> None:
+            if game_pids() or (self.game is not None and self.game.poll() is None) or self.tool is not None:
+                QMessageBox.warning(self, "Clear caches", "Stop the game and shader preparation first.")
+                return
+            if QMessageBox.question(self, "Clear caches", "Delete generated shader and pipeline caches? The next start may take longer. Saves and settings will be kept.") != QMessageBox.Yes:
+                return
+            try:
+                if DATA_ROOT.is_symlink() or inside_repo(DATA_ROOT):
+                    raise OSError("The data directory must be a real directory outside the source tree.")
+                for path in (CACHE_DIR, DATA_ROOT / "mesa-cache", VKD3D_CACHE):
+                    if path.is_symlink():
+                        raise OSError(f"Refusing to clear symlink: {path}")
+                    if path.exists():
+                        shutil.rmtree(path)
+                QMessageBox.information(self, "Clear caches", "Caches cleared.")
+            except OSError as exc:
+                QMessageBox.warning(self, "Clear caches", f"Could not clear caches: {exc}")
+
         def choose_game_dir(self) -> None:
             from PySide6.QtWidgets import QFileDialog
             chosen = QFileDialog.getExistingDirectory(self, "The game's folder", str(self.s.game_path()))
@@ -1566,6 +1751,9 @@ def selftest() -> int:
     env = launch_env(Settings(), "2560x1440")
     assert env["VICTORY_FULLSCREEN"] == "1"
     assert launch_env(Settings(fullscreen=False))["VICTORY_FULLSCREEN"] == "0"
+    assert launch_env(Settings(), "3440x1440")["VICTORY_PILLARBOX"] == "1"
+    assert launch_env(Settings(fullscreen=False), "3440x1440")["VICTORY_PILLARBOX"] == "0"
+    assert launch_env(Settings(), "1920x1080")["VICTORY_PILLARBOX"] == "0"
     assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["FG"] == "0"
     assert env["VICTORY_BVH_BUILDER"] == "1" and env["VICTORY_FFX_SCALE"] == "0.6667"
     assert launch_env(Settings(frame_generation=True))["FG"] == "ml"
