@@ -21,11 +21,13 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 sys.dont_write_bytecode = True
 import updater
+import dependencies
 
 HERE = Path(__file__).resolve().parent
 # The source tree (valhalla/launcher/ is in it); the runtime refuses to write in it.
@@ -102,6 +104,7 @@ FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), 
 @dataclass
 class Settings:
     resolution: str = "auto"
+    fullscreen: bool = True
     upscaler: str = "fsr"  # FSR 4 Quality
     fsr_quality: str = "Quality"
     fsr4: bool = False  # not offered under xmem
@@ -191,6 +194,7 @@ def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refre
     env: dict[str, str] = {
         "LOG": str(LOG_FILE),
         "XOUT": monitor_resolution if s.resolution == "auto" else s.resolution,
+        "VICTORY_FULLSCREEN": "1" if s.fullscreen else "0",
         "FSR": "1" if s.upscaler == "fsr" else "0",
         "FG": s.frame_generation_mode if s.upscaler == "fsr" and s.frame_generation else "0",
         "VICTORY_FRAME_INTERVAL_MS": (f"{1000 / monitor_refresh:.3f}" if s.frame_cap == "auto" and math.isfinite(monitor_refresh) and monitor_refresh > 0
@@ -386,7 +390,7 @@ QStackedWidget, QWidget#page { background: transparent; }
 
 def run_window() -> int:
     from PySide6.QtCore import QProcess, QProcessEnvironment, QRectF, QSize, Qt, QTimer, QThread, Signal
-    from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPixmap
+    from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPixmap
     from PySide6.QtWidgets import (
         QAbstractButton, QApplication, QButtonGroup, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
         QDialog, QGraphicsDropShadowEffect, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QScrollArea, QSlider, QSpinBox,
@@ -395,6 +399,8 @@ def run_window() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("Vice xmem")
+    icon_root = Path(getattr(sys, "_MEIPASS", HERE))
+    app.setWindowIcon(QIcon(str(icon_root / "vice-xmem.svg")))
     app.setStyleSheet(STYLE)
 
     class UpdateWorker(QThread):
@@ -414,6 +420,25 @@ def run_window() -> int:
                     self.output = (None, "")
             except Exception as exc:
                 self.output = (None, str(exc))
+
+    class DependencyWorker(QThread):
+        progress = Signal(str)
+        transfer = Signal(str, int, int)
+
+        def __init__(self, proton):
+            super().__init__()
+            self.proton = proton
+            self.error = ""
+            self.cancel = threading.Event()
+
+        def run(self):
+            try:
+                dependencies.install_missing(BASE / "dlls", self.progress.emit, self.proton, self.transfer.emit,
+                                             self.cancel.is_set)
+            except dependencies.DownloadCancelled:
+                pass
+            except Exception as exc:
+                self.error = str(exc)
 
     class Backdrop(QWidget):
         """The title's key art over the whole window in two layers: a soft,
@@ -619,6 +644,8 @@ def run_window() -> int:
             self.game: subprocess.Popen | None = None
             self.tool: QProcess | None = None
             self.update_worker = None
+            self.dependency_worker = None
+            self.quit_after_download = False
             self.release = None
             self.loading_dialog = None
             self.loading_phase = None
@@ -753,6 +780,8 @@ def run_window() -> int:
         def build_graphics(self) -> None:
             area, v = page("Graphics", "Picture and AMD FidelityFX. Changes apply the next time the game starts.")
             rows = group(v, "Display")
+            self.fullscreen = Toggle()
+            rows.add("Borderless fullscreen", "Fill the primary monitor without window borders.", self.fullscreen)
             self.resolution = QComboBox()
             self.resolution.addItem("Match primary monitor", "auto")
             for resolution in RESOLUTIONS:
@@ -853,7 +882,7 @@ def run_window() -> int:
             browse.setObjectName("ghost")
             browse.clicked.connect(self.choose_proton)
             ch.addWidget(browse)
-            rows.add("Proton", "Choose a Steam compatibility tool or a Proton folder containing files/bin/wine and wineserver.", cell)
+            rows.add("Proton", "Proton-CachyOS or Proton-GE is recommended. Select a folder containing files/bin/wine and wineserver.", cell)
             rows = group(v, "This PC")
             for what, found, ok in system_info(settings=self.s):
                 value = label(found, "rowdesc")
@@ -875,11 +904,21 @@ def run_window() -> int:
         def build_tools(self) -> None:
             area, v = page("Tools", "Preparation and files.")
             rows = group(v, "Preparation")
+            self.dependencies_button = QPushButton("Download")
+            self.dependencies_button.setObjectName("ghost")
+            self.dependencies_button.clicked.connect(self.download_dependencies)
+            rows.add("Runtime DLLs", "Download missing DXVK, DXIL, D3DCompiler and FidelityFX files; reuse files from the selected Proton.", self.dependencies_button)
             self.prepare_button = QPushButton("Prepare")
             self.prepare_button.setObjectName("ghost")
             self.prepare_button.clicked.connect(self.prepare)
             rows.add("Shaders and pipelines", "After an update: translates every shader and builds the pipelines "
                      "the game used ahead, so the first minutes stutter less.", self.prepare_button)
+            self.dependencies_status = label("", "rowdesc", True)
+            self.dependencies_progress = QProgressBar()
+            self.dependencies_status.hide()
+            self.dependencies_progress.hide()
+            v.addWidget(self.dependencies_status)
+            v.addWidget(self.dependencies_progress)
             rows = group(v, "Files")
             b = QPushButton("Check")
             b.setObjectName("ghost")
@@ -907,7 +946,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fsr4, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fullscreen, self.fsr4, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
                     self.mouse_keyboard, self.mouse_invert_y]
 
@@ -926,6 +965,7 @@ def run_window() -> int:
             if self.resolution.findData(s.resolution) < 0:
                 self.resolution.addItem(s.resolution, s.resolution)
             self.resolution.setCurrentIndex(self.resolution.findData(s.resolution))
+            self.fullscreen.setChecked(s.fullscreen)
             self.frame_cap.setCurrentIndex(max(0, self.frame_cap.findData(s.frame_cap)))
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
@@ -951,6 +991,7 @@ def run_window() -> int:
         def read_settings(self) -> None:
             s = self.s
             s.resolution = self.resolution.currentData()
+            s.fullscreen = self.fullscreen.isChecked()
             s.frame_cap = self.frame_cap.currentData()
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
@@ -1022,6 +1063,9 @@ def run_window() -> int:
 
         # Play, stop and the status.
         def play(self) -> None:
+            if self.dependency_worker is not None and self.dependency_worker.isRunning():
+                QMessageBox.information(self, "Runtime DLLs", "Wait for the downloads to finish.")
+                return
             if self.update_worker is not None and self.update_worker.isRunning():
                 QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
                 return
@@ -1040,7 +1084,26 @@ def run_window() -> int:
                     if not path.is_file():
                         missing.append(str(path))
             if missing:
-                QMessageBox.warning(self, "Vice xmem", "Missing: " + ", ".join(missing))
+                required = {"dxgi.dll", "dxil.dll", "d3dcompiler_47.dll"}
+                if self.upscaler.currentData() == "fsr":
+                    required.add("fidelityfx/amd_fidelityfx_upscaler_dx12.dll")
+                    if self.frame_generation.currentData() != "0":
+                        required.add("fidelityfx/amd_fidelityfx_framegeneration_dx12.dll")
+                downloadable = any(relative in required and not (BASE / "dlls" / relative).is_file()
+                                   for _, _, _, relative in dependencies.SOURCES)
+                bins = selected_wine(self.s)
+                proton = bins[0].parent.parent.parent if bins and bins[0].parent.parent.name == "files" else None
+                copyable = bool(proton and self.upscaler.currentData() == "fsr" and any(
+                    source.is_file() and not (BASE / "dlls/fsr4" / name).is_file()
+                    for source, name in ((proton / "files/lib/wine/x86_64-windows/amdxc64.dll", "amdxc64.dll"),
+                                         (proton / "contrib/amdxcffx64.dll", "amdxcffx64.dll"))))
+                text = "Missing:\n" + "\n".join(missing)
+                if downloadable or copyable:
+                    text += "\n\nDownload available DLLs and copy available files from the selected Proton? Other missing items may still need to be supplied manually."
+                    if QMessageBox.question(self, "Missing components", text) == QMessageBox.Yes:
+                        self.download_dependencies()
+                else:
+                    QMessageBox.warning(self, "Missing components", text)
                 return
             self.read_settings()
             self.s.save()
@@ -1102,6 +1165,9 @@ def run_window() -> int:
 
         # Tools.
         def prepare(self) -> None:
+            if self.dependency_worker is not None and self.dependency_worker.isRunning():
+                QMessageBox.information(self, "Runtime DLLs", "Wait for the downloads to finish.")
+                return
             if self.update_worker is not None and self.update_worker.isRunning():
                 QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
                 return
@@ -1247,11 +1313,78 @@ def run_window() -> int:
                     return
 
         def closeEvent(self, event) -> None:
+            if self.dependency_worker is not None and self.dependency_worker.isRunning():
+                if not self.quit_after_download and QMessageBox.question(
+                    self, "Cancel download?", "A runtime DLL download is in progress. Cancel it and quit?") == QMessageBox.Yes:
+                    self.quit_after_download = True
+                    self.dependency_worker.cancel.set()
+                    self.dependencies_status.setText("Stopping download…")
+                    self.dependencies_progress.setRange(0, 0)
+                event.ignore()
+                return
             if self.update_worker is not None and self.update_worker.isRunning():
                 QMessageBox.information(self, "Updates", "Wait for the update operation to finish.")
                 event.ignore()
                 return
             super().closeEvent(event)
+
+        def download_dependencies(self) -> None:
+            if self.dependency_worker is not None and self.dependency_worker.isRunning():
+                return
+            if game_pids() or (self.game is not None and self.game.poll() is None) or self.tool is not None:
+                QMessageBox.information(self, "Runtime DLLs", "Stop the game and shader preparation first.")
+                return
+            bins = selected_wine(self.s)
+            proton = bins[0].parent.parent.parent if bins and bins[0].parent.name == "bin" and bins[0].parent.parent.name == "files" else None
+            self.go(4)
+            self.nav.button(4).setChecked(True)
+            self.console_out.clear()
+            self.dependencies_button.setEnabled(False)
+            self.dependencies_button.setText("Downloading…")
+            self.dependencies_status.setText("Checking runtime DLLs…")
+            self.dependencies_status.show()
+            self.dependencies_progress.setRange(0, 0)
+            self.dependencies_progress.show()
+            self.dependency_worker = DependencyWorker(proton)
+            worker = self.dependency_worker
+            worker.progress.connect(self.dependency_status)
+            worker.transfer.connect(self.dependency_transfer)
+            worker.finished.connect(lambda: self.dependencies_finished(worker))
+            worker.start()
+
+        def dependency_status(self, message) -> None:
+            self.console_out.appendPlainText(message)
+            self.dependencies_status.setText(message)
+            if message.startswith("Downloading "):
+                self.dependencies_progress.setRange(0, 0)
+
+        def dependency_transfer(self, name, received, total) -> None:
+            mib = 1024 * 1024
+            if total > 0:
+                self.dependencies_progress.setRange(0, 1000)
+                self.dependencies_progress.setValue(min(1000, received * 1000 // total))
+                self.dependencies_status.setText(f"{name}: {received / mib:.1f} / {total / mib:.1f} MiB")
+            else:
+                self.dependencies_progress.setRange(0, 0)
+                self.dependencies_status.setText(f"{name}: {received / mib:.1f} MiB downloaded")
+
+        def dependencies_finished(self, worker) -> None:
+            self.dependencies_button.setEnabled(True)
+            self.dependencies_button.setText("Download")
+            self.dependencies_progress.hide()
+            self.dependencies_status.hide()
+            if self.quit_after_download:
+                self.close()
+                return
+            if worker.error:
+                QMessageBox.warning(self, "Runtime DLLs", f"Download failed: {worker.error}\nSee Tools for details.")
+            else:
+                missing = [str(path) for path in (BASE / "dlls/d3dcompiler_47.dll", BASE / "dlls/fsr4/amdxc64.dll", BASE / "dlls/fsr4/amdxcffx64.dll") if not path.is_file()]
+                text = "Downloaded components are ready."
+                if missing:
+                    text += "\n\nStill needed (supply from an appropriate SDK or Proton installation):\n" + "\n".join(missing)
+                QMessageBox.information(self, "Runtime DLLs", text)
+            self.refresh()
 
         def check_updates(self, silent=False) -> None:
             if self.update_worker is not None and self.update_worker.isRunning():
@@ -1431,6 +1564,8 @@ def run_window() -> int:
 def selftest() -> int:
     """Check default display and FSR environment mappings."""
     env = launch_env(Settings(), "2560x1440")
+    assert env["VICTORY_FULLSCREEN"] == "1"
+    assert launch_env(Settings(fullscreen=False))["VICTORY_FULLSCREEN"] == "0"
     assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["FG"] == "0"
     assert env["VICTORY_BVH_BUILDER"] == "1" and env["VICTORY_FFX_SCALE"] == "0.6667"
     assert launch_env(Settings(frame_generation=True))["FG"] == "ml"

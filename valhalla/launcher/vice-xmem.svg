@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="neon" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ff91d4"/>
+      <stop offset="1" stop-color="#f43c94"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="54" fill="#17131e"/>
+  <rect x="8" y="8" width="240" height="240" rx="47" fill="none" stroke="#e854a3" stroke-opacity=".3" stroke-width="2"/>
+  <path d="M37 49h38l36 100 69-100h41L102 204H80z" fill="url(#neon)"/>
+  <text x="211" y="210" text-anchor="end" fill="#ded9e9" fill-opacity=".68" font-family="sans-serif" font-size="20" font-weight="600" letter-spacing="3">xmem</text>
+</svg>

@@ -6,7 +6,7 @@ repo="$(cd "$(dirname "$0")/../.." && pwd)"
 : "${APPIMAGETOOL:?Set APPIMAGETOOL to an executable appimagetool}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-python3 -m PyInstaller --noconfirm --clean --onedir --name valhalla --distpath "$work/dist" --workpath "$work/build" --specpath "$work" --collect-all PySide6 "$repo/valhalla/launcher/valhalla.py"
+python3 -m PyInstaller --noconfirm --clean --onedir --name valhalla --distpath "$work/dist" --workpath "$work/build" --specpath "$work" --collect-all PySide6 --add-data "$repo/valhalla/launcher/vice-xmem.svg:." "$repo/valhalla/launcher/valhalla.py"
 app="$work/AppDir"
 mkdir -p "$app/usr/valhalla/launcher" "$app/usr/runtime" "$app/usr/bin"
 cp -a "$work/dist/valhalla" "$app/usr/bin/"
@@ -40,9 +40,7 @@ Icon=valhalla
 Categories=Game;
 Terminal=false
 DESKTOP
-cat > "$app/valhalla.svg" <<'ICON'
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"><rect width="256" height="256" rx="48" fill="#16121c"/><path d="M42 54h39l47 124 47-124h39l-69 157h-34z" fill="#ff5c8a"/></svg>
-ICON
+cp "$repo/valhalla/launcher/vice-xmem.svg" "$app/valhalla.svg"
 mkdir -p "${OUTPUT_DIR:-$PWD}"
 ARCH=x86_64 "$APPIMAGETOOL" "$app" "${OUTPUT_DIR:-$PWD}/Valhalla-x86_64.AppImage"
 (cd "${OUTPUT_DIR:-$PWD}" && sha256sum Valhalla-x86_64.AppImage > Valhalla-x86_64.AppImage.sha256)

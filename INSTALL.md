@@ -62,6 +62,8 @@ The patched driver is used for this game only, through `VK_DRIVER_FILES`. Your s
 
 ## 5. Add the third-party DLLs
 
+The launcher can download pinned DXVK, DXIL, D3DCompiler, and AMD FidelityFX DLLs under **Tools → Runtime DLLs**. D3DCompiler is fetched from the Mozilla-hosted copy already used by `setup.sh`; the other files come from their upstream sources. It verifies SHA-256 checksums and keeps existing files. It also copies the AMD bridge and driver from the selected Proton folder if they are present. Proton-CachyOS and Proton-GE are recommended. If a required file is still missing, provide it as shown below.
+
 Make these folders and put the files in them:
 
 ```
