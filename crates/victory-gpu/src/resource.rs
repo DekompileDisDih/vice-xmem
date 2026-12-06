@@ -2987,15 +2987,22 @@ pub(crate) fn let_go_idle() {
                 gone(host, i.at, 0);
             }
         }
-        for i in idle.iter().filter(|i| i.piece.is_none()) {
-            if back >= keep.back {
-                break;
-            }
-            if !all.contains(&i.at) {
-                continue;
-            }
-            if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
-                back += gone(host, i.at, 0);
+        // Only unmap standalone committed textures (`i.piece.is_none()`) when actual
+        // VRAM usage is genuinely tight (>= 90% of budget), not merely from
+        // `targets_room_kept()` reserve padding.
+        let evict_standalone =
+            memory.is_none_or(|[budget, used, ..]| budget == 0 || used >= budget / 100 * 90);
+        if evict_standalone {
+            for i in idle.iter().filter(|i| i.piece.is_none()) {
+                if back >= keep.back {
+                    break;
+                }
+                if !all.contains(&i.at) {
+                    continue;
+                }
+                if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
+                    back += gone(host, i.at, 0);
+                }
             }
         }
         // Reserve-driven trimming may start while admissions are still open.
@@ -3009,7 +3016,12 @@ pub(crate) fn let_go_idle() {
             0
         };
         let mut room = 0u64;
-        for i in idle.iter().filter(|i| fate_of(i) == Fate::Kept) {
+        // `keep.room` makes space inside pooled 64 MiB blocks that stay;
+        // do not evict standalone committed textures (`i.piece.is_none()`) here.
+        for i in idle
+            .iter()
+            .filter(|i| i.piece.is_some() && fate_of(i) == Fate::Kept)
+        {
             if room >= keep.room {
                 break;
             }
