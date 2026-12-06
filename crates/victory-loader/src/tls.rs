@@ -24,6 +24,56 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+static IMAGE_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The TLS index the OS gave the mapped title image (`0` if unredirected).
+pub fn image_tls_index() -> u32 {
+    IMAGE_TLS_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `c` starts with a TLS-array load (`mov r64, gs:[0x58]`, not into rsp).
+pub fn is_tls_load(c: &[u8]) -> bool {
+    if c.len() < LOAD_LEN {
+        return false;
+    }
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    c[0] == 0x65
+        && (rex == 0x48 || rex == 0x4c)
+        && c[2] == 0x8b
+        && (c[3] & 0xc7) == 0x04
+        && c[4] == 0x25
+        && c[5..9] == [0x58, 0, 0, 0]
+        && reg != 4
+}
+
+/// Whether `c` starts with the 9-byte redirected TLS load (`call rel32; nop4`).
+pub fn is_redirected_load(c: &[u8]) -> bool {
+    c.len() >= LOAD_LEN && c[0] == 0xe8 && c[5..9] == [0x0f, 0x1f, 0x40, 0x00]
+}
+
+/// Compares live code bytes against `expected`, treating redirected TLS loads
+/// as equal to their original `mov r64, gs:[0x58]`.
+pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
+    if live.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if is_tls_load(&expected[i..])
+            && (live[i..i + LOAD_LEN] == expected[i..i + LOAD_LEN]
+                || is_redirected_load(&live[i..]))
+        {
+            i += LOAD_LEN;
+        } else if live[i] == expected[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +88,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    IMAGE_TLS_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }

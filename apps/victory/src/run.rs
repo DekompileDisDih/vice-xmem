@@ -481,6 +481,16 @@ pub fn run(
         // Opt-in hang watchdog disarm (`VICTORY_NO_WATCHDOG=1`).
         // SAFETY: as above.
         unsafe { victory_loader::watchdog::apply_asked(image.base(), size, &hash) };
+        // Opt-in surgical native recompilation (`VICTORY_RECOMP=1` or per-subsystem
+        // `VICTORY_RECOMP_*` toggles, off by default).
+        let mem_cbs = victory_recomp::mem::Callbacks {
+            on_alloc: 0,
+            on_free: 0,
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            let _ = victory_recomp::apply_asked(image.base(), size, 0, 0, mem_cbs);
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

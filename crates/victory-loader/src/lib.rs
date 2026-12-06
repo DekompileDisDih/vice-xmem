@@ -24,7 +24,7 @@
 #[cfg(windows)]
 pub mod bench_route;
 #[cfg(windows)]
-mod console_insn;
+pub mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -50,7 +50,7 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
-mod tls;
+pub mod tls;
 #[cfg(windows)]
 mod ps5_rumble;
 #[cfg(windows)]

@@ -343,6 +343,24 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
 ///
 /// # Safety
 /// `at..at + len` is the title's code, which nothing runs yet.
+/// Byte size of the descriptor-write mark table shared with `victory-recomp`.
+pub const MARKS_LEN: usize = 32;
+
+/// Writes `bytes` into executable image memory at `at`, restoring page
+/// protection and flushing the instruction cache.
+///
+/// # Safety
+/// `at..at + bytes.len()` must lie within a mapped code section before title
+/// threads execute it.
+pub unsafe fn write_code_bytes(at: usize, bytes: &[u8]) -> Result<(), &'static str> {
+    // SAFETY: caller guarantees `at..at + bytes.len()` is mapped executable code.
+    if unsafe { write_code(at, bytes, bytes.len()) } {
+        Ok(())
+    } else {
+        Err("VirtualProtect/write_code failed")
+    }
+}
+
 unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
