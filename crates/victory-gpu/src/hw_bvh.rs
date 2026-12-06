@@ -3584,19 +3584,21 @@ pub(crate) fn sync_frame_in_place(
     // on the same queue type (and its `tlas_buffer` already existed before this frame,
     // so out-of-order `VICTORY_THIN` translation can never trace an uninitialized buffer),
     // reuse it! Always mark `uses_hw_bvh` so cross-queue readers/writers stay synchronized.
-    for &addr in addresses {
-        if mgr.tlas_frame.get(&(addr, host_list.is_compute)) == Some(&frame)
-            && let Some(t) = mgr.tlases.get(&addr)
-            && t.born_frame < frame
-        {
-            host_list.keep(&t.tlas_buffer);
-            if let Some(pool) = &mgr.remap_pool {
-                host_list.keep(&pool.res);
+    if mgr.dirty_blases.is_empty() {
+        for &addr in addresses {
+            if mgr.tlas_frame.get(&(addr, host_list.is_compute)) == Some(&frame)
+                && let Some(t) = mgr.tlases.get(&addr)
+                && t.born_frame < frame
+            {
+                host_list.keep(&t.tlas_buffer);
+                if let Some(pool) = &mgr.remap_pool {
+                    host_list.keep(&pool.res);
+                }
+                host_list
+                    .uses_hw_bvh
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return (t.gpu_va, t.remap_va, false);
             }
-            host_list
-                .uses_hw_bvh
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            return (t.gpu_va, t.remap_va, false);
         }
     }
     for &addr in addresses {
@@ -3721,8 +3723,9 @@ pub(crate) fn sync_frame_in_place(
             }
         }
     }
-    if first_this_frame && dynamic_blases() && !mgr.dirty_blases.is_empty() {
-        let dirty: Vec<u64> = mgr.dirty_blases.iter().copied().take(64).collect();
+    if dynamic_blases() && !mgr.dirty_blases.is_empty() {
+        let dirty: Vec<u64> = mgr.dirty_blases.iter().copied().take(256).collect();
+        let mut rebuilt_any = false;
         for blas_addr in dirty {
             mgr.dirty_blases.remove(&blas_addr);
             if !crate::um::resident(blas_addr as usize, 64) {
@@ -3766,8 +3769,14 @@ pub(crate) fn sync_frame_in_place(
                     .is_some()
                 {
                     mgr.dynamic_rebuilds += 1;
+                    rebuilt_any = true;
                 }
             }
+        }
+        if rebuilt_any {
+            // Ensure any TLAS already built earlier in this frame refreshes its
+            // BLAS VA pointers if a skinned/dynamic BLAS updated mid-frame.
+            mgr.tlas_frame.clear();
         }
     }
     if first_this_frame {
