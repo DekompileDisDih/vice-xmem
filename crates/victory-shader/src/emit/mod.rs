@@ -531,7 +531,7 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
+    let run = || match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
         }
@@ -539,6 +539,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
             lower::with_mask_ops_on_numbers(|| translate_plain(container))
         }
         other => other,
+    };
+    if lower::rt_lift::hw_bvh_payload_global() {
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        lower::rt_lift::with_shader_hash(hash, run)
+    } else {
+        run()
     }
 }
 

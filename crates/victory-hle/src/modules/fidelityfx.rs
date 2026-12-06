@@ -719,26 +719,6 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     code
 }
 
-/// What frame generation needs of an upscaling (`settings` in the order of
-/// `ffxDispatchDescUpscale` after the sizes: sharpening, sharpness, frame
-/// time, pre-exposure, reset, camera near/far/fov/metres, flags) and its
-/// context's creation `flags`. (From Valhalla's `frame_inputs`.)
-#[cfg(feature = "diagnostics")]
-fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
-    let f = |i: usize| f32::from_bits(d.settings[i]);
-    victory_gpu::external::FrameInputs {
-        render: d.render_size,
-        jitter: d.jitter,
-        motion_scale: d.motion_scale,
-        frame_time_ms: f(2),
-        reset: d.settings[4] & 0xff != 0,
-        camera: [f(5), f(6), f(7), f(8)],
-        flags,
-        depth_desc: d.resources[1].description,
-        motion_desc: d.resources[2].description,
-    }
-}
-
 fn record_dispatch(
     list: &victory_gpu::external::Recording<'_>,
     host: &Host,

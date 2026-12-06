@@ -9663,7 +9663,14 @@ impl Host {
             // motion in this list, before the present inserts its frames.
             #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
-                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
+                Some(fg) => fg.prepare(
+                    &p.swap_chain,
+                    &self.device,
+                    copy,
+                    [width, height],
+                    [0, 0, width, height],
+                    frame,
+                ),
                 None => false,
             };
             #[cfg(not(feature = "diagnostics"))]

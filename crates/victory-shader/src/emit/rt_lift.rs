@@ -52,17 +52,80 @@ pub fn hw_bvh_alpha() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_ALPHA").is_some_and(|v| v == "1"))
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    static CURRENT_SHADER_HASH: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub(crate) fn with_shader_hash<T>(hash: String, f: impl FnOnce() -> T) -> T {
+    struct Reset(String);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CURRENT_SHADER_HASH.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let prev = CURRENT_SHADER_HASH.with(|c| std::mem::replace(&mut *c.borrow_mut(), hash));
+    let _guard = Reset(prev);
+    f()
+}
+
+pub(crate) fn current_shader_hash() -> String {
+    CURRENT_SHADER_HASH.with(|c| c.borrow().clone())
+}
+
+/// Returns whether `VICTORY_HW_BVH_PAYLOAD=1` is enabled globally (before
+/// per-shader `_ONLY`/`_SKIP` filtering).
+pub(crate) fn hw_bvh_payload_global() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_PAYLOAD").is_some_and(|v| v == "1"))
+}
+
 /// Enable experimental lifting of BVH loops carrying custom loop-carried
 /// `AhsPayload` live-outs (e.g. GI / irradiance-cache / screen-probe shaders,
 /// `VICTORY_HW_BVH_PAYLOAD=1`, off by default; requires `VICTORY_HW_BVH_ALPHA=1`).
-/// Keyed in `victory-gpu`'s shader cache.
+/// Optional per-shader bisection filters (comma-separated 16-hex shader hashes):
+/// `VICTORY_HW_BVH_PAYLOAD_ONLY` (allowlist) and `VICTORY_HW_BVH_PAYLOAD_SKIP`
+/// (denylist). All three are keyed in `victory-gpu`'s shader cache.
 pub fn hw_bvh_payload() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_HW_BVH_PAYLOAD.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_PAYLOAD").is_some_and(|v| v == "1"))
+    if !hw_bvh_payload_global() {
+        return false;
+    }
+    static ONLY: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    static SKIP: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    let parse = |name: &str| {
+        std::env::var(name).ok().and_then(|s| {
+            let v: Vec<String> = s
+                .split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect();
+            (!v.is_empty()).then_some(v)
+        })
+    };
+    let only = ONLY.get_or_init(|| parse("VICTORY_HW_BVH_PAYLOAD_ONLY"));
+    let skip = SKIP.get_or_init(|| parse("VICTORY_HW_BVH_PAYLOAD_SKIP"));
+    if only.is_none() && skip.is_none() {
+        return true;
+    }
+    CURRENT_SHADER_HASH.with(|c| {
+        let h = c.borrow();
+        if let Some(allow) = only
+            && !allow.iter().any(|a| h.starts_with(a.as_str()))
+        {
+            return false;
+        }
+        if let Some(deny) = skip
+            && deny.iter().any(|d| h.starts_with(d.as_str()))
+        {
+            return false;
+        }
+        true
+    })
 }
 
 #[cfg(test)]
@@ -87,6 +150,19 @@ pub(crate) fn with_hw_bvh_alpha<T>(on: bool, f: impl FnOnce() -> T) -> T {
         }
     }
     let prev = TEST_HW_BVH_ALPHA.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    f()
+}
+
+#[cfg(test)]
+pub(crate) fn with_hw_bvh_payload<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_HW_BVH_PAYLOAD.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_HW_BVH_PAYLOAD.with(|c| c.replace(Some(on)));
     let _guard = Reset(prev);
     f()
 }
@@ -238,9 +314,9 @@ pub(crate) struct RtLoop {
     pub mask: Option<RayMask>,
     /// True if a triangle hit terminates traversal immediately (shadow/any-hit ray).
     pub any_hit: bool,
-    /// True if the Xbox loop forces non-opaque traversal (`RAY_FLAG_FORCE_NON_OPAQUE`),
-    /// so `InlineAHS` must execute on every triangle including opaque BLAS geometry.
-    pub force_non_opaque: bool,
+    /// DXR `RAY_FLAG_*` bits extracted from the Xbox traversal loop (`FORCE_NON_OPAQUE`,
+    /// `FORCE_OPAQUE`, `CULL_BACK_FACING_TRIANGLES`, `CULL_FRONT_FACING_TRIANGLES`).
+    pub extracted_flags: u32,
     /// Optional `InlineAHS` region for alpha-tested loops (`VICTORY_HW_BVH_ALPHA=1`).
     pub ahs: Option<InlineAhsRegion>,
     /// Scalar load instruction `(block, inst_idx)` supplying this loop's Xbox TLAS
@@ -1894,35 +1970,104 @@ fn find_tlas_load_site(
     None
 }
 
-/// Extracts the 8-bit DXR `InstanceInclusionMask` tested against `InstanceNode + 48`
-/// (`(InstanceMask << 24) | InstanceID`) inside `body`.
-/// Recognizes `v_and_b32(id_mask, Literal(M << 24))` (constant mask `M`),
-/// `v_and_b32(id_mask, v_mask_shl24)` (dynamic mask), and
-/// `v_and_b32(v_lshrrev_b32(24, id_mask), mask)`.
-/// Detects whether a BVH traversal loop unconditionally forces non-opaque
-/// triangle handling (`RAY_FLAG_FORCE_NON_OPAQUE`), which RDNA DXC lowers as
-/// `v_and_or_b32 dst, src, 3, 8` (putting `0b10` into bits `[5:4]` of the ray
-/// state word after `<< 2` + `v_bfi_b32(0x3C, ...)`) so `InlineAHS` runs on
-/// every triangle, including opaque BLAS geometry.
-fn find_force_non_opaque(p: &Program, body: &HashSet<usize>) -> bool {
+/// Extracts DXR `RAY_FLAG_*` bits (`FORCE_NON_OPAQUE`, `FORCE_OPAQUE`,
+/// `CULL_BACK_FACING_TRIANGLES`, `CULL_FRONT_FACING_TRIANGLES`) from the Xbox
+/// RDNA BVH traversal ray-state update (`v_bfi_b32(0x3C | 0x0C, v_lshlrev_b32(2, ...))`).
+///
+/// In Xbox DXR lowering, the instance-node block computes:
+/// - `v_cull = sbfx(instance_flags ^ 1, 0, 2) * ((instance_flags ^ 1) & 1)`
+///   (`+1` for CW cull-enabled, `-1` for CCW cull-enabled, `0` for `CULL_DISABLE`)
+/// - `v_cull = v_mul_i32_i24(k, v_cull)` where `k = 0` (no face cull),
+///   `k = +1` (`RAY_FLAG_CULL_BACK_FACING_TRIANGLES`), or
+///   `k = -1` (`RAY_FLAG_CULL_FRONT_FACING_TRIANGLES`).
+/// - `v_flags = v_and_or_b32(v_cull, 3, opq)` where `opq = Const(8)`
+///   (`RAY_FLAG_FORCE_NON_OPAQUE`), `opq = Const(4)` (`RAY_FLAG_FORCE_OPAQUE`),
+///   or `12 & instance_flags` (inherit instance opacity flags).
+/// - `ray_state = v_bfi_b32(0x3C, v_flags << 2, ray_state)`.
+fn find_ray_flags(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+) -> u32 {
     let const_of = |op: Operand| match op {
         Operand::Literal(bits) => Some(bits),
         Operand::Const(c) => crate::resource::inline(c),
         _ => None,
     };
+    let read_val = |inst: &Inst, op: Operand| -> Option<Value> {
+        match op {
+            Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+            Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+            _ => None,
+        }
+    };
+    let mut flags = 0u32;
     for &b in body {
         for inst in &p.blocks[b].insts {
             if inst.name() == "v_and_or_b32"
                 && let Fields::Valu(val) = &inst.fields
                 && val.src.len() >= 3
                 && const_of(val.src[1]) == Some(3)
-                && const_of(val.src[2]) == Some(8)
             {
-                return true;
+                match const_of(val.src[2]) {
+                    Some(8) => flags |= ray_flags::FORCE_NON_OPAQUE,
+                    Some(4) => flags |= ray_flags::FORCE_OPAQUE,
+                    _ => {}
+                }
+                if let Some(cv) = read_val(inst, val.src[0])
+                    && let Some(&(cb, Some(ci))) = def_inst.get(&cv)
+                    && body.contains(&cb)
+                {
+                    let cinst = &p.blocks[cb].insts[ci];
+                    if cinst.name() == "v_mul_i32_i24"
+                        && let Fields::Valu(cval) = &cinst.fields
+                        && cval.src.len() >= 2
+                    {
+                        let k = const_of(cval.src[0]).or_else(|| const_of(cval.src[1]));
+                        match k {
+                            Some(1) => flags |= ray_flags::CULL_BACK_FACING_TRIANGLES,
+                            Some(u32::MAX) => flags |= ray_flags::CULL_FRONT_FACING_TRIANGLES,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Also handle `v_bfi_b32(12, v_lshlrev_b32(2, v_cull), ray_state)` when
+            // opaque bits `[5:4]` were constant-folded out (e.g. `FORCE_OPAQUE` loops).
+            if inst.name() == "v_bfi_b32"
+                && let Fields::Valu(val) = &inst.fields
+                && val.src.len() >= 3
+                && matches!(const_of(val.src[0]), Some(12 | 60))
+                && let Some(shlv) = read_val(inst, val.src[1])
+                && let Some(&(sb, Some(si))) = def_inst.get(&shlv)
+                && body.contains(&sb)
+            {
+                let sinst = &p.blocks[sb].insts[si];
+                if sinst.name() == "v_lshlrev_b32"
+                    && let Fields::Valu(sval) = &sinst.fields
+                    && sval.src.len() >= 2
+                    && const_of(sval.src[0]) == Some(2)
+                    && let Some(inner) = read_val(sinst, sval.src[1])
+                    && let Some(&(ib, Some(ii))) = def_inst.get(&inner)
+                    && body.contains(&ib)
+                {
+                    let iinst = &p.blocks[ib].insts[ii];
+                    if iinst.name() == "v_mul_i32_i24"
+                        && let Fields::Valu(ival) = &iinst.fields
+                        && ival.src.len() >= 2
+                    {
+                        let k = const_of(ival.src[0]).or_else(|| const_of(ival.src[1]));
+                        match k {
+                            Some(1) => flags |= ray_flags::CULL_BACK_FACING_TRIANGLES,
+                            Some(u32::MAX) => flags |= ray_flags::CULL_FRONT_FACING_TRIANGLES,
+                            _ => {}
+                        }
+                    }
+                }
             }
         }
     }
-    false
+    flags
 }
 
 fn find_instance_mask(
@@ -4573,10 +4718,10 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         let (_, _, tlas_s8) = find_blas_base_shr8(p, &body, &def_inst);
         let tlas_load_site = tlas_s8.and_then(|v| find_tlas_load_site(p, &def_inst, v));
         let mask = find_instance_mask(p, &body, &def_inst);
-        let force_non_opaque = ahs.is_some() && find_force_non_opaque(p, &body);
+        let extracted_flags = find_ray_flags(p, &body, &def_inst);
         if hw_bvh_diag() {
             eprintln!(
-                "hw_bvh_diag: lifted header={header} exit={exit} tlas={tlas_load_site:?} mask={mask:?} fno={force_non_opaque} ahs={}",
+                "hw_bvh_diag: lifted header={header} exit={exit} tlas={tlas_load_site:?} mask={mask:?} flags=0x{extracted_flags:x} ahs={}",
                 ahs.is_some()
             );
         }
@@ -4593,7 +4738,7 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 tmin: None,
                 mask,
                 any_hit: false,
-                force_non_opaque,
+                extracted_flags,
                 ahs,
                 tlas_load_site,
                 outputs,
@@ -4637,10 +4782,28 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
     }
 
     if bvh_loops_seen > 0 && !cfg!(test) {
-        eprintln!(
-            "hw_bvh: rt_lift scanned {bvh_loops_seen} bvh loop(s): lifted={}, skipped={skip_reasons:?}",
-            out.by_header.len()
-        );
+        if hw_bvh_payload_global() {
+            let payload_loops = out
+                .by_header
+                .values()
+                .filter(|r| r.ahs.as_ref().is_some_and(|a| !a.payloads.is_empty()))
+                .count();
+            let bool_probes = out
+                .by_header
+                .values()
+                .filter(|r| r.ahs.as_ref().is_some_and(|a| a.sentinel == 0))
+                .count();
+            let hash = current_shader_hash();
+            eprintln!(
+                "hw_bvh: rt_lift hash={hash} scanned {bvh_loops_seen} bvh loop(s): lifted={} (payload={payload_loops}, bool_probe={bool_probes}), skipped={skip_reasons:?}",
+                out.by_header.len()
+            );
+        } else {
+            eprintln!(
+                "hw_bvh: rt_lift scanned {bvh_loops_seen} bvh loop(s): lifted={}, skipped={skip_reasons:?}",
+                out.by_header.len()
+            );
+        }
     }
 
     out
@@ -4728,14 +4891,13 @@ impl<'a> Lower<'a> {
             None => self.s.m.i32(0xFF),
         };
 
+        let cull_flags = rt.extracted_flags
+            & (ray_flags::CULL_BACK_FACING_TRIANGLES | ray_flags::CULL_FRONT_FACING_TRIANGLES);
         let mut flags = if rt.ahs.is_some() {
-            if rt.force_non_opaque {
-                ray_flags::FORCE_NON_OPAQUE
-            } else {
-                ray_flags::NONE
-            }
+            (rt.extracted_flags & (ray_flags::FORCE_NON_OPAQUE | ray_flags::FORCE_OPAQUE))
+                | cull_flags
         } else {
-            ray_flags::FORCE_OPAQUE
+            ray_flags::FORCE_OPAQUE | cull_flags
         };
         if rt.any_hit {
             flags |= ray_flags::ACCEPT_FIRST_HIT_AND_END_SEARCH;
@@ -4847,35 +5009,39 @@ impl<'a> Lower<'a> {
                         let f = self.s.ray_query_candidate_t(bb, rq);
                         self.s.m.cast(bb, Cast::Bitcast, f, self.s.t.i32)
                     }),
-                    CandInput::BaryU => {
-                        let [bu, _] = *cand_bary.get_or_insert_with(|| {
+                    CandInput::BaryU | CandInput::BaryV => {
+                        let [bu, bv] = *cand_bary.get_or_insert_with(|| {
                             let [u, v] = self.s.ray_query_candidate_barycentrics(bb, rq);
+                            let (_, prim_base) = ensure_cand_remap(&mut self.s, bb);
+                            let raw_tri = ensure_cand_tri_raw(&mut self.s, bb, prim_base);
+                            let f1 = self.s.m.f32(1.0f32.to_bits());
+                            let b0a = self.s.m.bin(bb, super::Bin::Sub, f1, u);
+                            let b0 = self.s.m.bin(bb, super::Bin::Sub, b0a, v);
+                            let k28 = self.s.m.i32(28);
+                            let k30 = self.s.m.i32(30);
+                            let k3 = self.s.m.i32(3);
+                            let k0 = self.s.m.i32(0);
+                            let k1 = self.s.m.i32(1);
+                            let sh_i = self.s.m.bin(bb, super::Bin::LShr, raw_tri, k28);
+                            let bi = self.s.m.bin(bb, super::Bin::And, sh_i, k3);
+                            let bj = self.s.m.bin(bb, super::Bin::LShr, raw_tri, k30);
+                            let bi0 = self.s.m.cmp(bb, super::pred::EQ, bi, k0);
+                            let bi1 = self.s.m.cmp(bb, super::pred::EQ, bi, k1);
+                            let ui12 = self.s.m.select(bb, bi1, u, v);
+                            let xu = self.s.m.select(bb, bi0, b0, ui12);
+                            let bj0 = self.s.m.cmp(bb, super::pred::EQ, bj, k0);
+                            let bj1 = self.s.m.cmp(bb, super::pred::EQ, bj, k1);
+                            let vj12 = self.s.m.select(bb, bj1, u, v);
+                            let xv = self.s.m.select(bb, bj0, b0, vj12);
                             [
-                                self.s.m.cast(bb, Cast::Bitcast, u, self.s.t.i32),
-                                self.s.m.cast(bb, Cast::Bitcast, v, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, xu, self.s.t.i32),
+                                self.s.m.cast(bb, Cast::Bitcast, xv, self.s.t.i32),
                             ]
                         });
-                        bu
-                    }
-                    CandInput::BaryV => {
-                        let [_, bv] = *cand_bary.get_or_insert_with(|| {
-                            let [u, v] = self.s.ray_query_candidate_barycentrics(bb, rq);
-                            [
-                                self.s.m.cast(bb, Cast::Bitcast, u, self.s.t.i32),
-                                self.s.m.cast(bb, Cast::Bitcast, v, self.s.t.i32),
-                            ]
-                        });
-                        bv
+                        if matches!(kind, CandInput::BaryU) { bu } else { bv }
                     }
                     CandInput::HitKind => *cand_hk.get_or_insert_with(|| {
-                        let (_, prim_base) = ensure_cand_remap(&mut self.s, bb);
-                        let raw_tri = ensure_cand_tri_raw(&mut self.s, bb, prim_base);
-                        let ff_raw = self.s.ray_query_candidate_front_face(bb, rq);
-                        let k_sign = self.s.m.i32(0x8000_0000);
-                        let k0 = self.s.m.i32(0);
-                        let odd_bits = self.s.m.bin(bb, super::Bin::And, raw_tri, k_sign);
-                        let odd = self.s.m.cmp(bb, super::pred::NE, odd_bits, k0);
-                        let ff = self.s.m.bin(bb, super::Bin::Xor, ff_raw, odd);
+                        let ff = self.s.ray_query_candidate_front_face(bb, rq);
                         let k254 = self.s.m.i32(254);
                         let k255 = self.s.m.i32(255);
                         self.s.m.select(bb, ff, k254, k255)
@@ -4884,8 +5050,8 @@ impl<'a> Lower<'a> {
                     CandInput::TriNodePtr => *cand_tri.get_or_insert_with(|| {
                         let (_, prim_base) = ensure_cand_remap(&mut self.s, bb);
                         let raw_tri = ensure_cand_tri_raw(&mut self.s, bb, prim_base);
-                        let mask31 = self.s.m.i32(0x7FFF_FFFF);
-                        self.s.m.bin(bb, super::Bin::And, raw_tri, mask31)
+                        let mask28 = self.s.m.i32(0x0FFF_FFFF);
+                        self.s.m.bin(bb, super::Bin::And, raw_tri, mask28)
                     }),
                     CandInput::BlasBaseShr8(tlas_shr8_val) => {
                         if let Some(cached) = cand_blas_shr8 {
@@ -4939,29 +5105,15 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(val, Val::I32(iv));
             }
-            // Rematerialize any pure pre-AHS prologue ALU instructions & phi aliases in `self.cur`.
-            for step in &ahs.prologue_steps {
-                match *step {
-                    PrologueStep::Inst(pb, pi) => {
-                        self.cur_ir = pb;
-                        self.inst(pb, pi)?;
-                    }
-                    PrologueStep::Alias(dst, src) => {
-                        if let Some(dv) = self.vals.get(&src).cloned() {
-                            self.vals.insert(dst, dv);
-                        }
-                    }
-                }
-            }
-            let ahs_setup_tail = self.cur;
-
             // Find every forced literal in the BDD `self.x.st.reach[ahs.entry]`
             // (regardless of BDD variable ordering): if `reach[ahs.entry]` cannot
             // be satisfied with `atom = false`, then `atom` MUST be `true` for
             // every lane entering `ahs.entry` (and symmetrically for `atom = true`).
-            // Seeding those forced `Atom::Lane(v)` values in `self.lane_bits`
-            // satisfies `v_add_co_ci_u32` / `s_cbranch_execz` masks that conjoin
-            // `active[ahs.entry]` from skipped `body \ ahs_set` blocks!
+            // Seeding those forced `Atom::Lane(v)` values (plus skipped `EXEC`
+            // writes in `body \ ahs_set`) in `self.lane_bits` BEFORE lowering
+            // `ahs.prologue_steps` and `ahs.blocks` satisfies both prologue
+            // instruction guards and `v_add_co_ci_u32` / `s_cbranch_execz` masks
+            // that conjoin `active[ahs.entry]` from skipped `body \ ahs_set` blocks.
             let k_true = self.s.m.bool(true);
             let k_false = self.s.m.bool(false);
             let reach_bdd = self.x.st.reach[ahs.entry];
@@ -5032,6 +5184,22 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+
+            // Rematerialize any pure pre-AHS prologue ALU instructions & phi aliases in `self.cur`.
+            for step in &ahs.prologue_steps {
+                match *step {
+                    PrologueStep::Inst(pb, pi) => {
+                        self.cur_ir = pb;
+                        self.inst(pb, pi)?;
+                    }
+                    PrologueStep::Alias(dst, src) => {
+                        if let Some(dv) = self.vals.get(&src).cloned() {
+                            self.vals.insert(dst, dv);
+                        }
+                    }
+                }
+            }
+            let ahs_setup_tail = self.cur;
 
             // Allocate DXIL blocks for each IR block in `ahs.blocks`, temporarily
             // wire `self.block` so `self.exit(ab)` jumps to them (and `ahs.merge` -> `ahs_done_bb`).
@@ -5212,8 +5380,6 @@ impl<'a> Lower<'a> {
         let raw_t = self.s.ray_query_committed_t(done_bb, rq);
         let hit_t = self.s.m.select(done_bb, hit_bool, raw_t, tmax);
         let [raw_u, raw_v] = self.s.ray_query_committed_barycentrics(done_bb, rq);
-        let bary_u = self.s.m.select(done_bb, hit_bool, raw_u, f_zero);
-        let bary_v = self.s.m.select(done_bb, hit_bool, raw_v, f_zero);
 
         let mut inst_id: Option<V> = None;
         let mut prim_idx: Option<V> = None;
@@ -5281,19 +5447,34 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_bb, hit_bool, neg1, zero)
                 }
                 OutputKind::HitT => self.s.m.cast(done_bb, Cast::Bitcast, hit_t, self.s.t.i32),
-                OutputKind::BaryU => self.s.m.cast(done_bb, Cast::Bitcast, bary_u, self.s.t.i32),
-                OutputKind::BaryV => self.s.m.cast(done_bb, Cast::Bitcast, bary_v, self.s.t.i32),
-                OutputKind::HitKind => {
+                OutputKind::BaryU | OutputKind::BaryV => {
                     let (_, prim_base) = ensure_remap(&mut self.s);
                     let raw_p_idx = *prim_idx.get_or_insert_with(|| {
                         self.s.ray_query_committed_primitive_index(done_bb, rq)
                     });
                     let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
-                    let ff_raw = self.s.ray_query_committed_front_face(done_bb, rq);
-                    let k_sign = self.s.m.i32(0x8000_0000);
-                    let odd_bits = self.s.m.bin(done_bb, super::Bin::And, raw_tri, k_sign);
-                    let odd = self.s.m.cmp(done_bb, super::pred::NE, odd_bits, zero);
-                    let ff = self.s.m.bin(done_bb, super::Bin::Xor, ff_raw, odd);
+                    let f1 = self.s.m.f32(1.0f32.to_bits());
+                    let b0a = self.s.m.bin(done_bb, super::Bin::Sub, f1, raw_u);
+                    let b0 = self.s.m.bin(done_bb, super::Bin::Sub, b0a, raw_v);
+                    let k1 = self.s.m.i32(1);
+                    let k3 = self.s.m.i32(3);
+                    let b_idx = if matches!(kind, OutputKind::BaryU) {
+                        let k28 = self.s.m.i32(28);
+                        let sh = self.s.m.bin(done_bb, super::Bin::LShr, raw_tri, k28);
+                        self.s.m.bin(done_bb, super::Bin::And, sh, k3)
+                    } else {
+                        let k30 = self.s.m.i32(30);
+                        self.s.m.bin(done_bb, super::Bin::LShr, raw_tri, k30)
+                    };
+                    let is0 = self.s.m.cmp(done_bb, super::pred::EQ, b_idx, zero);
+                    let is1 = self.s.m.cmp(done_bb, super::pred::EQ, b_idx, k1);
+                    let w12 = self.s.m.select(done_bb, is1, raw_u, raw_v);
+                    let w = self.s.m.select(done_bb, is0, b0, w12);
+                    let res = self.s.m.select(done_bb, hit_bool, w, f_zero);
+                    self.s.m.cast(done_bb, Cast::Bitcast, res, self.s.t.i32)
+                }
+                OutputKind::HitKind => {
+                    let ff = self.s.ray_query_committed_front_face(done_bb, rq);
                     let k254 = self.s.m.i32(254);
                     let k255 = self.s.m.i32(255);
                     let hk = self.s.m.select(done_bb, ff, k254, k255);
@@ -5309,8 +5490,8 @@ impl<'a> Lower<'a> {
                         self.s.ray_query_committed_primitive_index(done_bb, rq)
                     });
                     let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
-                    let mask31 = self.s.m.i32(0x7FFF_FFFF);
-                    let tri_ptr = self.s.m.bin(done_bb, super::Bin::And, raw_tri, mask31);
+                    let mask28 = self.s.m.i32(0x0FFF_FFFF);
+                    let tri_ptr = self.s.m.bin(done_bb, super::Bin::And, raw_tri, mask28);
                     self.s.m.select(done_bb, hit_bool, tri_ptr, zero)
                 }
                 OutputKind::InstanceId => *inst_id.get_or_insert_with(|| {
@@ -5322,16 +5503,7 @@ impl<'a> Lower<'a> {
                     self.s.m.select(done_bb, hit_bool, raw, zero)
                 }),
                 OutputKind::FrontFace => {
-                    let (_, prim_base) = ensure_remap(&mut self.s);
-                    let raw_p_idx = *prim_idx.get_or_insert_with(|| {
-                        self.s.ray_query_committed_primitive_index(done_bb, rq)
-                    });
-                    let raw_tri = ensure_committed_tri_raw(&mut self.s, prim_base, raw_p_idx);
-                    let ff_raw = self.s.ray_query_committed_front_face(done_bb, rq);
-                    let k_sign = self.s.m.i32(0x8000_0000);
-                    let odd_bits = self.s.m.bin(done_bb, super::Bin::And, raw_tri, k_sign);
-                    let odd = self.s.m.cmp(done_bb, super::pred::NE, odd_bits, zero);
-                    let ff_i1 = self.s.m.bin(done_bb, super::Bin::Xor, ff_raw, odd);
+                    let ff_i1 = self.s.ray_query_committed_front_face(done_bb, rq);
                     let ff = self.s.m.cast(done_bb, Cast::ZExt, ff_i1, self.s.t.i32);
                     self.s.m.select(done_bb, hit_bool, ff, zero)
                 }
@@ -5354,7 +5526,42 @@ impl<'a> Lower<'a> {
         // Jump directly to `rt.exit`.
         let exit_bb = self.block[rt.exit].expect("exit block exists");
         self.s.m.terminate(done_bb, Term::Br(exit_bb));
+        // Record `done_bb` as the tail of `rt.header`, and if `rt.exit`'s IR
+        // predecessor inside `rt.body` is a skipped interior block (not `b`),
+        // record `done_bb` as that predecessor's tail too so `data_phis` and
+        // `pending_masks` in `rt.exit` receive the incoming edge from `done_bb`
+        // (never collapsing to a single outside-loop bypass predecessor!).
         self.tail[b] = Some(done_bb);
+        if !self.x.p.blocks[rt.exit].preds.contains(&b) {
+            if let Some((pidx, &pred)) = self.x.p.blocks[rt.exit]
+                .preds
+                .iter()
+                .enumerate()
+                .find(|&(_, &q)| rt.body.contains(&q))
+            {
+                self.tail[pred] = Some(done_bb);
+                for phi in &self.x.p.blocks[rt.exit].phis {
+                    if let Some(&arg) = phi.args.get(pidx)
+                        && !self.vals.contains_key(&arg)
+                        && !matches!(phi.reg, Reg::S(126 | 127))
+                        && rt.body.iter().any(|&bb| {
+                            self.x.p.blocks[bb].phis.iter().any(|ph| ph.value == arg)
+                                || self.x.p.blocks[bb]
+                                    .insts
+                                    .iter()
+                                    .any(|inst| inst.writes.iter().any(|&(_, w)| w == arg))
+                        })
+                    {
+                        let fallback = if phi.reg == Reg::Scc {
+                            Val::Bit(self.s.m.bool(false))
+                        } else {
+                            Val::I32(self.s.m.i32(0))
+                        };
+                        self.vals.insert(arg, fallback);
+                    }
+                }
+            }
+        }
         self.cur = done_bb;
         Ok(true)
     }
@@ -5679,6 +5886,7 @@ mod tests {
         let do_translate = std::env::var_os("VICTORY_TEST_TRANSLATE").is_some_and(|v| v == "1");
         with_hw_bvh(true, || {
             with_hw_bvh_alpha(true, || {
+                with_hw_bvh_payload(true, || {
                 for path in &entries {
                     let Ok(bytes) = std::fs::read(path) else { continue };
                     let Ok(container) = crate::Container::parse(&bytes) else { continue };
@@ -5735,6 +5943,7 @@ mod tests {
                         }
                     }
                 }
+                });
             });
         });
         eprintln!(

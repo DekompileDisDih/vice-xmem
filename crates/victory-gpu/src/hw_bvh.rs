@@ -45,6 +45,14 @@ pub(crate) fn opaque_split() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_OPAQUE_SPLIT").is_some_and(|v| v == "1"))
 }
 
+/// Walk each Xbox BVH4 TLAS's internal box tree on the GPU to filter out
+/// instances hidden by inverted parent boxes (`min > max`) or detached from
+/// the box tree (`VICTORY_HW_BVH_FILTER_BOXES=1`, off by default).
+pub(crate) fn filter_boxes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_FILTER_BOXES").is_some_and(|v| v == "1"))
+}
+
 /// Per-BLAS opacity classification used by `build_blas_direct` so all-opaque
 /// and all-non-opaque BLASes use a compact single-geometry (`NumDescs = 1`)
 /// build instead of inflating VRAM ~1.7x with a 2-geometry split.
@@ -190,10 +198,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint bi = id_k & 3u;
         uint bj = (id_k >> 2u) & 3u;
         if (bi < 3u && bj < 3u && bi != bj) {
-            uint first = (3u - bi - bj) & 3u;
-            uint3 p0 = v[TRI_VERTS[k][first]];
-            uint3 p1 = v[TRI_VERTS[k][bi]];
-            uint3 p2 = v[TRI_VERTS[k][bj]];
+            // Emit vertices in exact Xbox node order so DXR hardware triangle
+            // winding (and hardware `CULL_BACK_FACING_TRIANGLES` / `FrontFace`)
+            // matches Xbox `bvh::triangle` on every triangle (never flipping
+            // odd-permutation triangles!). Encode `(bi, bj)` in bits `[31:28]`
+            // of `out_remap` so `rt_lift.rs` permutes `(1-u-v, u, v)` into
+            // exact Xbox `(I, J)` barycentrics.
+            uint3 p0 = v[TRI_VERTS[k][0]];
+            uint3 p1 = v[TRI_VERTS[k][1]];
+            uint3 p2 = v[TRI_VERTS[k][2]];
             if (split_opaque_stride == 0u) {
                 out_verts.Store3(out_v + 0u, p0);
                 out_verts.Store3(out_v + 12u, p1);
@@ -215,8 +228,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 out_verts.Store3(out_no + 12u, p1);
                 out_verts.Store3(out_no + 24u, p2);
             }
-            uint odd_winding = (((bi + 1u) % 3u) != bj) ? 0x80000000u : 0u;
-            out_remap.Store(prim * 4u, (node_ptr_base | k) | odd_winding);
+            uint bary_bits = (bi << 28u) | (bj << 30u);
+            out_remap.Store(prim * 4u, (node_ptr_base | k) | bary_bits);
         } else {
             out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
             out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
@@ -306,15 +319,14 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint bi = id_k & 3u;
         uint bj = (id_k >> 2u) & 3u;
         if (bi < 3u && bj < 3u && bi != bj) {
-            uint first = (3u - bi - bj) & 3u;
-            uint3 p0 = v[TRI_VERTS[k][first]];
-            uint3 p1 = v[TRI_VERTS[k][bi]];
-            uint3 p2 = v[TRI_VERTS[k][bj]];
+            uint3 p0 = v[TRI_VERTS[k][0]];
+            uint3 p1 = v[TRI_VERTS[k][1]];
+            uint3 p2 = v[TRI_VERTS[k][2]];
             out_verts.Store3(out_v + 0u, p0);
             out_verts.Store3(out_v + 12u, p1);
             out_verts.Store3(out_v + 24u, p2);
-            uint odd_winding = (((bi + 1u) % 3u) != bj) ? 0x80000000u : 0u;
-            out_remap.Store(prim * 4u, (node_ptr_base | k) | odd_winding);
+            uint bary_bits = (bi << 28u) | (bj << 30u);
+            out_remap.Store(prim * 4u, (node_ptr_base | k) | bary_bits);
         } else {
             out_verts.Store3(out_v + 0u, uint3(0x7fc00000u, 0u, 0u));
             out_verts.Store3(out_v + 12u, uint3(0u, 0u, 0u));
@@ -540,6 +552,118 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Walks an Xbox BVH4 TLAS box tree from `hdr[48..52]` (`root_ptr`)
+/// and zeroes `AccelerationStructure` (`blas_va`) in `out_descs` for any instance
+/// whose parent box is inverted (`min > max`) or unreachable from the root.
+const TLAS_FILTER_INVERTED_BOXES: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer Params : register(b0) {
+    uint inst_count;
+    uint elem_offset;
+    uint _pad0;
+    uint _pad1;
+};
+ByteAddressBuffer tlas_base : register(t0);
+RWByteAddressBuffer out_descs : register(u0);
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    if (inst_count == 0u) return;
+    // `hdr[4..8]` is the last 64-byte node index (0-based inclusive).
+    uint tlas_size = (tlas_base.Load(4u) + 1u) * 64u;
+    uint root_ptr = tlas_base.Load(48u);
+    if (tlas_size < 128u || root_ptr == 0u || root_ptr == 0xFFFFFFFFu) return;
+
+    // Mark all instances unvisited via unused bit 31 of contrib_flags (+52).
+    for (uint i = 0u; i < inst_count; ++i) {
+        uint w = out_descs.Load(i * 64u + 52u);
+        out_descs.Store(i * 64u + 52u, w | 0x80000000u);
+    }
+
+    uint stack[256];
+    uint sp = 0u;
+    uint rk = root_ptr & 7u;
+    if (rk == 6u) {
+        uint ioff = (root_ptr >> 3u) << 6u;
+        if (ioff >= elem_offset) {
+            uint idx = (ioff - elem_offset) >> 7u;
+            if (idx < inst_count) {
+                uint w = out_descs.Load(idx * 64u + 52u);
+                out_descs.Store(idx * 64u + 52u, w & 0x7FFFFFFFu);
+            }
+        }
+    } else if (rk == 5u || rk == 4u) {
+        stack[sp++] = root_ptr;
+    }
+
+    uint steps = 0u;
+    uint visited = 0u;
+    while (sp > 0u && steps < 16384u) {
+        ++steps;
+        uint ptr = stack[--sp];
+        uint kind = ptr & 7u;
+        uint off = (ptr >> 3u) << 6u;
+        uint node_bytes = (kind == 5u) ? 128u : 64u;
+        if (off + node_bytes > tlas_size) continue;
+
+        uint4 children = tlas_base.Load4(off);
+        uint ch[4] = { children.x, children.y, children.z, children.w };
+
+        [unroll]
+        for (uint c = 0u; c < 4u; ++c) {
+            uint cp = ch[c];
+            if (cp == 0xFFFFFFFFu) continue;
+            bool ok = false;
+            if (kind == 5u) {
+                uint bo = off + 16u + c * 24u;
+                float3 mn = asfloat(tlas_base.Load3(bo));
+                float3 mx = asfloat(tlas_base.Load3(bo + 12u));
+                ok = (mn.x <= mx.x) && (mn.y <= mx.y) && (mn.z <= mx.z);
+            } else if (kind == 4u) {
+                uint bo = off + 16u + c * 12u;
+                uint3 packed = tlas_base.Load3(bo);
+                float mn_x = f16tof32(packed.x & 0xFFFFu);
+                float mn_y = f16tof32(packed.x >> 16u);
+                float mn_z = f16tof32(packed.y & 0xFFFFu);
+                float mx_x = f16tof32(packed.y >> 16u);
+                float mx_y = f16tof32(packed.z & 0xFFFFu);
+                float mx_z = f16tof32(packed.z >> 16u);
+                ok = (mn_x <= mx_x) && (mn_y <= mx_y) && (mn_z <= mx_z);
+            }
+            if (!ok) continue;
+
+            uint ck = cp & 7u;
+            if (ck == 6u) {
+                uint ioff = (cp >> 3u) << 6u;
+                if (ioff >= elem_offset) {
+                    uint idx = (ioff - elem_offset) >> 7u;
+                    if (idx < inst_count) {
+                        uint w = out_descs.Load(idx * 64u + 52u);
+                        out_descs.Store(idx * 64u + 52u, w & 0x7FFFFFFFu);
+                        ++visited;
+                    }
+                }
+            } else if ((ck == 5u || ck == 4u) && sp < 256u) {
+                stack[sp++] = cp;
+            }
+        }
+    }
+
+    // Fail-open guard: only zero unvisited instances if the tree walk actually
+    // visited at least one instance (prevents ever emptying a TLAS on unexpected format).
+    for (uint j = 0u; j < inst_count; ++j) {
+        uint w = out_descs.Load(j * 64u + 52u);
+        if ((w & 0x80000000u) != 0u) {
+            out_descs.Store(j * 64u + 52u, w & 0x7FFFFFFFu);
+            if (visited > 0u) {
+                out_descs.Store2(j * 64u + 56u, uint2(0u, 0u));
+            }
+        }
+    }
+}
+"#;
+
 struct ComputePass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -594,6 +718,7 @@ struct Passes {
     extract_insts: ComputePass,
     extract_insts_paged: ComputePass,
     extract_insts_direct: ComputePass,
+    filter_tlas_boxes: ComputePass,
     read_headers: ComputePass,
 }
 
@@ -618,6 +743,11 @@ fn passes(device: &ID3D12Device) -> Option<&'static Passes> {
                 TLAS_EXTRACT_INSTANCES_DIRECT,
                 "victory: hw_bvh extract instances direct",
             )?;
+            let filter_tlas_boxes = compile_pass(
+                device,
+                TLAS_FILTER_INVERTED_BOXES,
+                "victory: hw_bvh filter inverted boxes",
+            )?;
             let read_headers = compile_pass(device, BVH4_READ_HEADERS, "victory: hw_bvh read headers")?;
             Some(Passes {
                 extract_tris,
@@ -625,6 +755,7 @@ fn passes(device: &ID3D12Device) -> Option<&'static Passes> {
                 extract_insts,
                 extract_insts_paged,
                 extract_insts_direct,
+                filter_tlas_boxes,
                 read_headers,
             })
         })
@@ -2282,6 +2413,24 @@ impl HwBvhManager {
             list.Dispatch(inst_count.div_ceil(64), 1, 1);
         }
 
+        if filter_boxes()
+            && tlas_elem_offset > 64
+            && tlas_offset >= u64::from(tlas_elem_offset)
+        {
+            uav_barrier(list, &descs_buf.res);
+            let tlas_base_va = tlas_src_va.wrapping_sub(u64::from(tlas_elem_offset));
+            let fconsts = [inst_count, tlas_elem_offset, 64u32, 0u32];
+            // SAFETY: valid root signature, PSO, and root descriptors.
+            unsafe {
+                list.SetComputeRootSignature(&passes.filter_tlas_boxes.root);
+                list.SetPipelineState(&passes.filter_tlas_boxes.pso);
+                list.SetComputeRoot32BitConstants(0, 4, fconsts.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, tlas_base_va);
+                list.SetComputeRootUnorderedAccessView(2, descs_va);
+                list.Dispatch(1, 1, 1);
+            }
+        }
+
         transition_barrier(
             list,
             &pool_buf.res,
@@ -3488,12 +3637,13 @@ mod tests {
         }
 
         // Verify `prim_remap` matches exact Xbox node pointers `(offset >> 3) | k`
-        // plus bit 31 = odd-permutation winding flip (`id1 = (i=2, j=1)` is odd!).
-        assert_eq!(remap[0], (node_base_offset >> 3) | 0);
-        assert_eq!(remap[1], ((node_base_offset >> 3) | 1) | 0x8000_0000);
+        // plus bits `[31:28]` = `(bi << 28) | (bj << 30)` barycentric remap
+        // (`id0 = (i=1, j=2)`, `id1 = (i=2, j=1)`).
+        assert_eq!(remap[0], ((node_base_offset >> 3) | 0) | (1 << 28) | (2 << 30));
+        assert_eq!(remap[1], ((node_base_offset >> 3) | 1) | (2 << 28) | (1 << 30));
         assert_eq!(remap[2], 0xFFFF_FFFF); // inactive
         assert_eq!(remap[3], 0xFFFF_FFFF); // inactive
-        assert_eq!(remap[4], ((node_base_offset + 64) >> 3) | 0);
+        assert_eq!(remap[4], (((node_base_offset + 64) >> 3) | 0) | (1 << 28) | (2 << 30));
         assert_eq!(remap[5], 0xFFFF_FFFF);
 
         // Helper to compare a ray hit against `victory_shader::bvh::intersect` CPU reference.
@@ -3501,13 +3651,17 @@ mod tests {
             let r = &results[ray_idx * 7..(ray_idx + 1) * 7];
             let status = r[0];
             let got_t = f32::from_bits(r[1]);
-            let got_u = f32::from_bits(r[2]);
-            let got_v = f32::from_bits(r[3]);
+            let raw_u = f32::from_bits(r[2]);
+            let raw_v = f32::from_bits(r[3]);
+            let w = [1.0 - raw_u - raw_v, raw_u, raw_v];
+            let bi = ((remap[want_prim as usize] >> 28) & 3) as usize;
+            let bj = ((remap[want_prim as usize] >> 30) & 3) as usize;
+            let got_u = w[bi];
+            let got_v = w[bj];
             let got_inst = r[4];
             let got_prim = r[5];
-            let got_ff_raw = r[6] != 0;
-            let odd_winding = (remap[want_prim as usize] & 0x8000_0000) != 0;
-            let got_ff = got_ff_raw ^ odd_winding;
+            // Exact node-order triangle emission preserves native hardware FrontFace directly!
+            let got_ff = r[6] != 0;
 
             let mut words28 = [0u32; 28];
             words28[..16].copy_from_slice(node);
@@ -3527,7 +3681,7 @@ mod tests {
             assert_eq!(got_prim, want_prim, "ray {ray_idx}: prim_idx");
             assert_eq!(
                 got_ff, ref_ff,
-                "ray {ray_idx}: front_face mismatch (raw={got_ff_raw}, odd={odd_winding}, ref_det={})",
+                "ray {ray_idx}: front_face mismatch (got={got_ff}, ref_det={})",
                 ref_out[1]
             );
             assert!((got_t - ref_t).abs() < 1e-4, "ray {ray_idx}: t got={got_t} ref={ref_t}");

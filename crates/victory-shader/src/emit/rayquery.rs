@@ -42,6 +42,11 @@ pub(crate) mod ray_flags {
     pub const FORCE_OPAQUE: u32 = 0x01;
     pub const FORCE_NON_OPAQUE: u32 = 0x02;
     pub const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x04;
+    pub const SKIP_CLOSEST_HIT_SHADER: u32 = 0x08;
+    pub const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
+    pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
+    pub const CULL_OPAQUE: u32 = 0x40;
+    pub const CULL_NON_OPAQUE: u32 = 0x80;
 }
 
 impl Shader {
