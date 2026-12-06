@@ -29,8 +29,8 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
@@ -40,6 +40,47 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
 const THREADS: usize = 10;
+
+/// Whether a big direct list is split across translating threads
+/// (`VICTORY_THIN_SPLIT=1`; off by default).
+pub(crate) fn split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_THIN_SPLIT")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Whether the followed title state is checked against the translating
+/// thread's state at every piece (`VICTORY_THIN_SPLIT_CHECK=1`; off by default).
+pub(crate) fn split_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_THIN_SPLIT_CHECK")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// The most parts a recording is split into (`VICTORY_THIN_SPLIT_PARTS`,
+/// default `4`, clamped to `2..=16`).
+fn split_parts() -> u32 {
+    static PARTS: OnceLock<u32> = OnceLock::new();
+    *PARTS.get_or_init(|| {
+        std::env::var("VICTORY_THIN_SPLIT_PARTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4u32)
+            .clamp(2, 16)
+    })
+}
+
+/// Pieces queued behind a translating thread from which a second takes some
+/// (`VICTORY_THIN_SPLIT`).
+const SPLIT_MIN: u64 = 8;
+/// Since the last line: recordings split, pieces moved to second threads,
+/// second parts begun with a state not the title's, splits not made for want
+/// of a checkpoint, max parts of one list.
+static SPLITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Whether list calls are only written down.
 pub(crate) fn on() -> bool {
@@ -76,6 +117,9 @@ impl Front {
             && !self.submitted
         {
             recording.abandoned.store(true, Release);
+            for later in recording.later_parts() {
+                later.abandoned.store(true, Release);
+            }
         }
         self.words.clear();
     }
@@ -140,13 +184,27 @@ impl Front {
             .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        let schedule = {
-            let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
-            !std::mem::replace(&mut inner.scheduled, true)
+        let seq = recording.handed.fetch_add(1, Relaxed);
+        if split_check() || split_on() {
+            ahead_hand(recording, seq, words.clone());
+        }
+        // Once the recording is split, what follows goes to the latest part.
+        let mut target = recording.clone();
+        let schedule = loop {
+            let next = {
+                let mut inner = held(&target.inner);
+                match inner.child.clone() {
+                    Some(child) => child,
+                    None => {
+                        inner.chunks.push_back(words);
+                        break !std::mem::replace(&mut inner.scheduled, true);
+                    }
+                }
+            };
+            target = next;
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            held(&READY).push_back(target);
             WORK.notify_one();
         }
     }
@@ -163,6 +221,167 @@ impl Front {
 
 /// Streams' memory to use again.
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+
+/// A recording's words followed ahead of its translation
+/// (`VICTORY_THIN_SPLIT`, `VICTORY_THIN_SPLIT_CHECK`).
+#[derive(Default)]
+struct Ahead {
+    pieces: VecDeque<(u64, Vec<u64>)>,
+    scheduled: bool,
+    shadow: crate::draw::checkpoint::TitleShadow,
+    shadow_from_start: bool,
+    marks: VecDeque<(u64, [u64; crate::draw::checkpoint::PARTS])>,
+    snaps: VecDeque<(u64, crate::draw::checkpoint::TitleShadow)>,
+}
+
+static AHEAD: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static AHEAD_WORK: Condvar = Condvar::new();
+
+fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        // `VICTORY_THIN_FOLLOW_THREADS` (default 4, clamped 1..=32): threads
+        // following list words ahead to build split checkpoints.
+        let threads = std::env::var("VICTORY_THIN_FOLLOW_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4usize)
+            .clamp(1, 32);
+        for i in 0..threads {
+            if let Err(e) = std::thread::Builder::new()
+                .name(format!("victory-ahead-{i}"))
+                .spawn(ahead_worker)
+            {
+                tracing::warn!(%e, "a thread reading lists ahead was not made");
+            }
+        }
+        tracing::info!(
+            threads,
+            "list words followed ahead by threads of ours, for where a list can be split (VICTORY_THIN_SPLIT)"
+        );
+    });
+    let schedule = {
+        let mut ahead = held(&recording.ahead);
+        ahead.pieces.push_back((seq, words));
+        !std::mem::replace(&mut ahead.scheduled, true)
+    };
+    if schedule {
+        held(&AHEAD).push_back(recording.clone());
+        AHEAD_WORK.notify_one();
+    }
+}
+
+fn ahead_worker() {
+    loop {
+        let recording = {
+            let mut queue = held(&AHEAD);
+            loop {
+                if let Some(r) = queue.pop_front() {
+                    break r;
+                }
+                queue = AHEAD_WORK.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.read_ahead())).is_err()
+        {
+            tracing::warn!("a thread reading a list ahead panicked");
+        }
+    }
+}
+
+fn follow_words(stream: &[u64], shadow: &mut crate::draw::checkpoint::TitleShadow) {
+    fn items<T>(w: &[u64], from: usize, count: usize) -> &[T] {
+        let p: *const T = at(w, from, count);
+        if p.is_null() || count == 0 {
+            return &[];
+        }
+        // SAFETY: the stream holds them, as `translate` reads them.
+        unsafe { std::slice::from_raw_parts(p, count) }
+    }
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let Some(w) = stream.get(i + 1..i + 1 + len) else {
+            return;
+        };
+        i += 1 + len;
+        let word = |k: usize| w.get(k).copied().unwrap_or(0);
+        let n = word(0) as usize;
+        match op {
+            RESET => shadow.reset(word(0)),
+            n2 if n2 == Plain::SET_PIPELINE as u64 => shadow.set_pipeline(word(0)),
+            n2 if n2 == Plain::SAMPLE_MASK as u64 => {
+                if super::sample_mask_on() {
+                    shadow.set_sample_mask(word(0));
+                }
+            }
+            n2 if n2 == Plain::TOPOLOGY as u64 => shadow.set_topology(word(0) as u32),
+            n2 if n2 == Plain::STENCIL_REF as u64 => shadow.set_stencil_ref(word(0) as u32),
+            n2 if n2 == Plain::DEPTH_BOUNDS as u64 => {
+                shadow.set_depth_bounds(Word::unword(word(0)), Word::unword(word(1)))
+            }
+            n2 if n2 == Plain::GRAPHICS_TABLE as u64 => {
+                shadow.set_table(false, word(0) as u32, word(1))
+            }
+            n2 if n2 == Plain::COMPUTE_TABLE as u64 => {
+                shadow.set_table(true, word(0) as u32, word(1))
+            }
+            n2 if n2 == Plain::GRAPHICS_VIEW as u64 => {
+                shadow.set_view(false, word(0) as u32, word(1))
+            }
+            n2 if n2 == Plain::COMPUTE_VIEW as u64 => {
+                shadow.set_view(true, word(0) as u32, word(1))
+            }
+            n2 if n2 == Plain::GRAPHICS_CONSTANT as u64 => {
+                shadow.set_constants(false, word(0) as u32, &[word(1) as u32], word(2) as u32)
+            }
+            n2 if n2 == Plain::COMPUTE_CONSTANT as u64 => {
+                shadow.set_constants(true, word(0) as u32, &[word(1) as u32], word(2) as u32)
+            }
+            VIEWPORTS => shadow.set_viewports(items::<D3D12_VIEWPORT>(w, 1, n)),
+            SCISSORS => shadow.set_scissors(items::<RECT>(w, 1, n)),
+            BLEND_FACTOR => shadow.set_blend_factor(items::<[f32; 4]>(w, 1, n).first()),
+            HEAPS => shadow.set_heaps(items::<u64>(w, 1, n)),
+            COMPUTE_CONSTANTS => shadow.set_constants(
+                true,
+                w[0] as u32,
+                items::<u32>(w, 2, w[1] as usize),
+                (w[0] >> 32) as u32,
+            ),
+            GRAPHICS_CONSTANTS => shadow.set_constants(
+                false,
+                w[0] as u32,
+                items::<u32>(w, 2, w[1] as usize),
+                (w[0] >> 32) as u32,
+            ),
+            INDEX_BUFFER => shadow.set_index_buffer(items::<IndexView>(w, 1, n).first()),
+            VERTEX_BUFFERS => {
+                let (start, count) = (w[0] as u32, (w[0] >> 32) as u32);
+                if w[1] != 0 {
+                    shadow.set_vertex_buffers(
+                        start,
+                        Some(items::<VertexView>(w, 2, count as usize)),
+                        count,
+                    );
+                } else {
+                    shadow.set_vertex_buffers(start, None, count);
+                }
+            }
+            TARGETS => {
+                let mut handles = [0u64; 8];
+                let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+                for (k, h) in handles.iter_mut().enumerate().take(n) {
+                    if w[1] >> k & 1 != 0 {
+                        *h = place(k);
+                    }
+                }
+                let depth = if w[2] != 0 { place(n) } else { 0 };
+                shadow.set_targets(&handles[..n.min(8)], depth);
+            }
+            _ => {}
+        }
+    }
+}
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
@@ -193,6 +412,14 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    handed: AtomicU64,
+    taken: AtomicU64,
+    ahead: Mutex<Ahead>,
+    parent: OnceLock<Weak<Recording>>,
+    records: Mutex<Box<[u64]>>,
+    segments_left: AtomicU32,
+    base: AtomicU64,
+    part: AtomicU32,
 }
 
 #[derive(Default)]
@@ -208,6 +435,9 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// The later part a second thread translates once split (`Recording::split`).
+    child: Option<Arc<Recording>>,
+    first_done: bool,
 }
 
 impl Recording {
@@ -218,7 +448,197 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            handed: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            ahead: Mutex::default(),
+            parent: OnceLock::new(),
+            records: Mutex::default(),
+            segments_left: AtomicU32::new(0),
+            base: AtomicU64::new(0),
+            part: AtomicU32::new(0),
         }
+    }
+
+    fn read_ahead(&self) {
+        loop {
+            let (seq, words) = {
+                let mut ahead = held(&self.ahead);
+                let Some((seq, words)) = ahead.pieces.pop_front() else {
+                    ahead.scheduled = false;
+                    return;
+                };
+                (seq, words)
+            };
+            let (check, split) = (split_check(), split_on());
+            if check || split {
+                let mut ahead = held(&self.ahead);
+                let ahead = &mut *ahead;
+                if seq == 0 {
+                    ahead.shadow = Default::default();
+                    ahead.shadow_from_start = true;
+                }
+                if ahead.shadow_from_start {
+                    if check && seq > 0 && ahead.marks.len() < 4096 {
+                        ahead.marks.push_back((seq, ahead.shadow.digest()));
+                    }
+                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 {
+                        let taken = self.taken.load(Relaxed);
+                        while ahead.snaps.front().is_some_and(|s| s.0 < taken)
+                            || ahead.snaps.len() >= 256
+                        {
+                            ahead.snaps.pop_front();
+                        }
+                        ahead.snaps.push_back((seq, ahead.shadow.clone()));
+                    }
+                    follow_words(&words, &mut ahead.shadow);
+                }
+            }
+        }
+    }
+
+    fn check(&self, seq: u64, back: This) {
+        use crate::draw::checkpoint::{COUNTS, compared};
+        let mark = {
+            let mut ahead = held(&self.ahead);
+            while ahead.marks.front().is_some_and(|m| m.0 < seq) {
+                ahead.marks.pop_front();
+            }
+            ahead.marks.front().filter(|m| m.0 == seq).map(|m| m.1)
+        };
+        let (Some(mark), Some(state)) = (mark, super::title_digest(back)) else {
+            COUNTS[2].fetch_add(1, Relaxed);
+            return;
+        };
+        compared(mark, state);
+    }
+
+    fn split(self: &Arc<Self>, seq: u64, left: u64) {
+        if self.abandoned.load(Acquire) {
+            return;
+        }
+        {
+            let inner = held(&self.inner);
+            if inner.child.is_some() || inner.waiting_for_back {
+                return;
+            }
+        }
+        let part = self.part.load(Relaxed);
+        if part + 1 >= split_parts() {
+            return;
+        }
+        let Some(root) = self.root() else { return };
+        let seq = seq + self.base.load(Relaxed);
+        let target = seq + 1 + left / 2;
+        let snap = {
+            let ahead = held(&root.ahead);
+            ahead
+                .snaps
+                .iter()
+                .filter(|(s, _)| *s > seq + 1 && *s <= seq + left)
+                .min_by_key(|(s, _)| s.abs_diff(target))
+                .map(|(s, shadow)| (*s, shadow.clone()))
+        };
+        let Some((at, shadow)) = snap else {
+            SPLITS[3].fetch_add(1, Relaxed);
+            return;
+        };
+        let child = Arc::new(Recording::new(self.kind));
+        let _ = child.parent.set(Arc::downgrade(self));
+        child.base.store(at, Relaxed);
+        child.part.store(part + 1, Relaxed);
+        let back = back_list(self.kind);
+        held(&child.inner).back = back as usize;
+        let mut records = Box::default();
+        if !super::begin_split(back, &shadow, &mut records) {
+            SPLITS[2].fetch_add(1, Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "a split list's second part began with a state other than the title's; aborting split (VICTORY_THIN_SPLIT)"
+                )
+            });
+            return;
+        }
+        *held(&child.records) = records;
+        self.segments_left.store(2, Release);
+        let moved = {
+            let mut inner = held(&self.inner);
+            let from = (at - seq - 1) as usize;
+            let mut later = held(&child.inner);
+            if inner.waiting_for_back || from >= inner.chunks.len() {
+                drop(later);
+                drop(inner);
+                self.segments_left.store(0, Release);
+                return;
+            }
+            later.chunks = inner.chunks.split_off(from);
+            later.scheduled = true;
+            let moved = later.chunks.len() as u64;
+            drop(later);
+            inner.child = Some(child.clone());
+            moved
+        };
+        if self.abandoned.load(Acquire) {
+            child.abandoned.store(true, Release);
+        }
+        SPLITS[0].fetch_add(1, Relaxed);
+        SPLITS[1].fetch_add(moved, Relaxed);
+        SPLITS[4].fetch_max(u64::from(part) + 2, Relaxed);
+        held(&READY).push_back(child);
+        WORK.notify_one();
+    }
+
+    fn segment_done(&self) {
+        if self.segments_left.fetch_sub(1, AcqRel) != 1 {
+            return;
+        }
+        let (first, child) = {
+            let inner = held(&self.inner);
+            (inner.back as This, inner.child.clone())
+        };
+        let Some(child) = child else { return };
+        let second = held(&child.inner).back as This;
+        super::join_split(first, second);
+        self.whole(held(&self.inner));
+    }
+
+    fn whole(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        if let Some(parent) = self.parent.get().and_then(Weak::upgrade) {
+            inner.closed = true;
+            let kept = std::mem::take(&mut inner.kept);
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            give_back(kept);
+            parent.segment_done();
+            return;
+        }
+        inner.closed = true;
+        let kept = std::mem::take(&mut inner.kept);
+        self.done.store(true, Release);
+        self.moved.notify_all();
+        drop(inner);
+        give_back(kept);
+        STATS[2].fetch_add(1, Relaxed);
+        crate::queue::line_moved();
+    }
+
+    fn root(self: &Arc<Self>) -> Option<Arc<Recording>> {
+        let mut at = self.clone();
+        while let Some(parent) = at.parent.get() {
+            at = parent.upgrade()?;
+        }
+        Some(at)
+    }
+
+    fn later_parts(&self) -> Vec<Arc<Recording>> {
+        let mut out: Vec<Arc<Recording>> = Vec::new();
+        let mut next = held(&self.inner).child.clone();
+        while let Some(c) = next {
+            next = held(&c.inner).child.clone();
+            out.push(c);
+        }
+        out
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -239,23 +659,37 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
-        let mut stats = [0u64; 3];
+    fn run(self: &Arc<Self>) {
+        let mut stats = [0u64; 2];
         loop {
-            let (chunk, back) = {
+            let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                let left = inner.chunks.len().saturating_sub(1) as u64;
+                let mut seq = 0;
+                let Some(chunk) = inner.chunks.pop_front().inspect(|_| {
+                    seq = self.taken.fetch_add(1, Relaxed);
+                }) else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
                         self.moved.notify_all();
+                    }
+                    if inner.child.is_some() && !std::mem::replace(&mut inner.first_done, true) {
+                        drop(inner);
+                        self.segment_done();
                     }
                     break;
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, seq, left)
             };
+            if seq > 0 && split_check() && self.parent.get().is_none() {
+                self.check(seq, back);
+            }
+            if left >= SPLIT_MIN && split_on() && self.kind == 0 {
+                self.split(seq, left);
+            }
             let began = crate::clock::Instant::now();
             let (calls, closed) = {
                 let _counts = super::CountBatch::begin();
@@ -266,14 +700,7 @@ impl Recording {
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                give_back(kept);
-                stats[2] += 1;
-                crate::queue::line_moved();
+                self.whole(inner);
             }
         }
         for (dst, n) in STATS.iter().zip(stats) {
@@ -402,13 +829,35 @@ pub(crate) fn line(frames: f64) {
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
+    let split_line = {
+        let v = SPLITS.each_ref().map(|c| c.swap(0, Relaxed));
+        if !split_on() && v[0] == 0 {
+            String::new()
+        } else {
+            format!(
+                "; split: {:.2} splits, {:.1} pieces moved, wrong {}, no-ckpt {:.2}, max {} parts",
+                v[0] as f64 / frames,
+                v[1] as f64 / frames,
+                v[2],
+                v[3] as f64 / frames,
+                v[4]
+            )
+        }
+    };
+    let check_line = if split_check() {
+        format!("; split_check: {}", crate::draw::checkpoint::line(frames))
+    } else {
+        String::new()
+    };
     tracing::info!(
-        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
+        "list calls translated by threads of ours per frame: {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}{}{}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
-        s[3]
+        s[3],
+        split_line,
+        check_line
     );
 }
 
@@ -434,17 +883,29 @@ pub(crate) fn for_external(this: This) -> Option<This> {
         return None;
     }
     front.hand_over();
-    let recording = front.recording.as_ref()?;
-    let mut inner = held(&recording.inner);
-    if inner.scheduled {
-        inner.waiting_for_back = true;
-        inner = recording
-            .moved
-            .wait_while(inner, |i| i.scheduled)
-            .unwrap_or_else(|e| e.into_inner());
-        inner.waiting_for_back = false;
+    let mut recording = front.recording.clone()?;
+    loop {
+        let mut inner = held(&recording.inner);
+        if let Some(child) = inner.child.clone() {
+            drop(inner);
+            recording = child;
+            continue;
+        }
+        if inner.scheduled {
+            inner.waiting_for_back = true;
+            inner = recording
+                .moved
+                .wait_while(inner, |i| i.scheduled && i.child.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            inner.waiting_for_back = false;
+            if let Some(child) = inner.child.clone() {
+                drop(inner);
+                recording = child;
+                continue;
+            }
+        }
+        return (inner.back != 0).then_some(inner.back as This);
     }
-    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// An argument as a word.

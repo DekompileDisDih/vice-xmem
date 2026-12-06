@@ -158,6 +158,16 @@
   - `valhalla/play.sh` + `README.md`: Enabled verified defaults in `./valhalla/play.sh` with `~/.config/vice-xmem/local.env` auto-loading; documented `./valhalla/play.sh` vs upstream `./run.sh`.
 - **Live Result (Backed-up Bridge Save, 1080p, RT Performance, FSR Quality, no FG):**
   - `fps = 23.4–27.2 FPS` (`frame_ms = 36.75–42.73 ms`, `preparing_ms = 4.7–12.5 ms`, `gpu_wait_ms = 10.2–18.3 ms`, `draws = 3,897–6,190`), **0 dropped shaders**, **0 errors**.
+
+### 2026-12-06 — Upstream Ports (Rounds 1–5) + Pillar 4 (`VICTORY_PIPE_SUBMIT=1`, `635b9a2`)
+- **Changes:**
+  - Merged 121 upstream `VIctory-xmem` PRs + ported `larp-amd` & `ReVIctory` improvements (`VICTORY_DIRECT_ALIAS=1`, `VICTORY_TABLE_WRITES=1`, `VICTORY_NO_WATCHDOG=1`, `VICTORY_RECOMP=1` 78 native title CPU functions, AVX2 BCPack, AVX2+FMA DSP convolution, `OMSetSampleMaskX` with non-blocking `ready_async`, boat-mission `view_finish_fix`, FG `hudless.rs`, phone-call `DECODE_CONVERT_OPUS`/`CONVERT_PCM`).
+  - **Pillar 4 (`VICTORY_PIPE_SUBMIT=1`):** Added non-blocking `host::has_pending_unmaps` + `Ask::Unmaps` in `queue/behind.rs::Lane::step` so copy-queue `Job::Map`s waiting on pending GPU unmap fences yield to ready graphics/compute submissions instead of stalling `victory-submit`.
+- **Live Result (1080p, RT Performance, FSR Quality, no FG):**
+  - **`map_drain_ms`:** `32.25–36.63 ms` → **`0.00–1.08 ms`** (**-97%**, `am_stall` `1.0–1.13` → `0.00–0.07`, `pipe_defer = 6.7–37.4`).
+  - **`sender busy_ms`:** `68.88–70.75 ms` → **`36.19–48.40 ms`** (**-25 to -32 ms/frame**).
+  - **`gpu_wait_ms`:** `31.16–37.76 ms` → **`7.55–20.16 ms`**.
+  - **Real FPS:** Lighter scene **`31.95–34.69 FPS`** (`28.8–31.3 ms`); heavy city streaming (`5k–8.6k` draws) jumped **`13.3–18.4 FPS` → `16.0–22.6 FPS`** (`14.6 FPS` even at `10,826` draws). `0` errors, `0.0` unmet waits. Promoted `VICTORY_PIPE_SUBMIT=1` to default in `vice-xmem/play.sh`.
   - **Visuals:** 100% parity with `VICTORY_HW_BVH=0` (under-bridge shadows, colors, and lighting clean; remaining distant grey squares & water grey artifact confirmed identical under `VICTORY_HW_BVH=0`).
   - **Honest Note on `VICTORY_HW_BVH_PAYLOAD=1`:** Reached `30.5–31.4 FPS` when lifting the 13 GI shaders, but still produces moving dark shadows, color glows, and a camera-locked grey overlay (plus 3 dropped shaders) → kept off by default until offline GPU differential parity passes.
 
