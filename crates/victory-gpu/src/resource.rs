@@ -2366,8 +2366,12 @@ fn first_upload_allowance() -> u64 {
 /// Headroom kept under the texture line for those first uploads: the
 /// ordinary queue ([`room`]) stops this much earlier, so it does not spend
 /// the room before a slot that draws black (a face) gets its texture.
-/// `VICTORY_FACE_HEADROOM_MB` (default 256, 0 to 512); none while the
-/// allowance is off. Darner 150de10 `face_headroom_bytes`.
+/// `VICTORY_FACE_HEADROOM_MB` (0 to 512); none while the allowance is off.
+/// Darner 150de10 `face_headroom_bytes` keeps 256 by default, against its
+/// line of about 95 % of the budget. Here 0 by default: against xmem's line
+/// of 86 % the 256 MB made the card "full" where it never was (RX 9070 XT,
+/// no ray tracing: `no_room_passes` 275-401 against 0 in runs p01-p03, 47
+/// with 0 in run h-1), while no first upload was ever refused there.
 #[cfg(windows)]
 fn face_headroom() -> u64 {
     static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -2378,7 +2382,7 @@ fn face_headroom() -> u64 {
         std::env::var("VICTORY_FACE_HEADROOM_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+            .unwrap_or(0)
             .min(512)
     }) << 20
 }
