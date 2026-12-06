@@ -16,7 +16,7 @@
 
 #![allow(dead_code)] // Stage 2 infrastructure; live draw-path binding arrives in Stage 4.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 
 use std::sync::Mutex;
@@ -51,6 +51,27 @@ pub(crate) fn opaque_split() -> bool {
 pub(crate) fn filter_boxes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_FILTER_BOXES").is_some_and(|v| v == "1"))
+}
+
+/// Compact native DXR 1.1 BLASes asynchronously via
+/// `EmitRaytracingAccelerationStructurePostbuildInfo(COMPACTED_SIZE)` +
+/// `CopyRaytracingAccelerationStructure(COMPACT)` (`VICTORY_HW_BVH_COMPACT=1`,
+/// off by default). Shrinks static/mixed BLAS VRAM ~45-60% and reclaims old
+/// uncompacted slab slices safely after all live TLASes advance.
+pub(crate) fn compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_COMPACT").is_some_and(|v| v == "1"))
+}
+
+/// Enable safe epoch-tracked BLAS slab free-list reclamation + LRU eviction
+/// when `VICTORY_HW_BVH_VRAM_MB` is reached (`VICTORY_HW_BVH_RECLAIM=1`, off
+/// by default; automatically enabled by `VICTORY_HW_BVH_COMPACT=1`). Prevents
+/// slab leaks across map streaming and eliminates BLAS cache starvation.
+pub(crate) fn reclaim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        compact_on() || std::env::var_os("VICTORY_HW_BVH_RECLAIM").is_some_and(|v| v == "1")
+    })
 }
 
 /// Per-BLAS opacity classification used by `build_blas_direct` so all-opaque
@@ -865,6 +886,14 @@ pub(crate) struct HwBlas {
     /// `frame > born_frame` so out-of-order `VICTORY_THIN` lists never trace an
     /// unbuilt BLAS).
     pub(crate) born_frame: u64,
+    /// Slab index inside `HwBvhManager::blas_slabs` (`usize::MAX` if standalone).
+    pub(crate) slab_idx: usize,
+    /// Byte offset inside `blas_slabs[slab_idx]`.
+    pub(crate) slab_off: u64,
+    /// Allocated byte size inside `blas_slabs[slab_idx]`.
+    pub(crate) alloc_size: u64,
+    /// Whether this BLAS has already been compacted via `COMPACT`.
+    pub(crate) compacted: bool,
 }
 
 /// A native DXR 1.1 top-level acceleration structure for one frame.
@@ -884,6 +913,9 @@ pub(crate) struct HwTlas {
     /// Frame when `tlas_buffer` was freshly allocated or grown (cannot use fast-path
     /// reuse on this same frame under parallel `VICTORY_THIN` translation).
     pub(crate) born_frame: u64,
+    /// Last frame on which this TLAS was rebuilt (used to guarantee no live TLAS
+    /// references a recycled BLAS slab slice).
+    pub(crate) last_built_frame: u64,
 }
 
 const REMAP_TLAS_SLOTS: u32 = 8;
@@ -955,6 +987,31 @@ struct BlasSlab {
     gpu_va: u64,
     used: u64,
     size: u64,
+    /// Coalesced `(offset, size)` free ranges returned after GPU/TLAS retirement.
+    free_list: Vec<(u64, u64)>,
+}
+
+/// A freed BLAS slab slice waiting for GPU in-flight frames and all live TLASes
+/// to advance past `freed_frame` before being returned to `BlasSlab::free_list`.
+struct PendingBlasFree {
+    ready_frame: u64,
+    freed_frame: u64,
+    slab_idx: usize,
+    offset: u64,
+    size: u64,
+}
+
+/// Max BLAS post-build compacted-size queries per frame slot.
+const COMPACT_CAP: usize = 256;
+const COMPACT_BYTES: u64 = (COMPACT_CAP as u64) * 8;
+
+/// One slot of the 3-frame async DXR BLAS compaction readback ring.
+struct CompactSlot {
+    uav: ID3D12Resource,
+    readback: ID3D12Resource,
+    /// `(blas_addr, orig_va, orig_size)` matching indices `0..entries.len()` in `uav`/`readback`.
+    entries: Vec<(u64, u64, u64)>,
+    pending: bool,
 }
 
 /// Max missing `blas_addr_256` entries recorded per frame by `TLAS_EXTRACT_INSTANCES_DIRECT`.
@@ -1014,6 +1071,16 @@ pub(crate) struct HwBvhManager {
     blas_all_opaque: u32,
     blas_all_non_opaque: u32,
     blas_mixed: u32,
+    /// Last frame seen by `sync_frame_in_place` (used for safe epoch retirement).
+    last_frame: u64,
+    /// Delayed slab-slice frees waiting for GPU + live TLASes to advance.
+    pending_frees: VecDeque<PendingBlasFree>,
+    /// 3-frame async BLAS compaction post-build info ring (`VICTORY_HW_BVH_COMPACT=1`).
+    compact_ring: Option<[CompactSlot; 3]>,
+    /// Compaction & reclamation telemetry.
+    blas_compacted_count: u64,
+    blas_saved_bytes: u64,
+    blas_evicted_count: u64,
 }
 
 // SAFETY: D3D12 device and resource COM interfaces are free-threaded.
@@ -1060,6 +1127,12 @@ impl HwBvhManager {
             blas_all_opaque: 0,
             blas_all_non_opaque: 0,
             blas_mixed: 0,
+            last_frame: 0,
+            pending_frees: VecDeque::new(),
+            compact_ring: None,
+            blas_compacted_count: 0,
+            blas_saved_bytes: 0,
+            blas_evicted_count: 0,
         };
         // Pre-build the fallback empty TLAS synchronously on a one-shot direct
         // queue so `self.tlas` is 100% GPU-ready before any direct or async
@@ -1167,6 +1240,12 @@ impl HwBvhManager {
             blas_all_opaque: 0,
             blas_all_non_opaque: 0,
             blas_mixed: 0,
+            last_frame: 0,
+            pending_frees: VecDeque::new(),
+            compact_ring: None,
+            blas_compacted_count: 0,
+            blas_saved_bytes: 0,
+            blas_evicted_count: 0,
         })
     }
 
@@ -1207,10 +1286,121 @@ impl HwBvhManager {
         self.tlas.as_ref()
     }
 
+    /// Schedules a slab slice from a removed/replaced `HwBlas` for safe delayed reuse.
+    fn queue_blas_free(&mut self, slab_idx: usize, offset: u64, size: u64, frame: u64) {
+        if !reclaim_on() || slab_idx == usize::MAX || size == 0 {
+            return;
+        }
+        self.pending_frees.push_back(PendingBlasFree {
+            ready_frame: frame.saturating_add(16),
+            freed_frame: frame,
+            slab_idx,
+            offset,
+            size,
+        });
+    }
+
+    /// Prunes stale secondary TLASes idle for `> 120` frames and returns any
+    /// `pending_frees` whose GPU work and all live TLASes have safely advanced.
+    fn drain_pending_frees(&mut self, frame: u64) {
+        if !reclaim_on() {
+            return;
+        }
+        // Drop secondary TLASes that have not been rebuilt in > 120 frames so
+        // they cannot pin freed slab slices forever.
+        if self.tlases.len() > 1 {
+            let stale: Vec<u64> = self
+                .tlases
+                .iter()
+                .filter_map(|(&addr, t)| {
+                    (frame.saturating_sub(t.last_built_frame) > 120).then_some(addr)
+                })
+                .collect();
+            for addr in stale {
+                if let Some(old) = self.tlases.remove(&addr) {
+                    crate::host::retire_resource(old.tlas_buffer);
+                }
+            }
+        }
+        let oldest_live_tlas = self
+            .tlases
+            .values()
+            .map(|t| t.last_built_frame)
+            .min()
+            .unwrap_or(frame);
+        while let Some(front) = self.pending_frees.front() {
+            if frame < front.ready_frame || oldest_live_tlas <= front.freed_frame {
+                break;
+            }
+            let pf = self.pending_frees.pop_front().unwrap();
+            if let Some(slab) = self.blas_slabs.get_mut(pf.slab_idx) {
+                Self::slab_return(slab, pf.offset, pf.size);
+            }
+        }
+    }
+
+    /// Inserts `(offset, size)` into `slab.free_list`, coalescing adjacent ranges.
+    fn slab_return(slab: &mut BlasSlab, offset: u64, size: u64) {
+        let mut start = offset;
+        let mut end = offset + size;
+        let mut i = 0;
+        while i < slab.free_list.len() {
+            let (s, len) = slab.free_list[i];
+            let e = s + len;
+            if e == start || s == end {
+                start = start.min(s);
+                end = end.max(e);
+                slab.free_list.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if end == slab.used {
+            slab.used = start;
+        } else {
+            slab.free_list.push((start, end - start));
+        }
+    }
+
+    /// Evicts the oldest cached BLASes (`born_frame + 60 <= frame`) to reclaim
+    /// at least `target_bytes` into `pending_frees` when the VRAM cap is hit.
+    fn evict_lru_blases(&mut self, target_bytes: u64, frame: u64) -> u64 {
+        let mut candidates: Vec<(u64, u64, u64)> = self
+            .blases
+            .iter()
+            .filter_map(|(&addr, b)| {
+                (b.slab_idx != usize::MAX && frame.saturating_sub(b.born_frame) >= 60)
+                    .then_some((b.born_frame, addr, b.alloc_size))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        candidates.sort_unstable_by_key(|&(born, _, _)| born);
+        let mut freed = 0u64;
+        for (_, addr, _) in candidates {
+            if freed >= target_bytes {
+                break;
+            }
+            if let Some(old) = self.blases.remove(&addr) {
+                freed = freed.saturating_add(old.alloc_size);
+                self.blas_evicted_count += 1;
+                self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
+                crate::host::retire_resource(old.blas_buffer);
+                crate::host::retire_resource(old.prim_remap);
+            }
+        }
+        if freed > 0 {
+            self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
+        }
+        freed
+    }
+
     /// Evicts a single cached BLAS (called when `memory.rs` marks a packed structure gone).
     pub(crate) fn invalidate_blas(&mut self, blas_addr: u64) {
         self.ready_blases.remove(&blas_addr);
         if let Some(old) = self.blases.remove(&blas_addr) {
+            self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, self.last_frame);
             crate::host::retire_resource(old.blas_buffer);
             crate::host::retire_resource(old.prim_remap);
             self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1236,8 +1426,10 @@ impl HwBvhManager {
             })
             .collect();
         if !evicted.is_empty() {
+            let frame = self.last_frame;
             for addr in evicted {
                 if let Some(old) = self.blases.remove(&addr) {
+                    self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
                     crate::host::retire_resource(old.blas_buffer);
                     crate::host::retire_resource(old.prim_remap);
                 }
@@ -1434,6 +1626,10 @@ impl HwBvhManager {
                 generation,
                 src_len,
                 born_frame: 0,
+                slab_idx: usize::MAX,
+                slab_off: 0,
+                alloc_size: 0,
+                compacted: false,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1532,6 +1728,7 @@ impl HwBvhManager {
                 remap_slot: 0,
                 remap_va: 0,
                 born_frame: 0,
+                last_built_frame: 0,
             }) {
                 crate::host::retire_resource(old.tlas_buffer);
             }
@@ -1757,6 +1954,10 @@ impl HwBvhManager {
                 generation,
                 src_len,
                 born_frame: 0,
+                slab_idx: usize::MAX,
+                slab_off: 0,
+                alloc_size: 0,
+                compacted: false,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1981,6 +2182,7 @@ impl HwBvhManager {
                     remap_slot: 0,
                     remap_va: 0,
                     born_frame: 0,
+                    last_built_frame: 0,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -2164,9 +2366,13 @@ impl HwBvhManager {
                 },
             },
         ];
+        let mut blas_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+        if compact_on() {
+            blas_flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+        }
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            Flags: blas_flags,
             NumDescs: if split_opaque { 2 } else { 1 },
             DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
@@ -2180,7 +2386,7 @@ impl HwBvhManager {
                 .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
         }
         let result_size = align_up(prebuild.ResultDataMaxSizeInBytes.max(256), 256);
-        let (blas_buffer, blas_va) = self.alloc_blas_slice(result_size)?;
+        let (blas_buffer, blas_va, slab_idx, slab_off) = self.alloc_blas_slice(result_size, frame)?;
         host_list.keep(&blas_buffer);
 
         let scratch = Self::ensure_scratch(
@@ -2206,7 +2412,30 @@ impl HwBvhManager {
         uav_barrier(list, &blas_buffer);
         uav_barrier(list, &scratch.res);
 
-        self.blases.insert(
+        // Emit compacted-size postbuild info into this frame's compaction ring slot.
+        if compact_on() {
+            let slot = (frame % 3) as usize;
+            if let Some(ring) = self.ensure_compact_ring() {
+                let cslot = &mut ring[slot];
+                if cslot.entries.len() < COMPACT_CAP {
+                    let idx = cslot.entries.len() as u64;
+                    host_list.keep(&cslot.uav);
+                    // SAFETY: valid D3D12 buffer VA and postbuild info descriptor.
+                    unsafe {
+                        let dest_va = cslot.uav.GetGPUVirtualAddress() + idx * 8;
+                        let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                            DestBuffer: dest_va,
+                            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                        };
+                        let srcs = [blas_va];
+                        list.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &srcs);
+                    }
+                    cslot.entries.push((blas_addr, blas_va, result_size));
+                }
+            }
+        }
+
+        if let Some(old) = self.blases.insert(
             blas_addr,
             HwBlas {
                 blas_buffer,
@@ -2217,23 +2446,61 @@ impl HwBvhManager {
                 src_len,
                 generation,
                 born_frame: frame,
+                slab_idx,
+                slab_off,
+                alloc_size: result_size,
+                compacted: false,
             },
-        );
+        ) {
+            self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
+            crate::host::retire_resource(old.blas_buffer);
+            crate::host::retire_resource(old.prim_remap);
+        }
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
         Some(blas_va)
     }
 
     /// Sub-allocates a 256-byte aligned BLAS slice from shared 64 MiB VRAM slabs,
-    /// capped at `VICTORY_HW_BVH_VRAM_MB` (default `1024` MiB) so driving across
-    /// the map cannot overflow 16 GB VRAM.
-    fn alloc_blas_slice(&mut self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+    /// reusing reclaimed free-list slices when `VICTORY_HW_BVH_RECLAIM=1` (or
+    /// `VICTORY_HW_BVH_COMPACT=1`) and evicting oldest BLASes if `VICTORY_HW_BVH_VRAM_MB`
+    /// is reached.
+    fn alloc_blas_slice(
+        &mut self,
+        bytes: u64,
+        frame: u64,
+    ) -> Option<(ID3D12Resource, u64, usize, u64)> {
         let size = align_up(bytes.max(256), 256);
-        if let Some(slab) = self.blas_slabs.last_mut()
-            && slab.used + size <= slab.size
-        {
-            let va = slab.gpu_va + slab.used;
-            slab.used += size;
-            return Some((slab.res.clone(), va));
+        if reclaim_on() {
+            // Best-fit search across reclaimed free ranges to minimize fragmentation.
+            let mut best: Option<(usize, usize, u64)> = None;
+            for (si, slab) in self.blas_slabs.iter().enumerate() {
+                for (fi, &(_, flen)) in slab.free_list.iter().enumerate() {
+                    if flen >= size && best.is_none_or(|(_, _, blen)| flen < blen) {
+                        best = Some((si, fi, flen));
+                        if flen == size {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((si, fi, flen)) = best {
+                let slab = &mut self.blas_slabs[si];
+                let (off, _) = slab.free_list[fi];
+                if flen == size {
+                    slab.free_list.swap_remove(fi);
+                } else {
+                    slab.free_list[fi] = (off + size, flen - size);
+                }
+                return Some((slab.res.clone(), slab.gpu_va + off, si, off));
+            }
+        }
+        for (si, slab) in self.blas_slabs.iter_mut().enumerate().rev() {
+            if slab.used + size <= slab.size {
+                let off = slab.used;
+                let va = slab.gpu_va + off;
+                slab.used += size;
+                return Some((slab.res.clone(), va, si, off));
+            }
         }
         let max_bytes: u64 = {
             static CAP: OnceLock<u64> = OnceLock::new();
@@ -2248,6 +2515,13 @@ impl HwBvhManager {
         let used_total: u64 = self.blas_slabs.iter().map(|s| s.size).sum();
         let slab_size = BLAS_SLAB_BYTES.max(size.next_power_of_two());
         if used_total.saturating_add(slab_size) > max_bytes {
+            if reclaim_on() {
+                // Evict oldest BLASes into pending_frees; they become reusable
+                // once GPU + live TLASes advance past this frame.
+                let target = size.max(32 << 20);
+                let _ = self.evict_lru_blases(target, frame);
+                return None;
+            }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
@@ -2267,13 +2541,179 @@ impl HwBvhManager {
         )?;
         // SAFETY: valid D3D12 buffer VA.
         let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+        let si = self.blas_slabs.len();
         self.blas_slabs.push(BlasSlab {
             res: res.clone(),
             gpu_va,
             used: size,
             size: slab_size,
+            free_list: Vec::new(),
         });
-        Some((res, gpu_va))
+        Some((res, gpu_va, si, 0))
+    }
+
+    /// Ensures the 3-frame async BLAS compaction postbuild-info readback ring exists.
+    fn ensure_compact_ring(&mut self) -> Option<&mut [CompactSlot; 3]> {
+        if self.compact_ring.is_none() {
+            let mut slots = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let uav = make_default_uav_buffer(
+                    &self.device,
+                    COMPACT_BYTES,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    "victory: hw_bvh compact info uav",
+                )?;
+                let readback = make_cpu_buffer(
+                    &self.device,
+                    COMPACT_BYTES,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    "victory: hw_bvh compact info readback",
+                )?;
+                slots.push(CompactSlot {
+                    uav,
+                    readback,
+                    entries: Vec::new(),
+                    pending: false,
+                });
+            }
+            self.compact_ring = slots.try_into().ok();
+        }
+        self.compact_ring.as_mut()
+    }
+
+    /// Reads back compacted BLAS sizes from 3 frames ago and issues
+    /// `CopyRaytracingAccelerationStructure(COMPACT)` for each BLAS that saves
+    /// at least 4 KiB, queueing its old uncompacted slice for safe delayed reuse.
+    fn drain_compactions(
+        &mut self,
+        host_list: &crate::host::HostList,
+        list: &ID3D12GraphicsCommandList4,
+        slot: usize,
+        frame: u64,
+    ) {
+        if !compact_on() {
+            return;
+        }
+        let (pending, readback, entries) = {
+            let Some(ring) = self.compact_ring.as_mut() else {
+                return;
+            };
+            let cslot = &mut ring[slot];
+            let p = cslot.pending;
+            cslot.pending = false;
+            (p, cslot.readback.clone(), std::mem::take(&mut cslot.entries))
+        };
+        if !pending || entries.is_empty() {
+            return;
+        }
+        let mut sizes: Vec<u64> = Vec::with_capacity(entries.len());
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: entries.len() * 8,
+        };
+        // SAFETY: valid READBACK buffer mapped after 3-frame ring latency.
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            if readback.Map(0, Some(&range), Some(&mut ptr)).is_ok() {
+                let slice = std::slice::from_raw_parts(ptr.cast::<u64>(), entries.len());
+                sizes.extend_from_slice(slice);
+                let empty = D3D12_RANGE { Begin: 0, End: 0 };
+                readback.Unmap(0, Some(&empty));
+            }
+        }
+        let mut any_compacted = false;
+        for ((blas_addr, orig_va, orig_size), raw_compact) in entries.into_iter().zip(sizes) {
+            let compact_size = align_up(raw_compact.max(256), 256);
+            if raw_compact == 0 || compact_size + 4096 >= orig_size {
+                continue;
+            }
+            let Some(existing) = self.blases.get(&blas_addr) else {
+                continue;
+            };
+            if existing.gpu_va != orig_va || existing.compacted {
+                continue;
+            }
+            let old_buf = existing.blas_buffer.clone();
+            let old_slab_idx = existing.slab_idx;
+            let old_slab_off = existing.slab_off;
+            let Some((c_buf, c_va, c_slab_idx, c_slab_off)) =
+                self.alloc_blas_slice(compact_size, frame)
+            else {
+                break;
+            };
+            host_list.keep(&old_buf);
+            host_list.keep(&c_buf);
+            // SAFETY: both `c_va` and `orig_va` are valid BLAS allocations in
+            // `RAYTRACING_ACCELERATION_STRUCTURE` state; `orig_va` was built
+            // with `ALLOW_COMPACTION` 3+ frames ago.
+            unsafe {
+                list.CopyRaytracingAccelerationStructure(
+                    c_va,
+                    orig_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                );
+            }
+            uav_barrier(list, &c_buf);
+            if let Some(b) = self.blases.get_mut(&blas_addr) {
+                b.blas_buffer = c_buf;
+                b.gpu_va = c_va;
+                b.slab_idx = c_slab_idx;
+                b.slab_off = c_slab_off;
+                b.alloc_size = compact_size;
+                b.born_frame = frame;
+                b.compacted = true;
+            }
+            self.queue_blas_free(old_slab_idx, old_slab_off, orig_size, frame);
+            self.blas_compacted_count += 1;
+            self.blas_saved_bytes = self
+                .blas_saved_bytes
+                .saturating_add(orig_size.saturating_sub(compact_size));
+            any_compacted = true;
+        }
+        if any_compacted {
+            self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
+        }
+    }
+
+    /// Copies the current frame's emitted postbuild compacted-size info to its
+    /// readback buffer for consumption 3 frames later.
+    fn flush_compact_queries(
+        &mut self,
+        host_list: &crate::host::HostList,
+        list: &ID3D12GraphicsCommandList4,
+        slot: usize,
+    ) {
+        if !compact_on() {
+            return;
+        }
+        let Some(ring) = self.compact_ring.as_mut() else {
+            return;
+        };
+        let cslot = &mut ring[slot];
+        if cslot.entries.is_empty() {
+            return;
+        }
+        let bytes = (cslot.entries.len() as u64) * 8;
+        host_list.keep(&cslot.uav);
+        host_list.keep(&cslot.readback);
+        transition_barrier(
+            list,
+            &cslot.uav,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        // SAFETY: valid UAV -> READBACK buffer copy.
+        unsafe {
+            list.CopyBufferRegion(&cslot.readback, 0, &cslot.uav, 0, bytes);
+        }
+        transition_barrier(
+            list,
+            &cslot.uav,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        cslot.pending = true;
     }
 
     /// Ensures the 3-frame GPU-driven missing-BLAS discovery ring and zero buffer exist.
@@ -2487,6 +2927,7 @@ impl HwBvhManager {
                     remap_slot,
                     remap_va,
                     born_frame: frame,
+                    last_built_frame: frame,
                 },
             ) {
                 crate::host::retire_resource(old.tlas_buffer);
@@ -2496,6 +2937,7 @@ impl HwBvhManager {
         tlas.instance_count = inst_count;
         tlas.remap_slot = remap_slot;
         tlas.remap_va = remap_va;
+        tlas.last_built_frame = frame;
         let tlas_va = tlas.gpu_va;
         host_list.keep(&tlas.tlas_buffer);
 
@@ -2583,6 +3025,7 @@ impl HwBvhManager {
             remap_slot: 0,
             remap_va: 0,
             born_frame: 0,
+            last_built_frame: 0,
         });
         Some(gpu_va)
     }
@@ -3027,6 +3470,9 @@ pub(crate) fn sync_frame_in_place(
     let first_this_frame = mgr.miss_frame != frame;
     if first_this_frame {
         mgr.miss_frame = frame;
+        mgr.last_frame = frame;
+        mgr.drain_pending_frees(frame);
+        mgr.drain_compactions(host_list, &list4, slot, frame);
     }
     if mgr.live_tlas != Some((tlas_addr, inst_count, tlas_elem_offset)) {
         mgr.live_tlas = Some((tlas_addr, inst_count, tlas_elem_offset));
@@ -3132,6 +3578,9 @@ pub(crate) fn sync_frame_in_place(
             }
         }
     }
+    if first_this_frame {
+        mgr.flush_compact_queries(host_list, &list4, slot);
+    }
 
     // Step 3: Upload BLAS VA hash table, reset miss_uav counter to 0, build
     // native DXR 1.1 TLAS directly from unified memory, and copy miss_uav to
@@ -3205,6 +3654,15 @@ pub(crate) fn sync_frame_in_place(
             let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n == 0 || n % 120 == 0 {
                 let blas_mb: u64 = mgr.blas_slabs.iter().map(|s| s.size).sum::<u64>() / (1024 * 1024);
+                let live_blas_mb: u64 =
+                    mgr.blases.values().map(|b| b.alloc_size).sum::<u64>() / (1024 * 1024);
+                let free_slab_mb: u64 = mgr
+                    .blas_slabs
+                    .iter()
+                    .flat_map(|s| s.free_list.iter().map(|&(_, l)| l))
+                    .sum::<u64>()
+                    / (1024 * 1024);
+                let saved_mb = mgr.blas_saved_bytes / (1024 * 1024);
                 tracing::info!(
                     tlas_addr = format_args!("{tlas_addr:#x}"),
                     tlas_va = format_args!("{tlas_va:#x}"),
@@ -3213,6 +3671,12 @@ pub(crate) fn sync_frame_in_place(
                     tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
                     blas_mb,
+                    live_blas_mb,
+                    free_slab_mb,
+                    compacted = mgr.blas_compacted_count,
+                    saved_mb,
+                    evicted = mgr.blas_evicted_count,
+                    pending_frees = mgr.pending_frees.len(),
                     blas_opaque = mgr.blas_all_opaque,
                     blas_non_opaque = mgr.blas_all_non_opaque,
                     blas_mixed = mgr.blas_mixed,

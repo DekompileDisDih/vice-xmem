@@ -27,6 +27,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`AHEAD`]: of more than one).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// Bytes of a staging upload block (16 MiB instead of 64 MiB so streaming bursts
+/// don't hold 1+ GiB of half-empty staging buffers in VRAM).
+const STAGING_BLOCK: u64 = 16 << 20;
+/// Resting period (ms) for staging pieces after the recording list resets.
+/// Because a `StagingPiece` is dropped only after its upload command list has
+/// finished on the GPU, 500 ms is already a wide safety margin (vs 5000 ms for
+/// texture heaps).
+const STAGING_REST: u64 = 500;
 /// Blocks with nothing in them that are kept even under high VRAM pressure
 /// (overflow blocks are retired asynchronously via host::retire()).
 const SPARE: usize = 2;
@@ -240,10 +248,18 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Size in bytes of each block in this pool.
+    block_size: u64,
+    /// Resting period (ms) before a returned piece can be reused.
+    rest_ms: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
+        Self::sized(most, BLOCK, REST)
+    }
+
+    const fn sized(most: usize, block_size: u64, rest_ms: u64) -> Pool<B> {
         Pool {
             blocks: Vec::new(),
             resting: VecDeque::new(),
@@ -251,6 +267,8 @@ impl<B: Clone> Pool<B> {
             spare: 0,
             most,
             retry_growth_at: 0,
+            block_size,
+            rest_ms,
         }
     }
 
@@ -294,7 +312,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
+        if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
             return None;
         }
         dropped.extend(self.rested(now));
@@ -353,7 +371,7 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .flatten()
-                .filter(|b| b.free.whole(BLOCK))
+                .filter(|b| b.free.whole(self.block_size))
                 .count();
             if empty < ripe.ahead
                 && let Some(memory) = self.grow(now, &mut make)
@@ -403,7 +421,7 @@ impl<B: Clone> Pool<B> {
         };
         self.blocks[i] = Some(Block {
             memory,
-            free: Ranges::new(BLOCK),
+            free: Ranges::new(self.block_size),
             used_to: 0,
             made,
             since: crate::host::now_ms(),
@@ -419,7 +437,7 @@ impl<B: Clone> Pool<B> {
             block.out = block.out.saturating_sub(piece.len);
         }
         self.resting_bytes += piece.len;
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + self.rest_ms, piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -440,7 +458,7 @@ impl<B: Clone> Pool<B> {
             self.resting_bytes = self.resting_bytes.saturating_sub(piece.len);
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(self.block_size);
             }
         }
         let mut dropped = Vec::new();
@@ -450,7 +468,7 @@ impl<B: Clone> Pool<B> {
             self.spare = most;
             let mut spare = 0;
             for block in &mut self.blocks {
-                if let Some(b) = block.as_mut().filter(|b| b.free.whole(BLOCK)) {
+                if let Some(b) = block.as_mut().filter(|b| b.free.whole(self.block_size)) {
                     b.draining = false;
                     b.leaving = 0;
                     spare += 1;
@@ -477,7 +495,8 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> =
+    Mutex::new(Pool::sized(STAGING_KEPT, STAGING_BLOCK, STAGING_REST));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -584,7 +603,7 @@ pub(crate) fn staged() -> u64 {
 pub(crate) fn memory() -> [u64; 2] {
     [
         lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20),
-        lock(&STAGING).blocks() as u64 * (BLOCK >> 20),
+        lock(&STAGING).blocks() as u64 * (STAGING_BLOCK >> 20),
     ]
 }
 
@@ -608,7 +627,7 @@ pub(crate) fn staging(
     let bytes = bytes.next_multiple_of(512);
     let mut dropped = Vec::new();
     let taken = lock(&STAGING).take_piece(bytes, 512, now(), Ripe::ALL, true, &mut dropped, || {
-        let (buffer, data) = host.texture_staging(BLOCK)?;
+        let (buffer, data) = host.texture_staging(STAGING_BLOCK)?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     });
