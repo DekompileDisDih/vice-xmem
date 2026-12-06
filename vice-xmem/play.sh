@@ -61,16 +61,21 @@ if [ ! -f "$WINEPREFIX/system.reg" ]; then
 fi
 # vkd3d-proton and DXVK's dxgi in the prefix, Microsoft's shader compiler beside the program.
 S="$WINEPREFIX/drive_c/windows/system32"
-mkdir -p "$H/bin"
-if [ "$RUNTIME" != "$H" ] && ! cmp -s "$RUNTIME/bin/victory.exe" "$H/bin/victory.exe"; then
-  cp "$RUNTIME/bin/victory.exe" "$H/bin/victory.exe.tmp" && mv "$H/bin/victory.exe.tmp" "$H/bin/victory.exe" || exit 1
+BIN="$H/bin"
+if [ "$RUNTIME" != "$H" ]; then
+  # A bundled build must not overwrite a user's locally built executable.
+  BIN="$H/appimage-bin"
+fi
+mkdir -p "$BIN"
+if [ "$RUNTIME" != "$H" ] && ! cmp -s "$RUNTIME/bin/victory.exe" "$BIN/victory.exe"; then
+  cp "$RUNTIME/bin/victory.exe" "$BIN/victory.exe.tmp" && mv "$BIN/victory.exe.tmp" "$BIN/victory.exe" || exit 1
 fi
 for f in d3d12.dll d3d12core.dll; do cmp -s "$RUNTIME/drivers/vkd3d/$f" "$S/$f" || cp "$RUNTIME/drivers/vkd3d/$f" "$S/$f"; done
 for f in dxgi.dll d3dcompiler_47.dll dxil.dll; do
   [ -f "$H/dlls/$f" ] || { echo "$H/dlls/$f is missing (README: Third-party DLLs)"; exit 1; }
 done
 cmp -s "$H/dlls/dxgi.dll" "$S/dxgi.dll" || cp "$H/dlls/dxgi.dll" "$S/dxgi.dll"
-for f in d3dcompiler_47.dll dxil.dll; do cmp -s "$H/dlls/$f" "$H/bin/$f" || cp "$H/dlls/$f" "$H/bin/$f"; done
+for f in d3dcompiler_47.dll dxil.dll; do cmp -s "$H/dlls/$f" "$BIN/$f" || cp "$H/dlls/$f" "$BIN/$f"; done
 
 # The runtime: paths, picture, input.
 export VICTORY_GAME_DIR="$(win "$GAME")" VICTORY_CACHE_DIR="$(win "$H/data/cache")"
@@ -139,15 +144,15 @@ esac
 [ -n "${VICTORY_RECORD:-}" ] && [[ "$VICTORY_RECORD" = /* ]] && { mkdir -p "$VICTORY_RECORD"; export VICTORY_RECORD="$(win "$VICTORY_RECORD")"; }
 
 if [ "${1:-}" = shaders ]; then
-  cd "$H/bin"
-  "$WINE_BIN" "$H/bin/victory.exe" shaders "$(win "$GAME/${SHADERS:-shaders.rpf}")" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g'
+  cd "$BIN"
+  "$WINE_BIN" "$BIN/victory.exe" shaders "$(win "$GAME/${SHADERS:-shaders.rpf}")" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g'
   rc=${PIPESTATUS[0]}; "$WINESERVER_BIN" -k 2>/dev/null; exit $rc
 fi
-EXE="${EXE:-$H/bin/victory.exe}"
+EXE="${EXE:-$BIN/victory.exe}"
 run=("$WINE_BIN" "$EXE" run "$(win "$GAME/${GAME_EXE:-game.exe}")" --execute --console "${CONSOLE:-series-x}")
 [ -n "${SECS:-}" ] && run=(timeout "$SECS" "${run[@]}")
 LOG="${LOG:-$H/logs/play.log}"
-cd "$H/bin"
+cd "$BIN"
 "${run[@]}" 2>&1 | sed -u 's/\x1b\[[0-9;]*m//g' > "$LOG"
 rc=${PIPESTATUS[0]}
 # Nothing of the game is left running.

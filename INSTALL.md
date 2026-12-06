@@ -117,6 +117,8 @@ into the window to capture the mouse, Esc or P frees it. F3 shows or hides the s
 
 ## Troubleshooting
 
+For a wider camera view on a Series X profile, enable **Graphics → Native ultrawide** in the launcher. For a shell launch, use `VICTORY_ULTRAWIDE=1 XOUT=3440x1440 ./vice-xmem/play.sh`. Supported sizes are 2560×1080, 3440×1440, 3840×1600, 5120×1440 and 5120×2160. The launcher uses a standard output with pillarboxing on an ultrawide monitor by default. Native ultrawide uses its own HUD layout and pause-map cursor patches. Narrower Bink movies and the opening loading screens are centered with blurred sides. Set `VICTORY_ULTRAWIDE_MEDIA=0` to disable that treatment.
+
 | Symptom | Cause, fix |
 |---|---|
 | "unified memory is not there" at start | resizable BAR is off, or the card is not AMD |

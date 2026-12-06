@@ -9167,7 +9167,7 @@ impl Host {
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, None, frame, None)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -9178,6 +9178,7 @@ impl Host {
         state: u32,
         overlay: Option<(&ID3D12Resource, u32)>,
         frame: u64,
+        media: Option<(u32, u32)>,
     ) -> Option<bool> {
         retire_frame_prelude_alloc(self);
         // SAFETY: a live resource.
@@ -9228,7 +9229,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, media);
                 }
             }
         }
@@ -9236,17 +9237,20 @@ impl Host {
         // is drawn into it (by the scaler, or the composer with an interface
         // plane); else the swap chain is the frame's size. Frame generation
         // is told where the frame is and leaves the bars alone.
-        let fitted = crate::pillarbox::enabled()
+        let blur = media.filter(|&media| planes.is_none() && crate::pillarbox::narrower_media((width, height), media));
+        let fitted = (crate::pillarbox::enabled() || blur.is_some())
             .then(|| crate::pillarbox::formats(&desc, format))
             .flatten()
             .and_then(|formats| {
                 let mut rect = RECT::default();
                 // SAFETY: the window we present to; `rect` is ours.
-                unsafe { GetClientRect(p.hwnd, &mut rect) }.ok()?;
-                let client = (rect.right - rect.left, rect.bottom - rect.top);
-                let client = (u32::try_from(client.0).ok()?, u32::try_from(client.1).ok()?);
-                (client.0 > 0 && client.1 > 0 && client != (width, height))
-                    .then_some((client, formats))
+                let client = if crate::pillarbox::enabled() && unsafe { GetClientRect(p.hwnd, &mut rect) }.is_ok() {
+                    ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
+                } else {
+                    (width, height)
+                };
+                let client = if client.0 == 0 || client.1 == 0 { (width, height) } else { client };
+                (blur.is_some() || client != (width, height)).then_some((client, formats))
             });
         if fitted.is_some() && p.scaler.is_none() {
             match crate::pillarbox::Scaler::new(self) {
@@ -9258,9 +9262,10 @@ impl Host {
             }
         }
         let fitted = fitted.filter(|_| p.scaler.is_some());
+        let blur = blur.filter(|_| fitted.is_some());
         let (back_width, back_height) = fitted.map_or((width, height), |(client, _)| client);
         // Where the frame goes in the back buffer: (left, top, width, height).
-        let frame_rect = crate::pillarbox::fit((width, height), (back_width, back_height));
+        let frame_rect = crate::pillarbox::fit(blur.unwrap_or((width, height)), (back_width, back_height));
         let frame_rect_arr = [frame_rect.0, frame_rect.1, frame_rect.2, frame_rect.3];
         if (p.width, p.height, p.format) != (back_width, back_height, format) {
             if let Some(fg) = &mut p.framegen {
@@ -9318,7 +9323,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, None, frame, media);
                 }
             }
         }
@@ -9361,6 +9366,7 @@ impl Host {
             copy.keep(texture);
             if p.direct.is_some() {
                 if let Some(i) = slot
+                    && blur.is_none()
                     && format == DXGI_FORMAT_R8G8B8A8_UNORM
                     && let Some(shown) = self.present_direct(
                         p,
@@ -9384,7 +9390,7 @@ impl Host {
                 None => &p.copy,
             };
             let list = &copy.list;
-            let generated = p.framegen.as_mut().is_some_and(|fg| {
+            let generated = blur.is_none() && p.framegen.as_mut().is_some_and(|fg| {
                 fg.prepare(
                     &p.swap_chain,
                     &self.device,
@@ -9454,7 +9460,7 @@ impl Host {
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, None, frame, media);
                     }
                     static ONCE: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -9513,9 +9519,10 @@ impl Host {
                     slot.map_or(0, |i| i + 1),
                     list,
                     (texture, view),
-                    (width, height),
+                    frame_rect,
                     (&back, target),
                     (back_width, back_height),
+                    blur.is_some(),
                 );
                 if let Err(err) = recorded {
                     // The list is half recorded: dropped, and the next
@@ -9536,8 +9543,9 @@ impl Host {
                         height,
                         window_width = back_width,
                         window_height = back_height,
-                        at = ?crate::pillarbox::fit((width, height), (back_width, back_height)),
-                        "the frame is drawn with black bars around it"
+                        at = ?frame_rect,
+                        blurred_sides = blur.is_some(),
+                        "the frame is fitted to its aspect"
                     );
                 }
                 let mut post = Vec::with_capacity(2);
@@ -9663,15 +9671,10 @@ impl Host {
             // motion in this list, before the present inserts its frames.
             #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
-                Some(fg) => fg.prepare(
-                    &p.swap_chain,
-                    &self.device,
-                    copy,
-                    [width, height],
-                    [0, 0, width, height],
-                    frame,
+                Some(fg) if blur.is_none() => fg.prepare(
+                    &p.swap_chain, &self.device, copy, [width, height], frame_rect_arr, frame,
                 ),
-                None => false,
+                _ => false,
             };
             #[cfg(not(feature = "diagnostics"))]
             let generated = false;

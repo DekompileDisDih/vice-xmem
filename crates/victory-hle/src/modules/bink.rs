@@ -138,14 +138,25 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         }
         mode
     });
-    wrap_with(mode, dll, name, address)
+    #[cfg(windows)]
+    let track = victory_gpu::ultrawide_media_enabled();
+    #[cfg(not(windows))]
+    let track = false;
+    wrap_tracked(mode, dll, name, address, track)
 }
 
+#[cfg(test)]
 fn wrap_with(mode: Mode, dll: &str, name: &str, address: usize) -> usize {
+    wrap_tracked(mode, dll, name, address, false)
+}
+
+fn wrap_tracked(mode: Mode, dll: &str, name: &str, address: usize, track: bool) -> usize {
     let is_bink = dll
         .get(..4)
         .is_some_and(|start| start.eq_ignore_ascii_case("bink"));
-    if mode == Mode::Off || !is_bink || address == 0 {
+    if !is_bink || address == 0
+        || mode == Mode::Off && !(track && matches!(name, "BinkNextFrame" | "BinkClose"))
+    {
         return address;
     }
     let Some(i) = NAMES.iter().position(|&n| n == name) else {
@@ -178,7 +189,7 @@ fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
-    if movie.is_null() {
+    if movie.is_null() || MODE.load(Ordering::Relaxed) == Mode::Off as u8 {
         return false;
     }
     let mut movies = movies();
@@ -219,6 +230,8 @@ fn skipped(movie: *mut Movie) -> bool {
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    #[cfg(windows)]
+    victory_gpu::forget_movie_aspect(movie as usize);
     if let Some(movies) = movies().as_mut() {
         movies.remove(&(movie as usize));
     }
@@ -247,7 +260,18 @@ wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
 wrapper!(do_frame_async_multi, 5, 1);
 wrapper!(do_frame_async_wait, 6, 1);
-wrapper!(next_frame, 7, 0);
+extern "system" fn next_frame(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    if skipped(movie) {
+        return 0;
+    }
+    #[cfg(windows)]
+    if victory_gpu::ultrawide_media_enabled() && !movie.is_null() {
+        // SAFETY: BinkNextFrame receives the live movie handle from the title.
+        let (width, height) = unsafe { ((*movie).width, (*movie).height) };
+        victory_gpu::note_movie_aspect(movie as usize, width, height);
+    }
+    forward(7, movie, a, b, c)
+}
 wrapper!(goto, 8, 0);
 
 /// Resolves through `inner`, binding the title's Bink exports to the

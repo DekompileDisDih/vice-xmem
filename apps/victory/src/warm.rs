@@ -464,6 +464,9 @@ fn checkpoint_worker_within(
     let mut last = Instant::now();
     // Whether the worker has named a pipeline: until then it is starting.
     let mut heard = false;
+    // Only an explicitly named, unfinished pipeline can be blamed for a
+    // worker crash. Device initialization happens before the first `at`.
+    let mut active = false;
     let mut status = None;
     loop {
         let mut available = 0u32;
@@ -492,6 +495,7 @@ fn checkpoint_worker_within(
                         Some("at") => {
                             last = Instant::now();
                             heard = true;
+                            active = true;
                         }
                         Some("made") => {
                             if let (Some(index), Some(ms), Some(valid)) = (
@@ -503,6 +507,7 @@ fn checkpoint_worker_within(
                                 made += 1;
                                 last = Instant::now();
                                 heard = true;
+                                active = false;
                             }
                         }
                         _ => (),
@@ -513,6 +518,10 @@ fn checkpoint_worker_within(
         } else if let Some(exit) = status {
             // Checked for buffered reports again *after* observing exit.
             let exit: std::process::ExitStatus = exit;
+            anyhow::ensure!(
+                exit.success() || active,
+                "warm worker exited before starting a pipeline ({exit}); check warm-crashes.log"
+            );
             return Ok((!exit.success()).then(|| (made, exit.to_string())));
         } else if let Some(exit) = worker.try_wait()? {
             status = Some(exit);
@@ -527,9 +536,9 @@ fn checkpoint_worker_within(
                 worker.kill().context("stopping unresponsive warm worker")?;
             }
             anyhow::ensure!(
-                heard,
-                "a warm worker did not start in {} s",
-                starting.as_secs()
+                active,
+                "a warm worker did not start a pipeline in {} s",
+                if heard { longest } else { starting }.as_secs()
             );
             return Ok(Some((
                 made,
@@ -662,8 +671,11 @@ mod tests {
             &[7, 8, 9],
             1,
             |rest| match rest {
-                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
-                [8, 9] => fake_child("exit /b 7", Stdio::piped()),
+                [7, 8, 9] => fake_child(
+                    "echo at 7&echo made 7 3.5 1&echo at 8&exit /b 7",
+                    Stdio::piped(),
+                ),
+                [8, 9] => fake_child("echo at 8&exit /b 7", Stdio::piped()),
                 [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
@@ -676,5 +688,18 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn worker_crash_before_first_pipeline_does_not_blacklist_it() {
+        let error = run_batches(
+            &[7, 8],
+            1,
+            |_| fake_child("exit /b -1073741819", Stdio::piped()),
+            |_, _, _| panic!("unexpected completion"),
+            |_, _| panic!("startup failure must not blacklist a pipeline"),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("before starting a pipeline"));
     }
 }

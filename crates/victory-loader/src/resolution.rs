@@ -47,6 +47,7 @@
 use crate::frame_rate::Patched;
 
 mod ui_plane;
+mod ultrawide;
 #[cfg(any(windows, test))]
 mod viewbox;
 
@@ -58,6 +59,30 @@ pub(crate) const MODES: [(u32, u32); 5] = [
     (2560, 1440),
     (3840, 2160),
 ];
+
+const ULTRAWIDE_MODES: [(u32, u32); 5] = [
+    (2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440), (5120, 2160),
+];
+
+/// VICTORY_ULTRAWIDE=1 enables the Series X native ultrawide profile (default off).
+pub fn asked_ultrawide_output() -> anyhow::Result<Option<(u32, u32)>> {
+    if std::env::var_os("VICTORY_ULTRAWIDE").is_none_or(|v| v != "1") {
+        return Ok(None);
+    }
+    let spec = std::env::var("VICTORY_OUTPUT").unwrap_or_default();
+    if parse_output(&spec).is_some() {
+        return Ok(None);
+    }
+    parse_ultrawide_output(&spec).map(Some).ok_or_else(|| {
+        anyhow::anyhow!("VICTORY_ULTRAWIDE=1 requires a supported output size: 2560x1080, 3440x1440, 3840x1600, 5120x1440 or 5120x2160")
+    })
+}
+
+fn parse_ultrawide_output(spec: &str) -> Option<(u32, u32)> {
+    let (w, h) = spec.trim().split_once(['x', 'X'])?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ULTRAWIDE_MODES.contains(&size).then_some(size)
+}
 
 /// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
 /// (said why).
@@ -257,6 +282,34 @@ pub fn prepare_output(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyho
             .with_context(|| format!("Incomplete patch site for {}", site.what))?;
         anyhow::ensure!(bytes == site.bytes, "Unexpected bytes for {}", site.what);
         bytes[..code.len()].copy_from_slice(&code);
+    }
+    Ok(())
+}
+
+/// Verify the complete mode, camera, HUD, and input profile before patching.
+pub fn prepare_ultrawide(image: &mut crate::PreparedImage, w: u32, h: u32) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    anyhow::ensure!(ULTRAWIDE_MODES.contains(&(w, h)), "Unsupported ultrawide size {w}x{h}");
+    let mut patches = output_patches(w, h, None, None);
+    // Allow for three scanout buffers plus spare pages, as ReVIctory does
+    // for the larger modes. Keep the stock pool for smaller wide modes.
+    if 3 * plane_bytes(w, h) + (4 << 20) > 64 << 20 {
+        patches.push((&POOL_SIZE, pool_size_code(160 << 20), "160 MiB".into()));
+    }
+    patches.extend(ultrawide::patches(w, h));
+    let mut writes = Vec::with_capacity(patches.len());
+    for (site, code, _) in patches {
+        let start = image.info.rva_to_file_offset(site.at as u32)
+            .with_context(|| format!("Missing ultrawide patch site for {}", site.what))? as usize;
+        anyhow::ensure!(
+            code.len() <= site.bytes.len()
+                && image.bytes.get(start..start + site.bytes.len()) == Some(site.bytes),
+            "Unexpected bytes for ultrawide patch: {}", site.what
+        );
+        writes.push((start, code));
+    }
+    for (start, code) in writes {
+        image.bytes[start..start + code.len()].copy_from_slice(&code);
     }
     Ok(())
 }
@@ -538,10 +591,11 @@ pub(crate) unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, ultrawide_prepared: bool) {
     let mut asked = Vec::new();
-    let plane = asked_ui_plane();
-    if let Some((w, h)) = asked_output() {
+    let plane = if ultrawide_prepared { None } else { asked_ui_plane() };
+    let output = if ultrawide_prepared { None } else { asked_output() };
+    if let Some((w, h)) = output {
         let split = split_output(w, h, plane).filter(|_| unsafe {
             [&OUTPUT, &POOL_CHECK, &POOL_SIZE]
                 .iter()

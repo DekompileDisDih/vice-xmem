@@ -160,3 +160,13 @@
   - `fps = 23.4–27.2 FPS` (`frame_ms = 36.75–42.73 ms`, `preparing_ms = 4.7–12.5 ms`, `gpu_wait_ms = 10.2–18.3 ms`, `draws = 3,897–6,190`), **0 dropped shaders**, **0 errors**.
   - **Visuals:** 100% parity with `VICTORY_HW_BVH=0` (under-bridge shadows, colors, and lighting clean; remaining distant grey squares & water grey artifact confirmed identical under `VICTORY_HW_BVH=0`).
   - **Honest Note on `VICTORY_HW_BVH_PAYLOAD=1`:** Reached `30.5–31.4 FPS` when lifting the 13 GI shaders, but still produces moving dark shadows, color glows, and a camera-locked grey overlay (plus 3 dropped shaders) → kept off by default until offline GPU differential parity passes.
+
+### 2026-12-05 — Native ultrawide startup media smoke test
+
+Staged release on RX 9060 XT under Proton-CachyOS. The 3440×1440 presenter logged a 2560×1440 center rectangle at x=440 with blurred sides. FSR 4.1.2 created its 3440×1440 output at Quality with frame generation disabled. The run covered startup, logged the same six shader translation warnings seen in previous runs, and reported no device removal before the deliberate timeout. This was a display smoke test without a gameplay performance comparison. The aspect and Bink tests ran under Proton, including compilation of the blur shader.
+
+### 2026-12-05 — Gaussian side blur and ultrawide startup failure
+
+The Gaussian presenter compiled in release and passed all seven presenter tests under Proton, including shader compilation. At 3440×1440, the earlier blur build and the Gaussian build both reproduced the title watchdog abort at `+0x2215c35` before the first frame. The user’s release log showed the same failure with FSR 4.1.2 at a 0.5882 render scale and ML frame generation. The main title thread was waiting for startup while the window thread was in its message pump, and the GPU submission lane was idle. The hang persisted with explicit paint validation, with PC mouse capture disabled, and in windowed mode. The paint change was removed. A 2560×1440 run reached gameplay and exited cleanly. No gameplay comparison was made for the Gaussian build.
+
+A screenshot capture from the 16:9 reference run remained stuck in XWayland after that run closed. After terminating the capture, the installed release presented frames at 2560×1440 with frame generation disabled. It also presented at 3440×1440 with FSR 4.1.2, scale 0.5882 and ML frame generation enabled. The 3440×1440 run logged a 2560×1440 center rectangle with blurred sides. No window-handling change was needed.

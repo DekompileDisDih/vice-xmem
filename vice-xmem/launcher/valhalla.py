@@ -125,6 +125,7 @@ def game_executable(game_dir: Path) -> Path | None:
     return next((game_dir / name for name in GAME_EXE_NAMES if (game_dir / name).is_file()), None)
 
 RESOLUTIONS = ["1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"]
+ULTRAWIDE_RESOLUTIONS = ("2560x1080", "3440x1440", "3840x1600", "5120x1440", "5120x2160")
 # Name, render scale (of the output) for AMD FSR.
 FSR_QUALITY = [
     ("Native AA", 1.0),
@@ -143,6 +144,7 @@ FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), 
 class Settings:
     resolution: str = "auto"
     fullscreen: bool = True
+    ultrawide: bool = False
     upscaler: str = "fsr"  # FSR 4 Quality
     fsr_quality: str = "Quality"
     fsr4: bool = False  # not offered under xmem
@@ -234,11 +236,18 @@ def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refre
         ultrawide = monitor_height > 0 and monitor_width / monitor_height > 16 / 9 + 0.02
     except (ValueError, TypeError):
         ultrawide = False
+    output = monitor_resolution if s.resolution == "auto" else s.resolution
+    native_ultrawide = s.ultrawide and s.console == "series-x" and output in ULTRAWIDE_RESOLUTIONS
+    if not native_ultrawide and (output in ULTRAWIDE_RESOLUTIONS or (s.resolution == "auto" and ultrawide)):
+        height = int(output.split("x")[1])
+        output = min(("1280x720", "1920x1080", "2560x1440", "3840x2160"),
+                     key=lambda mode: abs(int(mode.split("x")[1]) - height))
     env: dict[str, str] = {
         "LOG": str(LOG_FILE),
-        "XOUT": monitor_resolution if s.resolution == "auto" else s.resolution,
+        "XOUT": output,
         "VICTORY_FULLSCREEN": "1" if s.fullscreen else "0",
-        "VICTORY_PILLARBOX": "1" if s.fullscreen and ultrawide else "0",
+        "VICTORY_ULTRAWIDE": "1" if native_ultrawide else "0",
+        "VICTORY_PILLARBOX": "1" if s.fullscreen and (ultrawide or native_ultrawide) and output != monitor_resolution else "0",
         "FSR": "1" if s.upscaler == "fsr" else "0",
         "FG": s.frame_generation_mode if s.upscaler == "fsr" and s.frame_generation else "0",
         "VICTORY_FRAME_INTERVAL_MS": (f"{1000 / monitor_refresh:.3f}" if s.frame_cap == "auto" and math.isfinite(monitor_refresh) and monitor_refresh > 0
@@ -906,9 +915,11 @@ def run_window() -> int:
             rows = group(v, "Display")
             self.fullscreen = Toggle()
             rows.add("Borderless fullscreen", "Fill the primary monitor without window borders.", self.fullscreen)
+            self.ultrawide = Toggle()
+            rows.add("Native ultrawide", "Experimental wider camera view on supported Series X outputs.", self.ultrawide)
             self.resolution = QComboBox()
             self.resolution.addItem("Match primary monitor", "auto")
-            for resolution in RESOLUTIONS:
+            for resolution in (*RESOLUTIONS, *ULTRAWIDE_RESOLUTIONS):
                 self.resolution.addItem(resolution, resolution)
             rows.add("Output resolution", "The size the game renders its frame for.", self.resolution)
             self.frame_cap = QComboBox()
@@ -1082,7 +1093,7 @@ def run_window() -> int:
 
         # Settings <-> widgets.
         def toggles(self) -> list:
-            return [self.fullscreen, self.fsr4, self.reflections_hold, self.ray_tracing, self.safe_mode,
+            return [self.fullscreen, self.ultrawide, self.fsr4, self.reflections_hold, self.ray_tracing, self.safe_mode,
                     self.low_memory, self.stats_overlay, self.skip_intro, self.f4_capture, self.hw_log,
                     self.mouse_keyboard, self.mouse_invert_y]
 
@@ -1102,6 +1113,7 @@ def run_window() -> int:
                 self.resolution.addItem(s.resolution, s.resolution)
             self.resolution.setCurrentIndex(self.resolution.findData(s.resolution))
             self.fullscreen.setChecked(s.fullscreen)
+            self.ultrawide.setChecked(s.ultrawide)
             self.frame_cap.setCurrentIndex(max(0, self.frame_cap.findData(s.frame_cap)))
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
@@ -1128,6 +1140,7 @@ def run_window() -> int:
             s = self.s
             s.resolution = self.resolution.currentData()
             s.fullscreen = self.fullscreen.isChecked()
+            s.ultrawide = self.ultrawide.isChecked()
             s.frame_cap = self.frame_cap.currentData()
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
@@ -1774,6 +1787,10 @@ def selftest() -> int:
     assert env["VICTORY_FULLSCREEN"] == "1"
     assert launch_env(Settings(fullscreen=False))["VICTORY_FULLSCREEN"] == "0"
     assert launch_env(Settings(), "3440x1440")["VICTORY_PILLARBOX"] == "1"
+    assert launch_env(Settings(), "3440x1440")["XOUT"] == "2560x1440"
+    wide = launch_env(Settings(ultrawide=True), "3440x1440")
+    assert (wide["XOUT"], wide["VICTORY_ULTRAWIDE"], wide["VICTORY_PILLARBOX"]) == ("3440x1440", "1", "0")
+    assert launch_env(Settings(ultrawide=True, console="series-s"), "3440x1440")["VICTORY_ULTRAWIDE"] == "0"
     assert launch_env(Settings(fullscreen=False), "3440x1440")["VICTORY_PILLARBOX"] == "0"
     assert launch_env(Settings(), "1920x1080")["VICTORY_PILLARBOX"] == "0"
     assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["FG"] == "0"
