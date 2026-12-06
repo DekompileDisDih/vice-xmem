@@ -65,13 +65,14 @@ float4 ps_blur(V v) : SV_Target {
 }
 "#;
 
-/// Native ultrawide protects the aspect of startup screens and Bink movies.
-/// VICTORY_ULTRAWIDE_MEDIA=0 disables this treatment within the opt-in mode.
+/// Opt-in 16:9 pillarbox blur for fullscreen Bink movies under native ultrawide
+/// (`VICTORY_ULTRAWIDE_MEDIA=1`, off by default — matches ReVIctory's stable
+/// native 21:9 presentation without mid-game 16:9/21:9 aspect-ratio flickering).
 pub fn ultrawide_media_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("VICTORY_ULTRAWIDE").is_some_and(|v| v == "1")
-            && std::env::var_os("VICTORY_ULTRAWIDE_MEDIA").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_ULTRAWIDE_MEDIA").is_some_and(|v| v == "1")
     })
 }
 
