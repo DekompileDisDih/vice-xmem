@@ -796,6 +796,7 @@ fn log_memory() {
         small_whole = crate::resource::SMALL_COUNTS[3].load(Relaxed),
         small_waiting = crate::resource::small_waiting(),
         small_why = ?crate::resource::SMALL_WHY.each_ref().map(|n| n.load(Relaxed)),
+        unordered_now = crate::resource::UNORDERED_NOW.load(Relaxed),
         bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
         bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"

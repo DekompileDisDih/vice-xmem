@@ -2028,6 +2028,47 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap, instead of on its first use: one the host writes
+/// through unordered access alone (no target or depth flag) whose console
+/// layout takes at most `VICTORY_UNORDERED_NOW_KB` (1024 by default; 0:
+/// none, as before).
+///
+/// A host copy is made when a list names its texture. A texture written
+/// through unordered access may never be named: the title's programs can
+/// take both the view they write and the view they read from the view heap
+/// by an index read from a buffer. In Darner the terrain's virtual texture
+/// does: its page table (256x256 R16_UINT, six levels) waited a whole run
+/// and read as nothing, so one tile of the atlas repeated over the ground
+/// next to water. The size keeps this to tables (Darner: 33 of 39 such
+/// textures under 1 MiB, 1.9 MiB together). Port from Darner 150de10
+/// `resource.rs` `made_with_its_view` / `made_with_view`; the size is taken
+/// from the console layout ([`footprint`]), not texel by texel.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .and_then(|kb| kb.checked_mul(1024))
+            .unwrap_or(1 << 20)
+    });
+    if this.is_null() || most == 0 {
+        return false;
+    }
+    let desc = &resource(this).desc;
+    desc.dimension != BUFFER
+        && desc.flags & TARGET_DEPTH_UNORDERED == UNORDERED
+        && footprint(desc).is_some_and(|f| f.size <= most)
+}
+
+/// Since the start: host copies made by [`made_with_its_view`].
+#[cfg(windows)]
+pub(crate) static UNORDERED_NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
