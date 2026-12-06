@@ -66,6 +66,10 @@ pub(crate) struct Staging {
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
+    /// Its next refresh is exact ([`bake_exact`]): recorded for a draw of
+    /// the title's bake, it reads title memory as it is now, past the
+    /// guards' word, the audit and the brake on partly mapped textures.
+    exact: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     shape: [u32; 4],
@@ -102,6 +106,35 @@ struct Last {
     /// the hash found a change the guard had not seen ([`hot_textures`]).
     hot_until: u64,
 }
+
+/// Whether the uploads recorded for a draw of the title's bake (`BAKING`)
+/// refresh exactly (`VICTORY_BAKE_EXACT`, on unless `0`): the next refresh
+/// reads title memory as it is, skipping the guards' word, the audit
+/// interval and the 30-frame brake on partly mapped textures. Without it a
+/// bake could read a texture as an earlier look left it: coloured dots on a
+/// face for a whole scene. Port from Darner 150de10, `darner-gpu/src/
+/// texture.rs` (`exact`, from `BAKING`; refresh 2795-2930).
+fn bake_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
+}
+
+/// Whether an exact refresh ([`bake_exact`]) that finds the runtime
+/// remapping title memory first reads the texture whole through the kernel,
+/// and waits for the remapping to end only if a page of it is not there
+/// (`VICTORY_EXACT_NO_WAIT`, on unless `0`: it always waits). A read through
+/// the kernel that succeeds got every byte as title memory holds it then;
+/// it fails where a page is away. Darner 150de10 `exact_unlocked`.
+fn exact_no_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_NO_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: exact refreshes ([`bake_exact`]); of them read whole
+/// through the kernel while the runtime remapped ([`exact_no_wait`]); and
+/// those that had to wait (a page was away).
+pub(crate) static EXACT: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Frames a guarded texture is hashed at every check after the hash found a
 /// change the guard did not see ([`hot_textures`]).
@@ -1496,6 +1529,9 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     use std::sync::atomic::Ordering::Relaxed;
+    if BAKING.get() && bake_exact() {
+        staging.exact.store(true, Relaxed);
+    }
     let picking = PICKING.get();
     if picking.is_none() {
         // A draw samples it through a table: kept and checked from here on.
@@ -2116,13 +2152,43 @@ impl Staging {
         read
     }
 
+    /// An exact refresh (for a bake) that finds the runtime remapping title
+    /// memory ([`exact_no_wait`]): the texture is read whole through the
+    /// kernel, which needs no lock and fails if a page of it is not there.
+    /// `Some(changed)` if read (and detiled if it changed), `None` if a page
+    /// was missing. Darner 150de10 `refresh_exact_unlocked`.
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+        let mut changed = false;
+        let read = with_read(size, |read| {
+            if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            let hash = digest(read);
+            if last.hash != Some(hash) {
+                last.hash = Some(hash);
+                last.print = print_of(read, Some(hash)).0;
+                self.detile(read);
+                changed = true;
+            }
+            true
+        });
+        if read {
+            EXACT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        read.then_some(changed)
+    }
+
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
+        let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if exact {
+            EXACT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && last.hash.is_some() {
+        if alone && !exact && last.hash.is_some() {
             return 0;
         }
         if !alone
@@ -2132,7 +2198,7 @@ impl Staging {
             if !last.levels.is_empty() {
                 *last = Last::default();
             }
-            if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
             last.asked = now;
@@ -2161,7 +2227,11 @@ impl Staging {
             && let Some((now, written)) =
                 waited(1, || crate::watch::writes(start, start + size, true))
         {
-            match self.refresh_levels(last, &written, last.asked) {
+            match if exact {
+                Levels::Whole
+            } else {
+                self.refresh_levels(last, &written, last.asked)
+            } {
                 Levels::Done(bytes) => {
                     last.asked = now;
                     return bytes;
@@ -2178,7 +2248,7 @@ impl Staging {
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(audit_frames());
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            if !exact && unwritten && !turn && !hot {
                 return 0;
             }
             blind = unwritten;
@@ -2190,7 +2260,27 @@ impl Staging {
         // that read and the detile are done, the runtime changes no mapping
         // meanwhile, so what `committed` finds mapped stays mapped
         // (`VICTORY_READ_LOCK`, `crate::watch::title_memory_reading`).
-        let _reading = crate::watch::title_memory_reading();
+        let _reading = if exact && exact_no_wait() {
+            match crate::watch::title_memory_reading_now() {
+                Ok(reading) => reading,
+                // The runtime is remapping: read whole through the kernel
+                // now, or wait as before where a page is away.
+                Err(()) => match self.refresh_exact_unlocked(last, size) {
+                    Some(changed) => {
+                        if changed {
+                            found_blind(last, blind);
+                        }
+                        return size;
+                    }
+                    None => {
+                        EXACT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        crate::watch::title_memory_reading()
+                    }
+                },
+            }
+        } else {
+            crate::watch::title_memory_reading()
+        };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -2200,7 +2290,7 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 4) {
+            if !exact && last.partial.is_some_and(|at| frame < at + 4) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -2825,6 +2915,7 @@ fn staging(
         serial: copy.serial,
         holds: copy.holds.clone(),
         once: std::sync::atomic::AtomicBool::new(PICKING.get().is_some()),
+        exact: std::sync::atomic::AtomicBool::new(BAKING.get() && bake_exact()),
         bytes: total,
         shape: desc.shape(),
         memory,

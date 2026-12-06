@@ -784,6 +784,9 @@ fn log_memory() {
         read_locks = crate::watch::READS[0].load(Relaxed),
         read_lock_waits = crate::watch::READS[1].load(Relaxed),
         read_lock_wait_ms = crate::two(crate::watch::READS[2].load(Relaxed) as f64 / 1000.0),
+        exact_refreshes = crate::texture::EXACT[0].load(Relaxed),
+        exact_unlocked = crate::texture::EXACT[1].load(Relaxed),
+        exact_waited = crate::texture::EXACT[2].load(Relaxed),
         bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
         bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"

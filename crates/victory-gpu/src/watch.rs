@@ -2792,7 +2792,22 @@ pub static READS: [std::sync::atomic::AtomicU64; 3] =
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// `None` with `VICTORY_READ_LOCK=0`, and on a thread that changes a
 /// mapping itself (it holds [`MAPPING`] already). Not to be held across
-/// anything that maps title memory.
+/// anything that maps title memory. This one ([`title_memory_reading_now`])
+/// only if it can be had at once: `Err` while the runtime changes a mapping
+/// (or waits to), for a caller that has another way to read.
+pub fn title_memory_reading_now() -> Result<Option<Reading>, ()> {
+    if !read_lock() || CHANGING.get().0 {
+        return Ok(None);
+    }
+    match MAPPING.try_read() {
+        Ok(guard) => Ok(Some(Reading(guard))),
+        Err(std::sync::TryLockError::Poisoned(e)) => Ok(Some(Reading(e.into_inner()))),
+        Err(std::sync::TryLockError::WouldBlock) => Err(()),
+    }
+}
+
+/// For reading title memory in place, see the doc above
+/// [`title_memory_reading_now`].
 pub fn title_memory_reading() -> Option<Reading> {
     use std::sync::atomic::Ordering::Relaxed;
     if !read_lock() || CHANGING.get().0 {
