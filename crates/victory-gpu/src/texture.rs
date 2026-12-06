@@ -98,6 +98,44 @@ struct Last {
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     levels: Vec<Level>,
+    /// Until this frame a guarded texture is hashed at every check, after
+    /// the hash found a change the guard had not seen ([`hot_textures`]).
+    hot_until: u64,
+}
+
+/// Frames a guarded texture is hashed at every check after the hash found a
+/// change the guard did not see ([`hot_textures`]).
+const HOT_FRAMES: u64 = 64;
+
+/// Whether a guarded texture whose memory the hash found changed although
+/// the guard saw no write is hashed at every check for a while
+/// ([`HOT_FRAMES`]), not only at the audit (`VICTORY_TEXTURE_HOT`, on unless
+/// `0`). A title that writes such a texture through another view of its
+/// pages (the guard sees none of it), a video's frames in a ring of three,
+/// showed each one late and in turns: the boot video and the loading
+/// animation flickered between old and new pictures. A new texture starts
+/// cold. Port from Darner 150de10, `darner-gpu/src/texture.rs`
+/// `hot_textures`, `HOT_FRAMES`, `Last::hot_until`.
+fn hot_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: changes the hash found that the guard had not seen
+/// (textures made hot, [`hot_textures`]); for `stats: texture_fixes`.
+pub(crate) static HOT_FOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A change the guard did not see (`blind`): the texture is hashed at every
+/// check for [`HOT_FRAMES`] frames.
+fn found_blind(last: &mut Last, blind: bool) {
+    if blind {
+        HOT_FOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if hot_textures() {
+            last.hot_until = crate::frame::current() + HOT_FRAMES;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::TexHot, 1);
+    }
 }
 
 enum Levels {
@@ -2105,7 +2143,6 @@ impl Staging {
         // (`AUDIT_FRAMES`), by the texture's address, so the textures take
         // turns. The guard saw no write: a change the hash finds came another
         // way.
-        #[cfg(feature = "diagnostics")]
         let mut blind = false;
         if !alone
             && let Some((now, written)) =
@@ -2127,24 +2164,15 @@ impl Staging {
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(AUDIT_FRAMES);
-            if unwritten && !turn {
+            let hot = hot_textures() && frame < last.hot_until;
+            if unwritten && !turn && !hot {
                 return 0;
             }
-            #[cfg(feature = "diagnostics")]
-            {
-                blind = unwritten;
-            }
+            blind = unwritten;
         }
         if !last.levels.is_empty() {
             *last = Last::default();
         }
-        // A change the guard did not see.
-        let found_blind = || {
-            #[cfg(feature = "diagnostics")]
-            if blind {
-                crate::copystat::add(crate::copystat::C::TexHot, 1);
-            }
-        };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
@@ -2185,7 +2213,7 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
             }
             if changed {
-                found_blind();
+                found_blind(last, blind);
             }
             return size;
         }
@@ -2201,7 +2229,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some((hash, blank))).0;
-                found_blind();
+                found_blind(last, blind);
                 self.detile(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -2224,7 +2252,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         last.print = print_of(tiled, Some((hash, blank))).0;
-        found_blind();
+        found_blind(last, blind);
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);

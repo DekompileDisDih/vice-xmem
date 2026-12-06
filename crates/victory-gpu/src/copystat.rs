@@ -780,6 +780,7 @@ fn log_memory() {
         neutral_1d = crate::descriptor::host::NEUTRAL_KINDS[1].load(Relaxed),
         neutral_3d = crate::descriptor::host::NEUTRAL_KINDS[2].load(Relaxed),
         neutral_cube = crate::descriptor::host::NEUTRAL_KINDS[3].load(Relaxed),
+        hot_found = crate::texture::HOT_FOUND.load(Relaxed),
         bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
         bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"
