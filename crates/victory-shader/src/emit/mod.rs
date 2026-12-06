@@ -143,7 +143,7 @@ pub use node_probe::{
 pub use rect::rect_list_gs;
 pub use lower::intersect::{rt_fast_math, rt_wave_uniform};
 pub use lower::rt_lift::{hw_bvh, hw_bvh_alpha};
-pub use lower::{PixelMask, hdr_clamp_on, lds_bounds_on, with_pixel_mask};
+pub use lower::{PixelMask, hdr_clamp_on, int_image_ops, lds_bounds_on, with_pixel_mask};
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,

@@ -139,6 +139,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::hw_bvh_alpha() {
             bytes.extend_from_slice(b"hw_bvh_alpha_v2\0");
         }
+        if victory_shader::emit::int_image_ops() {
+            bytes.extend_from_slice(b"int_image_ops_v1\0");
+        }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
         // made without it stay valid.

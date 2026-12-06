@@ -2162,6 +2162,18 @@ thread_local! {
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether heap-indexed `image_load`, `image_store`, and `image_get_resinfo`
+/// emit dynamic integer/UAV format branches (`VICTORY_INT_IMAGE_OPS=1`; off by
+/// default). Fixes terrain VT integer page-table ops, but adds 6-way branching
+/// to all heap-indexed image loads and can break 3 compute shaders' SSA form.
+pub fn int_image_ops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_INT_IMAGE_OPS")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// The form of a pixel program for draws under the console's sample mask ([`with_pixel_mask`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PixelMask {
@@ -13330,8 +13342,12 @@ impl<'a> Lower<'a> {
 
     /// Whether the view `src` names is one of an integer format, whether a
     /// signed one, and whether it is a UAV, as [`Self::slot_stride`] (`None`:
-    /// a view the program does not pick from the heap).
+    /// a view the program does not pick from the heap, or when
+    /// `VICTORY_INT_IMAGE_OPS` is off).
     fn image_view_flags(&mut self, src: &Source) -> Result<Option<(V, V, V)>, Why> {
+        if !int_image_ops() {
+            return Ok(None);
+        }
         let Some(word) = self.slot_word(src, false)? else {
             return Ok(None);
         };
