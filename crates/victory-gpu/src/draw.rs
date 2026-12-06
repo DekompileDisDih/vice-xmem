@@ -5520,6 +5520,7 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        host.table_reads(index, crate::frame::current());
         if let Some(view) = host.mirror(index, handle, true) {
             table_readable(list, u.kind, &view, u.slot, u.table_offset_dwords);
             // Up to date by this draw: not the texture pass's to make.

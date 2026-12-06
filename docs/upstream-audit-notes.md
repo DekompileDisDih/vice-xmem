@@ -20,6 +20,12 @@
 - **Real AVX2+FMA partitioned FFT audio DSP convolution (`ReVIctory 3e5cb1d`)** — `crates/victory-hle/src/modules/dsp.rs`, `dsp/convolve.rs`: replaces passthrough stub with real spatial/reverb convolution on async DSP worker threads (`VICTORY_DSP_CONVOLUTION=auto|samples|dry|0`, `VICTORY_DSP_ASYNC`, `VICTORY_DSP_THREADS`, `VICTORY_DSP_IR_S`).
 - **`HostHeap::flip()` lock-free `quick_is` cache restore (`ReVIctory 3e5cb1d`)** — `crates/victory-gpu/src/descriptor/host.rs`: restores `self.quick_is(f.index, f.key)` after uploaded texture flips so subsequent frames hit the lock-free fast path instead of `Made::lock`.
 
+### Round 3 — Ported & Verified
+- **121 upstream `VIctory-xmem` commits merged (`5b755f1`)** + `VICTORY_DIRECT_ALIAS=1` enabled by default in `vice-xmem/play.sh` (verified `relaxed_format_casting=true` on RADV/vkd3d-proton).
+- **Pixel Output & Image Store NaN Scrubbing (`ReVIctory 42a334d`)** — `crates/victory-shader/src/emit/scrub.rs`, `lower.rs`, `mod.rs`, `crates/victory-gpu/src/shader_cache.rs`: opt-in `VICTORY_NAN_SCRUB=1|2` (`VICTORY_NAN_SCRUB_INF`, `VICTORY_NAN_SCRUB_STORE_INF`, `VICTORY_NAN_EXACT`).
+- **Title Hang Watchdog Disarm (`ReVIctory e5653a4`)** — `crates/victory-loader/src/watchdog.rs`, `lib.rs`, `apps/victory/src/run.rs`: opt-in `VICTORY_NO_WATCHDOG=1` (byte-checked sites for build `b99f876b74d4a77f`).
+- **Eager Buffer-View Table Writes (`ReVIctory d772bee`, UM-native)** — `crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`: opt-in `VICTORY_TABLE_WRITES=1` mirrors buffer views immediately when written into a descriptor-table slot already read by a draw of the current frame (eliminates whole-frame blinking props/foliage under `VICTORY_THIN`).
+
 ---
 
 ## 2. Remaining Candidates Queued for Future Rounds

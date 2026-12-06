@@ -257,6 +257,12 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, the frame (plus one; 0: never) in which a draw last
+    /// read it through a descriptor table ([`HostHeap::table_reads`]).
+    /// Under `VICTORY_TABLE_WRITES=1`, a buffer view written into a slot a
+    /// draw of the current frame already read is mirrored immediately instead
+    /// of waiting for another draw (prevents whole-frame blinking props/foliage).
+    table_read: Vec<std::sync::atomic::AtomicU32>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -268,6 +274,15 @@ pub(crate) struct HostHeap {
     /// any other view needs nothing of `placed`.
     spanned: Slots,
     content: std::sync::Arc<ContentWrites>,
+}
+
+/// Whether buffer views written into descriptor-table slots already read by a
+/// draw of the current frame are mirrored immediately (`VICTORY_TABLE_WRITES=1`,
+/// opt-in, off by default; eliminates whole-frame blinking props/foliage under
+/// `VICTORY_THIN`).
+fn table_writes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_WRITES").is_some_and(|v| v == "1"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -2176,6 +2191,9 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            table_read: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -3760,6 +3778,39 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
+    /// Records that a draw of `frame` is reading title slot `index` through a
+    /// descriptor table (for `VICTORY_TABLE_WRITES=1`).
+    #[inline]
+    pub(crate) fn table_reads(&self, index: u32, frame: u64) {
+        if !table_writes_on() {
+            return;
+        }
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let Some(stamp) = self.table_read.get(index as usize) else {
+            return;
+        };
+        let now = (frame as u32).wrapping_add(1).max(1);
+        let old = stamp.load(Relaxed);
+        if old != now {
+            let _ = stamp.compare_exchange(old, now, SeqCst, Relaxed);
+        }
+    }
+
+    /// Whether a draw of the current frame has read title slot `index`
+    /// through a descriptor table (`VICTORY_TABLE_WRITES=1`).
+    fn table_read_now(&self, index: u32) -> bool {
+        if !table_writes_on() {
+            return false;
+        }
+        let frame = crate::frame::current();
+        let now = (frame as u32).wrapping_add(1).max(1);
+        frame != 0
+            && self
+                .table_read
+                .get(index as usize)
+                .is_some_and(|stamp| stamp.load(std::sync::atomic::Ordering::SeqCst) == now)
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
@@ -3827,7 +3878,9 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 super::wait_for(texture, handle);
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let at_once =
+                !for_draw && view.is_buffer() && waiting.is_none() && self.table_read_now(index);
+            let later = !for_draw && (view.is_buffer() || waiting.is_some()) && !at_once;
             // Another view of the placed texture the slot shows already (a
             // title that streams a texture in writes its view again with
             // more mips each time some arrive): the slot goes on showing

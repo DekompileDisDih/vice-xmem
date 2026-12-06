@@ -56,6 +56,8 @@ mod ps5_rumble;
 #[cfg(windows)]
 mod vehicle_notch;
 #[cfg(windows)]
+pub mod watchdog;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]

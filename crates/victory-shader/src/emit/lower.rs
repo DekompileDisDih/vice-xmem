@@ -48,6 +48,9 @@ pub fn lds_bounds_on() -> bool {
 
 #[path = "halves.rs"]
 mod halves;
+#[path = "scrub.rs"]
+mod scrub;
+pub use scrub::nan_scrub_key;
 
 type Why = &'static str;
 
@@ -17158,10 +17161,18 @@ impl<'a> Lower<'a> {
                         x = self.s.m.bin(self.cur, Bin::LShr, x, k16);
                     }
                     let f32t = self.s.t.f32;
-                    self.s
-                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    let f = self
+                        .s
+                        .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    self.scrub_nan_stored(f)
                 } else {
-                    self.float_of(v)?
+                    let known = self.floats.contains_key(&v);
+                    let f = self.float_of(v)?;
+                    if known {
+                        self.scrub_nan_stored(f)
+                    } else {
+                        self.scrub_nan_bits(f)
+                    }
                 });
             }
             let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
@@ -18861,6 +18872,11 @@ impl<'a> Lower<'a> {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
+                    };
+                    let f = if self.s.pixel && matches!(e.target, Target::Color(_)) {
+                        self.scrub_nan(f)
+                    } else {
+                        f
                     };
                     (".f32", f)
                 }
