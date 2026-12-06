@@ -2075,10 +2075,10 @@ fn record_prelude_plan(
 struct PreludeBatchState {
     epoch: u64,
     jobs: Vec<(usize, PreludePlan)>,
-    next: std::sync::atomic::AtomicUsize,
-    done: std::sync::atomic::AtomicUsize,
+    next: usize,
+    done: usize,
     total: usize,
-    results: Mutex<Vec<Option<ID3D12GraphicsCommandList>>>,
+    results: Vec<Option<ID3D12GraphicsCommandList>>,
 }
 
 struct PreludePool {
@@ -2089,21 +2089,17 @@ struct PreludePool {
 
 fn prelude_pool() -> &'static PreludePool {
     static POOL: OnceLock<PreludePool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let pool = PreludePool {
-            state: Mutex::new(PreludeBatchState {
-                epoch: 0,
-                jobs: Vec::new(),
-                next: std::sync::atomic::AtomicUsize::new(0),
-                done: std::sync::atomic::AtomicUsize::new(0),
-                total: 0,
-                results: Mutex::new(Vec::new()),
-            }),
-            wake_workers: std::sync::Condvar::new(),
-            wake_caller: std::sync::Condvar::new(),
-        };
-        // Spawn `PRELUDE_WORKERS` persistent worker threads lazily on first use.
-        pool
+    POOL.get_or_init(|| PreludePool {
+        state: Mutex::new(PreludeBatchState {
+            epoch: 0,
+            jobs: Vec::new(),
+            next: 0,
+            done: 0,
+            total: 0,
+            results: Vec::new(),
+        }),
+        wake_workers: std::sync::Condvar::new(),
+        wake_caller: std::sync::Condvar::new(),
     })
 }
 
@@ -2117,7 +2113,7 @@ fn ensure_prelude_workers() {
                 .spawn(move || {
                     let mut seen_epoch = 0u64;
                     loop {
-                        let total = {
+                        {
                             let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
                             while st.epoch == seen_epoch {
                                 st = pool
@@ -2126,20 +2122,15 @@ fn ensure_prelude_workers() {
                                     .unwrap_or_else(|e| e.into_inner());
                             }
                             seen_epoch = st.epoch;
-                            st.total
-                        };
+                        }
                         loop {
-                            let idx = {
-                                let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                                let i = st.next.fetch_add(1, Ordering::Relaxed);
-                                if i >= total {
-                                    break;
-                                }
-                                i
-                            };
-                            // Take the plan for `idx` without holding the pool lock during D3D12 recording.
                             let (out_slot, plan) = {
                                 let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.epoch != seen_epoch || st.next >= st.total {
+                                    break;
+                                }
+                                let idx = st.next;
+                                st.next += 1;
                                 std::mem::replace(
                                     &mut st.jobs[idx],
                                     (
@@ -2182,11 +2173,10 @@ fn ensure_prelude_workers() {
                                 fail(format_args!("parallel host prelude did not record ({e})"));
                             }
                             {
-                                let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
-                                st.results
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())[out_slot] = Some(list);
-                                if st.done.fetch_add(1, Ordering::AcqRel) + 1 == total {
+                                let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.results[out_slot] = Some(list);
+                                st.done += 1;
+                                if st.done == st.total {
                                     pool.wake_caller.notify_one();
                                 }
                             }
@@ -2208,19 +2198,19 @@ fn record_preludes_parallel(
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         st.jobs = jobs;
         st.total = total;
-        st.next.store(0, Ordering::Relaxed);
-        st.done.store(0, Ordering::Relaxed);
-        *st.results.lock().unwrap_or_else(|e| e.into_inner()) = vec![None; out_len];
+        st.next = 0;
+        st.done = 0;
+        st.results = vec![None; out_len];
         st.epoch = st.epoch.wrapping_add(1);
         pool.wake_workers.notify_all();
-        while st.done.load(Ordering::Acquire) < total {
+        while st.done < total {
             st = pool
                 .wake_caller
                 .wait(st)
                 .unwrap_or_else(|e| e.into_inner());
         }
         st.jobs.clear();
-        std::mem::take(&mut *st.results.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut st.results)
     }
 }
 
