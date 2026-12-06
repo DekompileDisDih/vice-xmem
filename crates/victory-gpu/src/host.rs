@@ -1733,7 +1733,18 @@ fn async_prelude_on() -> bool {
     })
 }
 
-const PRELUDE_WORKERS: usize = 4;
+/// Whether large single-list `PreludePlan` upload batches (>= 16 texture
+/// uploads) are split across parallel prelude command lists on
+/// `victory-prelude-*` workers (`VICTORY_SPLIT_PRELUDE=1`; off by default).
+pub(crate) fn split_prelude_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SPLIT_PRELUDE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+const PRELUDE_WORKERS: usize = 8;
 
 struct PooledAlloc {
     allocator: Aged,
@@ -5780,23 +5791,84 @@ impl Host {
         } else {
             Vec::new()
         };
-        if async_prelude_on() && runs.len() >= 2 {
+        if async_prelude_on() && (runs.len() >= 2 || split_prelude_on()) {
             enum PreSlot {
                 None,
                 Inline(ID3D12CommandList),
-                Planned,
+                Planned(std::ops::Range<usize>),
             }
             let mut slots: Vec<PreSlot> = Vec::with_capacity(runs.len());
             let mut parallel_jobs: Vec<(usize, PreludePlan)> = Vec::new();
+            let split_uploads = split_prelude_on() && !use_compute;
             let t_prel = crate::clock::Instant::now();
-            for (ri, list) in runs.iter().enumerate() {
+            for list in runs.iter() {
                 let uploads = list.run_deferred(&mut batch, &air);
                 match list.prelude_plan(uploads, &mut pooled, &mut shared_prelude) {
                     PreludePrep::Empty => slots.push(PreSlot::None),
                     PreludePrep::Inline(cmd) => slots.push(PreSlot::Inline(cmd)),
-                    PreludePrep::Plan(plan) => {
-                        parallel_jobs.push((ri, plan));
-                        slots.push(PreSlot::Planned);
+                    PreludePrep::Plan(mut plan) => {
+                        let start = parallel_jobs.len();
+                        if split_uploads && plan.uploads.len() >= 16 {
+                            let chunks = (plan.uploads.len() / 8).clamp(2, PRELUDE_WORKERS);
+                            let per = plan.uploads.len().div_ceil(chunks);
+                            let mut aliasing = std::mem::take(&mut plan.aliasing);
+                            let mut to_copy = std::mem::take(&mut plan.to_copy);
+                            let mut syncs = std::mem::take(&mut plan.syncs);
+                            let mut placed_views = std::mem::take(&mut plan.placed_views);
+                            let mut placed_view_states =
+                                std::mem::take(&mut plan.placed_view_states);
+                            let mut barriers = std::mem::take(&mut plan.barriers);
+                            let mut all_uploads = std::mem::take(&mut plan.uploads);
+                            let mut first = true;
+                            while !all_uploads.is_empty() {
+                                let take = per.min(all_uploads.len());
+                                let rest = all_uploads.split_off(take);
+                                let chunk_uploads = std::mem::replace(&mut all_uploads, rest);
+                                let last = all_uploads.is_empty();
+                                let job_idx = parallel_jobs.len();
+                                parallel_jobs.push((
+                                    job_idx,
+                                    PreludePlan {
+                                        aliasing: if first {
+                                            std::mem::take(&mut aliasing)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        to_copy: if first {
+                                            std::mem::take(&mut to_copy)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        syncs: if first {
+                                            std::mem::take(&mut syncs)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        uploads: chunk_uploads,
+                                        placed_views: if last {
+                                            std::mem::take(&mut placed_views)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        placed_view_states: if last {
+                                            std::mem::take(&mut placed_view_states)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        barriers: if last {
+                                            std::mem::take(&mut barriers)
+                                        } else {
+                                            Vec::new()
+                                        },
+                                    },
+                                ));
+                                first = false;
+                            }
+                        } else {
+                            let job_idx = parallel_jobs.len();
+                            parallel_jobs.push((job_idx, plan));
+                        }
+                        slots.push(PreSlot::Planned(start..parallel_jobs.len()));
                     }
                 }
                 {
@@ -5811,12 +5883,13 @@ impl Host {
                     }
                 }
             }
+            let total_jobs = parallel_jobs.len();
             let mut recorded: Vec<Option<ID3D12GraphicsCommandList>> =
                 if parallel_jobs.len() >= 2 {
-                    record_preludes_parallel(parallel_jobs, runs.len())
+                    record_preludes_parallel(parallel_jobs, total_jobs)
                 } else {
-                    let mut out = vec![None; runs.len()];
-                    for (ri, plan) in parallel_jobs {
+                    let mut out = vec![None; total_jobs];
+                    for (ji, plan) in parallel_jobs {
                         let t_take = crate::clock::Instant::now();
                         let Some((alloc, cmd)) = host().and_then(|h| shared_prelude.take(h)) else {
                             fail(format_args!("no host list for a shared state prelude"));
@@ -5826,26 +5899,47 @@ impl Host {
                         if let Err(e) = record_prelude_plan(&plan, &alloc, &cmd) {
                             fail(format_args!("a host state prelude did not record ({e})"));
                         }
-                        out[ri] = Some(cmd);
+                        out[ji] = Some(cmd);
                     }
                     out
                 };
             PREP_DEF_US[3].fetch_add(t_prel.elapsed().as_micros() as u64, Ordering::Relaxed);
             for (ri, list) in runs.iter().enumerate() {
                 firsts.push(lists.len());
-                let prelude = match std::mem::replace(&mut slots[ri], PreSlot::None) {
-                    PreSlot::None => None,
-                    PreSlot::Inline(cmd) => Some(cmd),
-                    PreSlot::Planned => recorded[ri].take().and_then(|l| {
-                        let out = l.cast().ok();
-                        shared_prelude.push(l);
-                        out
-                    }),
-                };
-                if use_compute {
-                    run_preludes.push(prelude);
-                } else if let Some(prelude) = prelude {
-                    lists.push(Some(prelude));
+                match std::mem::replace(&mut slots[ri], PreSlot::None) {
+                    PreSlot::None => {
+                        if use_compute {
+                            run_preludes.push(None);
+                        }
+                    }
+                    PreSlot::Inline(cmd) => {
+                        if use_compute {
+                            run_preludes.push(Some(cmd));
+                        } else {
+                            lists.push(Some(cmd));
+                        }
+                    }
+                    PreSlot::Planned(range) => {
+                        if use_compute {
+                            let prelude = range.into_iter().next().and_then(|ji| {
+                                recorded[ji].take().and_then(|l| {
+                                    let out = l.cast().ok();
+                                    shared_prelude.push(l);
+                                    out
+                                })
+                            });
+                            run_preludes.push(prelude);
+                        } else {
+                            for ji in range {
+                                if let Some(l) = recorded[ji].take() {
+                                    if let Ok(cmd) = l.cast() {
+                                        lists.push(Some(cmd));
+                                    }
+                                    shared_prelude.push(l);
+                                }
+                            }
+                        }
+                    }
                 }
                 lists.push(list.list.cast().ok());
                 crate::hudless::submitted(list.take_hudless());
@@ -7031,7 +7125,7 @@ impl HostList {
         pooled: &mut Vec<Pooled>,
         shared: &mut SharedPreludeBatch,
     ) -> PreludePrep {
-        if self.arena_uses.load(Ordering::Acquire) {
+        if self.arena_uses.load(Ordering::Acquire) && crate::memory::card::has_pending() {
             return match self.prelude(&uploads, pooled, shared) {
                 Some(cmd) => PreludePrep::Inline(cmd),
                 None => PreludePrep::Empty,

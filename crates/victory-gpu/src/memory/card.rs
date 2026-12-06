@@ -98,6 +98,11 @@ pub(super) fn add(dst: &ID3D12Resource, at: u64, first: usize, end: usize, fresh
     PENDING.store(work.len(), Ordering::Release);
 }
 
+/// Whether any card-page copy jobs are currently pending for the next prelude.
+pub(crate) fn has_pending() -> bool {
+    PENDING.load(Ordering::Acquire) != 0
+}
+
 pub(crate) fn take() -> Vec<Job> {
     if PENDING.load(Ordering::Acquire) == 0 {
         return Vec::new();
