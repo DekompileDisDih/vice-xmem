@@ -671,7 +671,7 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
                 .as_ref()?
         }
     };
-    make::ready(masked)
+    make::ready_async(masked)
 }
 
 #[cfg(windows)]

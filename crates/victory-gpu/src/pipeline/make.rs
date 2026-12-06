@@ -422,14 +422,29 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if p.dropped_once.load(Ordering::Relaxed) {
+        if p.screen && p.dropped_once.load(Ordering::Relaxed) {
             join(p, Duration::from_secs(8));
         } else {
             wait(p, crate::frame::current());
-            if p.made.get().is_none() {
+            if p.screen && p.made.get().is_none() {
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         }
+    }
+    p.made.get()?.as_ref()
+}
+
+/// Non-blocking version of [`ready`] for optional pipeline twins (e.g. masked
+/// sample-mask twins that fall back to the plain pipeline until compiled):
+/// queues background compilation on first use without ever stalling the
+/// calling thread.
+pub(crate) fn ready_async(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        return None;
     }
     p.made.get()?.as_ref()
 }
