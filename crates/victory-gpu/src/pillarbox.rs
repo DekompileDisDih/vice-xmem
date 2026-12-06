@@ -107,14 +107,17 @@ impl Startup {
     fn aspect(&mut self, drawn: u64, movie: Option<(u32, u32)>) -> Option<(u32, u32)> {
         let draws = drawn.saturating_sub(self.drawn);
         self.drawn = drawn;
-        if self.consecutive_world < 2 {
-            self.consecutive_world = if draws >= 500 {
-                self.consecutive_world + 1
-            } else {
-                0
-            };
+        // During active 3D world gameplay (`draws >= 500`), any Bink playback
+        // is an in-world TV/billboard texture, never a fullscreen cutscene.
+        // Never collapse native ultrawide gameplay into a 16:9 blurred box.
+        if draws >= 500 {
+            self.consecutive_world = self.consecutive_world.saturating_add(1).min(2);
+            return None;
         }
-        movie.or_else(|| (self.consecutive_world < 2).then_some((16, 9)))
+        // Only apply 16:9 pillarbox blur to actual fullscreen Bink movies
+        // (`movie.is_some()`), not static loading screens (which the title
+        // already scales/crops to fill the 21:9 backbuffer).
+        movie
     }
 }
 
@@ -483,12 +486,16 @@ mod tests {
     #[test]
     fn startup_handles_a_decode_burst_and_later_movies() {
         let mut startup = Startup::default();
-        assert_eq!(startup.aspect(600, None), Some((16, 9)));
-        assert_eq!(startup.aspect(615, None), Some((16, 9)));
-        assert_eq!(startup.aspect(2000, Some((3440, 1440))), Some((3440, 1440)));
-        assert_eq!(startup.aspect(3400, None), None);
-        assert_eq!(startup.aspect(3405, None), None);
-        assert_eq!(startup.aspect(3410, Some((1920, 1080))), Some((1920, 1080)));
+        // Static loading/startup frames without a Bink movie keep native ultrawide
+        // (avoids double-cropping + horizontal squish on title-scaled loading art).
+        assert_eq!(startup.aspect(15, None), None);
+        // Fullscreen Bink movie (low draw count) gets protected aspect.
+        assert_eq!(startup.aspect(30, Some((1920, 1080))), Some((1920, 1080)));
+        // Active 3D gameplay (draws >= 500) ignores in-world Bink billboards/TVs.
+        assert_eq!(startup.aspect(1030, Some((1920, 1080))), None);
+        assert_eq!(startup.aspect(2030, None), None);
+        // Post-gameplay fullscreen Bink cutscene (low draw count) gets protected again.
+        assert_eq!(startup.aspect(2040, Some((1920, 1080))), Some((1920, 1080)));
     }
 
     #[test]
