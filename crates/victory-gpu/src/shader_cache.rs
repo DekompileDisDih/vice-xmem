@@ -96,6 +96,7 @@ fn build() -> [u8; 32] {
             "VICTORY_HW_BVH_PAYLOAD",
             "VICTORY_HW_BVH_PAYLOAD_ONLY",
             "VICTORY_HW_BVH_PAYLOAD_SKIP",
+            "VICTORY_HW_BVH_PAYLOAD_HEADER",
             "VICTORY_HDR_CLAMP",
             "VICTORY_LDS_BOUNDS",
             "VICTORY_NAN_SCRUB",

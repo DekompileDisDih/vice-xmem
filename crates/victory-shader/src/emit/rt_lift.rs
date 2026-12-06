@@ -87,6 +87,22 @@ pub(crate) fn hw_bvh_payload_global() -> bool {
 /// Optional per-shader bisection filters (comma-separated 16-hex shader hashes):
 /// `VICTORY_HW_BVH_PAYLOAD_ONLY` (allowlist) and `VICTORY_HW_BVH_PAYLOAD_SKIP`
 /// (denylist). All three are keyed in `victory-gpu`'s shader cache.
+/// Optional per-loop header allowlist for `VICTORY_HW_BVH_PAYLOAD=1` bisection
+/// (`VICTORY_HW_BVH_PAYLOAD_HEADER=<h1,h2,...>`; unset = allow all headers).
+fn hw_bvh_payload_header_allowed(header: usize) -> bool {
+    static HEADERS: OnceLock<Option<Vec<usize>>> = OnceLock::new();
+    let allow = HEADERS.get_or_init(|| {
+        std::env::var("VICTORY_HW_BVH_PAYLOAD_HEADER").ok().and_then(|s| {
+            let v: Vec<usize> = s
+                .split(',')
+                .filter_map(|x| x.trim().parse::<usize>().ok())
+                .collect();
+            (!v.is_empty()).then_some(v)
+        })
+    });
+    allow.as_ref().is_none_or(|a| a.contains(&header))
+}
+
 pub fn hw_bvh_payload() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_HW_BVH_PAYLOAD.with(|c| c.get()) {
@@ -4698,6 +4714,9 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
         // seed `ahs_seed_blocks` with their non-copy leaf def blocks inside `body`
         // so `find_inline_ahs` can attempt to lift them as loop-carried AHS payloads.
         let mut ahs_seed_blocks = alpha_blocks.clone();
+        if !unclassified_vals.is_empty() && (!hw_bvh_payload() || !hw_bvh_payload_header_allowed(header)) {
+            continue;
+        }
         if !unclassified_vals.is_empty() && hw_bvh_payload() {
             let mut valid_seeds = true;
             for &u in &unclassified_vals {
