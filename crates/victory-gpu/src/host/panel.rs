@@ -24,7 +24,7 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -522,6 +522,39 @@ fn ms_col(ms: f64) -> COLORREF {
     }
 }
 
+/// Whether new textures found the card without room in the last ten seconds
+/// (`crate::draw::HEAP_TEXTURES_FULL` grew; Valhalla-xmem). The VRAM line is
+/// red then, and not by its share of the budget alone: the host keeps the
+/// card 80-92 % full of texture copies on purpose and lets the idle ones go
+/// when it needs the room, so a share near 90 % is its steady state. Red at
+/// 91 % made that look like a fault (a player: "the VRAM fills
+/// extremely fast"), while what costs the picture is a texture without room:
+/// it is made from its small levels until there is room.
+fn textures_lacked_room() -> bool {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let full = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
+    let now = crate::host::now_ms().max(1);
+    if full > SEEN.swap(full, Ordering::Relaxed) {
+        AT.store(now, Ordering::Relaxed);
+    }
+    let at = AT.load(Ordering::Relaxed);
+    at != 0 && now.saturating_sub(at) < 10_000
+}
+
+/// The VRAM line's colour: red while textures lack room or the card is past
+/// its budget, amber past 92 % (where idle texture copies go fastest),
+/// green below.
+fn vram_col(pct: f64, lacked_room: bool) -> COLORREF {
+    if lacked_room || pct >= 100.0 {
+        COL_RED
+    } else if pct >= 92.0 {
+        COL_AMBER
+    } else {
+        COL_GREEN
+    }
+}
+
 fn pct_col(pct: f64, warn: f64, crit: f64) -> COLORREF {
     if pct >= crit {
         COL_RED
@@ -833,6 +866,7 @@ struct Snapshot {
     cpu: &'static str,
     vram_used: u64,
     vram_budget: u64,
+    tex_no_room: bool,
     shared_used: u64,
     vram_rt: u64,
     vram_tex: u64,
@@ -1438,7 +1472,7 @@ impl GdiSurface {
                 gb(s.vram_budget),
                 vram_pct
             ),
-            pct_col(vram_pct, 82.0, 91.0),
+            vram_col(vram_pct, s.tex_no_room),
         );
         self.kv(
             c2,
@@ -2213,6 +2247,7 @@ impl Panel {
             cpu: cpu_name(),
             vram_used,
             vram_budget,
+            tex_no_room: textures_lacked_room(),
             shared_used,
             vram_rt,
             vram_tex,
@@ -2464,6 +2499,7 @@ mod tests {
             },
             vram_used: g(if stress { 23.41 } else { 11.58 }),
             vram_budget: g(if stress { 23.98 } else { 14.52 }),
+            tex_no_room: stress,
             shared_used: g(if stress { 18.02 } else { 11.66 }),
             vram_rt: g(if stress { 3.12 } else { 1.68 }),
             vram_tex: g(if stress { 17.88 } else { 6.19 }),
@@ -2505,6 +2541,14 @@ mod tests {
         // SAFETY: the DIB is `w * h * 4` bytes.
         out.extend_from_slice(unsafe { std::slice::from_raw_parts(surf.bits, size) });
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn the_vram_line_is_red_only_when_textures_lack_room() {
+        assert_eq!(vram_col(90.0, false), COL_GREEN);
+        assert_eq!(vram_col(93.0, false), COL_AMBER);
+        assert_eq!(vram_col(60.0, true), COL_RED);
+        assert_eq!(vram_col(101.0, false), COL_RED);
     }
 
     /// Renders the HUD with GDI into BMPs in the folder `VICTORY_PANEL_PREVIEW`
