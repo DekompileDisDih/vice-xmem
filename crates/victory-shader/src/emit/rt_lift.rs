@@ -5008,17 +5008,13 @@ impl<'a> Lower<'a> {
 
         let cull_flags = rt.extracted_flags
             & (ray_flags::CULL_BACK_FACING_TRIANGLES | ray_flags::CULL_FRONT_FACING_TRIANGLES);
-        let mut flags = if let Some(ahs) = &rt.ahs {
-            if !ahs.payloads.is_empty() {
-                // Custom AHS payloads may be updated on every triangle hit
-                // (including opaque BLAS geometry or FORCE_OPAQUE TLAS
-                // instances), so every candidate triangle must enter
-                // `ahs_blocks` instead of being auto-committed silently.
-                ray_flags::FORCE_NON_OPAQUE | cull_flags
-            } else {
-                (rt.extracted_flags & (ray_flags::FORCE_NON_OPAQUE | ray_flags::FORCE_OPAQUE))
-                    | cull_flags
-            }
+        let mut flags = if rt.ahs.is_some() {
+            // Respect the Xbox traversal loop's exact opacity flags (e.g.
+            // `b114[12..13]` skips `InlineAHS` for opaque triangles and commits
+            // them directly; forcing `FORCE_NON_OPAQUE` would feed opaque
+            // geometry into transparent/material-flag AHS branches).
+            (rt.extracted_flags & (ray_flags::FORCE_NON_OPAQUE | ray_flags::FORCE_OPAQUE))
+                | cull_flags
         } else {
             ray_flags::FORCE_OPAQUE | cull_flags
         };

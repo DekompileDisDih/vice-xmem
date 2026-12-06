@@ -1891,6 +1891,9 @@ pub(crate) fn ready(
     let mut tlas_vas = [0u64; 4];
     let mut remap_vas = [0u64; 4];
     let explicit_tlas_slots = !tlas_addrs.is_empty();
+    if use_ != Use::Reads && in_place() && crate::hw_bvh::enabled() && crate::hw_bvh::dynamic_blases() {
+        crate::hw_bvh::mark_written_blases(addresses, written);
+    }
     if use_ == Use::Reads
         && crate::hw_bvh::enabled()
         && let Some(host) = crate::host::host()

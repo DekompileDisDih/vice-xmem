@@ -63,6 +63,15 @@ pub(crate) fn compact_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_COMPACT").is_some_and(|v| v == "1"))
 }
 
+/// Track compute-written BLAS addresses in `memory.rs` (`use_ != Use::Reads`)
+/// and rebuild dirty dynamic/skinned BLASes each frame with `PREFER_FAST_BUILD`
+/// (`VICTORY_HW_BVH_DYNAMIC=1`, off by default) so animated characters and
+/// vehicles stay in sync with their Xbox BVH4 nodes and `prim_remap`.
+pub(crate) fn dynamic_blases() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_BVH_DYNAMIC").is_some_and(|v| v == "1"))
+}
+
 /// Enable safe epoch-tracked BLAS slab free-list reclamation + LRU eviction
 /// when `VICTORY_HW_BVH_VRAM_MB` is reached (`VICTORY_HW_BVH_RECLAIM=1`, off
 /// by default; automatically enabled by `VICTORY_HW_BVH_COMPACT=1`). Prevents
@@ -453,12 +462,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     uint src = dir.y + (lo & 0xFFFFu);
-    // In a 128-byte RDNA/Xbox BVH4 instance node, bytes 0..48 hold the
-    // world-to-object (inverse) matrix; bytes 64..112 hold the object-to-world
-    // (forward) 3x4 matrix expected by D3D12_RAYTRACING_INSTANCE_DESC.
-    out_descs.Store4(dst + 0u,  arena_pool.Load4(src + 64u));
-    out_descs.Store4(dst + 16u, arena_pool.Load4(src + 80u));
-    out_descs.Store4(dst + 32u, arena_pool.Load4(src + 96u));
+    // In a 128-byte Xbox Scarlett BVH4 instance node (verified from compiled
+    // DXR traversal `b108..b110`): bytes 0..48 hold the forward Object-to-World
+    // 3x4 matrix expected by D3D12_RAYTRACING_INSTANCE_DESC, while bytes 64..112
+    // hold the inverse World-to-Object transform `(inv_t[3], inv_M[3][3])`.
+    out_descs.Store4(dst + 0u,  arena_pool.Load4(src + 0u));
+    out_descs.Store4(dst + 16u, arena_pool.Load4(src + 16u));
+    out_descs.Store4(dst + 32u, arena_pool.Load4(src + 32u));
     uint id_mask = (arena_pool.Load(src + 48u) & 0x00FFFFFFu) | 0xFF000000u;
     uint contrib_flags = arena_pool.Load(src + 52u) & 0x00FFFFFFu;
     uint blas_addr_256 = arena_pool.Load(src + 60u);
@@ -549,9 +559,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint src = tid * 128u;
     uint dst = tid * 64u;
 
-    out_descs.Store4(dst + 0u,  tlas_src.Load4(src + 64u));
-    out_descs.Store4(dst + 16u, tlas_src.Load4(src + 80u));
-    out_descs.Store4(dst + 32u, tlas_src.Load4(src + 96u));
+    // Xbox Scarlett 128-byte instance node: bytes 0..48 hold the forward
+    // Object-to-World 3x4 matrix; bytes 64..112 hold `(inv_t[3], inv_M[3][3])`.
+    out_descs.Store4(dst + 0u,  tlas_src.Load4(src + 0u));
+    out_descs.Store4(dst + 16u, tlas_src.Load4(src + 16u));
+    out_descs.Store4(dst + 32u, tlas_src.Load4(src + 32u));
     uint raw_id_mask = tlas_src.Load(src + 48u);
     uint id_mask = (preserve_flags != 0u) ? raw_id_mask : ((raw_id_mask & 0x00FFFFFFu) | 0xFF000000u);
     uint raw_contrib_flags = tlas_src.Load(src + 52u);
@@ -1088,6 +1100,10 @@ pub(crate) struct HwBvhManager {
     blas_compacted_count: u64,
     blas_saved_bytes: u64,
     blas_evicted_count: u64,
+    /// Dynamic/skinned BLAS addresses written by compute shaders since last TLAS sync.
+    dirty_blases: std::collections::HashSet<u64>,
+    /// Total dynamic BLAS rebuilds performed (`VICTORY_HW_BVH_DYNAMIC=1`).
+    dynamic_rebuilds: u64,
 }
 
 // SAFETY: D3D12 device and resource COM interfaces are free-threaded.
@@ -1141,6 +1157,8 @@ impl HwBvhManager {
             blas_compacted_count: 0,
             blas_saved_bytes: 0,
             blas_evicted_count: 0,
+            dirty_blases: std::collections::HashSet::new(),
+            dynamic_rebuilds: 0,
         };
         // Pre-build the fallback empty TLAS synchronously on a one-shot direct
         // queue so `self.tlas` is 100% GPU-ready before any direct or async
@@ -1255,6 +1273,8 @@ impl HwBvhManager {
             blas_compacted_count: 0,
             blas_saved_bytes: 0,
             blas_evicted_count: 0,
+            dirty_blases: std::collections::HashSet::new(),
+            dynamic_rebuilds: 0,
         })
     }
 
@@ -2271,6 +2291,7 @@ impl HwBvhManager {
         node_count: u32,
         node_base_offset: u32,
         opacity: BlasOpacity,
+        allow_compact: bool,
         frame: u64,
     ) -> Option<u64> {
         if node_count == 0 {
@@ -2327,7 +2348,14 @@ impl HwBvhManager {
         );
         pool_buf.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let aligned_remap = align_up(remap_bytes, 16) as u32;
-        let prim_remap_off = if u64::from(self.remap_next) + u64::from(aligned_remap) <= REMAP_POOL_BYTES {
+        let reuse_off = self
+            .blases
+            .get(&blas_addr)
+            .filter(|old| tri_count <= old.tri_count && old.prim_remap_off >= REMAP_PRIM_START)
+            .map(|old| old.prim_remap_off);
+        let prim_remap_off = if let Some(off) = reuse_off {
+            off
+        } else if u64::from(self.remap_next) + u64::from(aligned_remap) <= REMAP_POOL_BYTES {
             let off = self.remap_next;
             self.remap_next += aligned_remap;
             off
@@ -2402,8 +2430,13 @@ impl HwBvhManager {
                 },
             },
         ];
-        let mut blas_flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
-        if compact_on() {
+        let do_compact = allow_compact && compact_on();
+        let mut blas_flags = if allow_compact {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+        } else {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+        };
+        if do_compact {
             blas_flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
         }
         let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -2454,7 +2487,7 @@ impl HwBvhManager {
         uav_barrier(list, &scratch.res);
 
         // Emit compacted-size postbuild info into this frame's compaction ring slot.
-        if compact_on() {
+        if do_compact {
             let slot = (frame % 3) as usize;
             if let Some(ring) = self.ensure_compact_ring() {
                 let cslot = &mut ring[slot];
@@ -3674,6 +3707,7 @@ pub(crate) fn sync_frame_in_place(
                     elem_count,
                     elem_offset,
                     opacity,
+                    true,
                     frame,
                 )
                 .is_some()
@@ -3684,6 +3718,55 @@ pub(crate) fn sync_frame_in_place(
                     BlasOpacity::Mixed => mgr.blas_mixed += 1,
                 }
                 built_this_frame += 1;
+            }
+        }
+    }
+    if first_this_frame && dynamic_blases() && !mgr.dirty_blases.is_empty() {
+        let dirty: Vec<u64> = mgr.dirty_blases.iter().copied().take(64).collect();
+        for blas_addr in dirty {
+            mgr.dirty_blases.remove(&blas_addr);
+            if !crate::um::resident(blas_addr as usize, 64) {
+                continue;
+            }
+            crate::host::copy_mapped(hdr.as_mut_ptr(), blas_addr as *const u8, 64, false);
+            let version_marks = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+            let elem_count = u32::from_le_bytes(hdr[12..16].try_into().unwrap());
+            let elem_offset = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
+            let version = version_marks & 0xFFFF;
+            let marks = version_marks >> 16;
+            if version != BVH4_VERSION
+                || (marks & BVH4_MARK_BLAS) == 0
+                || (marks & BVH4_MARK_PACKED) != 0
+                || elem_count == 0
+                || elem_count > 65536
+            {
+                continue;
+            }
+            let byte_len = u64::from(elem_count) * BVH4_NODE_BYTES;
+            let blas_nodes_addr = blas_addr + u64::from(elem_offset);
+            if crate::um::resident(blas_nodes_addr as usize, byte_len as usize)
+                && let Some((src_buf, src_off)) = crate::um::mirror_at(blas_nodes_addr, byte_len)
+            {
+                let opacity = classify_blas_opacity(blas_nodes_addr, elem_count);
+                if mgr
+                    .build_blas_direct(
+                        host_list,
+                        &list4,
+                        blas_addr,
+                        u64::from(elem_offset) + byte_len,
+                        frame.max(2),
+                        &src_buf,
+                        src_off,
+                        elem_count,
+                        elem_offset,
+                        opacity,
+                        false,
+                        frame,
+                    )
+                    .is_some()
+                {
+                    mgr.dynamic_rebuilds += 1;
+                }
             }
         }
     }
@@ -3793,6 +3876,7 @@ pub(crate) fn sync_frame_in_place(
                     blas_mixed = mgr.blas_mixed,
                     inst_count,
                     missed = mgr.last_miss_count,
+                    dyn_rebuilds = mgr.dynamic_rebuilds,
                     "hw_bvh: live native DXR 1.1 TLAS active (unified memory)"
                 );
             }
@@ -3800,6 +3884,22 @@ pub(crate) fn sync_frame_in_place(
         }
     }
     (0, 0, false)
+}
+
+/// Marks cached HW BLASes whose header address appears in a compute shader's
+/// `addresses`/`written` UAVs as dirty so `sync_frame_in_place` rebuilds them
+/// (`VICTORY_HW_BVH_DYNAMIC=1`).
+pub(crate) fn mark_written_blases(addresses: &[u64], written: &[u64]) {
+    if !enabled() || !dynamic_blases() {
+        return;
+    }
+    if let Some(mgr) = MANAGER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        for &addr in addresses.iter().chain(written.iter()) {
+            if addr != 0 && mgr.blases.contains_key(&addr) {
+                mgr.dirty_blases.insert(addr);
+            }
+        }
+    }
 }
 
 /// Invalidates a cached HW BLAS when `memory.rs` marks a packed structure gone.

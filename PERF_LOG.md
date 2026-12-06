@@ -180,3 +180,30 @@ Staged release on RX 9060 XT under Proton-CachyOS. The 3440×1440 presenter logg
 The Gaussian presenter compiled in release and passed all seven presenter tests under Proton, including shader compilation. At 3440×1440, the earlier blur build and the Gaussian build both reproduced the title watchdog abort at `+0x2215c35` before the first frame. The user’s release log showed the same failure with FSR 4.1.2 at a 0.5882 render scale and ML frame generation. The main title thread was waiting for startup while the window thread was in its message pump, and the GPU submission lane was idle. The hang persisted with explicit paint validation, with PC mouse capture disabled, and in windowed mode. The paint change was removed. A 2560×1440 run reached gameplay and exited cleanly. No gameplay comparison was made for the Gaussian build.
 
 A screenshot capture from the 16:9 reference run remained stuck in XWayland after that run closed. After terminating the capture, the installed release presented frames at 2560×1440 with frame generation disabled. It also presented at 3440×1440 with FSR 4.1.2, scale 0.5882 and ML frame generation enabled. The 3440×1440 run logged a 2560×1440 center rectangle with blurred sides. No window-handling change was needed.
+
+## VICTORY_HW_BVH_PAYLOAD=1 Bisection Log (2026-12-06)
+
+Target: Lift Top 5 GI RT compute shaders (`~12.1 ms/frame` GPU; live bridge save jumped to `24.7–33.7 FPS`, `29.7–40.4 ms`), currently blocked by visual glitch: **blue & pink glows on the ground + dark moving shadows on the ground and bridge wall**.
+
+### Verified Facts (Bridge Save `SAVES=/mnt/Games/victory/saves-backup-bridge`)
+- `f22a76fcb967ee59` `header=27` alone (`t252` TLAS 0, 2 `AhsPayload`s): **CLEAN**
+- `f22a76fcb967ee59` `header=151` alone (`t252` TLAS 0, 3 `AhsPayload`s, `VICTORY_ASYNC_COMPUTE=0`): **CLEAN**
+- `36f04a4ed0ad1d9b` `header=274` alone (`VICTORY_ASYNC_COMPUTE=0`): **CLEAN**
+- `f22a76fcb967ee59` all headers (`27, 90, 151`): **GLITCHES** -> bug is 100% isolated to `header=90` (`t250` TLAS 1, 8 `AhsPayload`s).
+
+### Ruled Out on `f22a76fcb967ee59` `header=90` (Do NOT Re-Test)
+1. **Step-limit timeout `StatusMask` misclassification (`06f7900`, `e175932`)**: fixed (`0/9` remaining across `gi9/*.bin`); glitch persisted.
+2. **`RAY_FLAG_FORCE_NON_OPAQUE` on `AhsPayload` loops**: tested both forced (`b44dfca`) and respecting `rt.extracted_flags` (`b114[12..13]` opaque bypass); exact same glitch.
+3. **`VICTORY_HW_BVH_FILTER_BOXES=1`** (inverted/detached TLAS parent boxes): tested; exact same glitch.
+4. **`VICTORY_HW_BVH_OPAQUE_SPLIT=0` + `VICTORY_HW_BVH_COMPACT=0`** (2-geometry BLAS split, `preserve_flags`, BLAS compaction): tested; exact same glitch.
+5. **Xbox TLAS instance node `+48`/`+52` field order**: verified against `b107[0]` (`+48` = `InstanceMask` in bits `24..31`), `b110` (`+52` = `InstanceFlags` in bits `24..31`), `b115`/`b121` (`+52` = `InstanceID`, `+48` = `InstanceContributionToHitGroupIndex`).
+6. **`b115..b137` InlineAHS DXIL vs Xbox IR**: audited instruction-for-instruction; all 4 branches match.
+
+### Root Cause Found (`b108..b110` vs `hw_bvh.rs` `TLAS_EXTRACT_INSTANCES_DIRECT`)
+- Disassembly of `f22a76fcb967ee59.bin` `b108[10]` + `b109[0..7]` + `b110[1,3,5]` proved that in a 128-byte Xbox Scarlett BVH4 TLAS instance node, **bytes `64..112` hold the inverse World-to-Object transform in `(inv_tx, inv_ty, inv_tz, inv_M[3][3])` layout** — NOT `float3x4 ObjectToWorld`!
+- `TLAS_EXTRACT_INSTANCES_DIRECT` (`hw_bvh.rs:552`) and `TLAS_EXTRACT_INSTANCES_PAGED` (`hw_bvh.rs:459`) were copying `src + 64u, 80u, 96u` straight into `D3D12_RAYTRACING_INSTANCE_DESC::Transform[3][4]`, scrambling `(inv_tx, inv_ty, inv_tz, inv_M00)` into `row0` of every instance transform.
+- Fixed both shaders to copy `src + 0u, 16u, 32u` (matching `TLAS_EXTRACT_INSTANCES:495` and `pack_xbox_instance:3953`).
+- **Live ground truth from `play.log`:**
+  - `m0_48   = [111.0, 0.0, 0.0, -110.77783, 0.0, 310.0, 0.0, -2930.5723, 0.0, 0.0, 0.01, -35.00885]` -> exact `float3x4 ObjectToWorld`!
+  - `m64_112 = [0.99799854, 9.45346, 3500.885, 0.009009009, 0.0, 0.0, 0.0, 0.0032258066, 0.0, 0.0, 0.0, 100.0]` -> exact `(inv_t[3], inv_M[3][3])`!
+- **Live result with `m0_48` fix + `VICTORY_HW_BVH_FILTER_BOXES=1` + `VICTORY_HW_BVH_DYNAMIC=1` (`f22a76fcb967ee59`):** **100% VISUALLY CLEAN** on bridge save + full city driving stress test (`dyn_rebuilds=9358`, `cached_blases=2175`, `blas_mb=64`, `temp_mb=192`, `evicted=0`, `dropped=0.0`, `15.7–17.6 FPS` at `5.4k–9.7k` draws in dense city driving). Ready to verify all GI shaders together (`VICTORY_HW_BVH_PAYLOAD=1` without `_ONLY`).
