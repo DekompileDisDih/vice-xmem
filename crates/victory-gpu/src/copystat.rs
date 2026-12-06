@@ -774,6 +774,8 @@ fn log_memory() {
         target: "stats",
         stale_views = crate::descriptor::host::STALE_MADE[0].load(Relaxed),
         stale_slots = crate::descriptor::host::STALE_MADE[1].load(Relaxed),
+        bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
+        bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"
     );
     {

@@ -377,6 +377,19 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Whether the flights in the air are settled before a draw of the title's
+/// bake reads its textures from title memory (`VICTORY_BAKE_SETTLE`, on
+/// unless `0`). Port from Darner 150de10, `darner-gpu/src/draw.rs`
+/// `bake_settle` (there: skin with colour noise like TV static at night).
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: settles before bake draws ([`bake_settle`]) and the
+/// microseconds they took.
+pub(crate) static BAKE_SETTLES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// A run of indirect records clamped in one pass ([`windows`]): the host
 /// copy they came from (its number), their kind and stride, the offset of
 /// the first in that copy, how many, and the list's scratch buffer that
@@ -3661,6 +3674,16 @@ impl State {
                 noted || BAKE_SERVED.load(Ordering::Relaxed) != writes + 1
             }
         });
+        // The flights in the air settled first (`VICTORY_BAKE_SETTLE`): the
+        // pass reads the bake's textures from title memory on the CPU, which
+        // GPU work still in the air may be writing (under unified memory it
+        // writes title memory itself): colour noise like TV static on skin.
+        if is_bake && bake_settle() {
+            let settling = std::time::Instant::now();
+            crate::host::settle_for_fence();
+            BAKE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+            BAKE_SETTLES[1].fetch_add(settling.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let began = crate::clock::Instant::now();
         // Discover without touching host resources. Incomplete discovery
         // keeps the broad pass first. A failed early preparation also
