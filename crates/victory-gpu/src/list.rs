@@ -810,7 +810,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .host
             .as_ref()
             .is_some_and(|host| host.is_compute != want_compute);
-        if wrong_type || (list.borrow_recording && list.host.is_none()) {
+        if wrong_type || (list.host.is_none() && crate::host::host().is_some()) {
             list.host = fresh_list(list.kind == 2);
             if list.host.is_none() {
                 crate::host::fail(format_args!("no command list for the next recording"));
