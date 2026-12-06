@@ -1235,6 +1235,12 @@ pub(crate) struct HostTexture {
     /// placed R9G9B9E5 views can sample this R32_UINT texture directly
     /// without a staging copy (`VICTORY_DIRECT_ALIAS=1`).
     pub(crate) castable_r9g9b9e5: bool,
+    /// True once at least one real upload (`ahead::finish` or
+    /// `PreludeUpload::finish_refresh`) has been scheduled/completed for this
+    /// host texture. Prevents `texture_slots_flip` / `levels_unclamp_after`
+    /// from exposing raw recycled `pool.rs` VRAM when `Staging::refresh()`
+    /// aborts or before top mips have landed on the GPU.
+    pub(crate) ever_uploaded: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last.
@@ -3268,7 +3274,13 @@ impl HostTexture {
             piece,
             leaving_alone: Default::default(),
             castable_r9g9b9e5: false,
+            ever_uploaded: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn mark_uploaded(&self) {
+        self.ever_uploaded
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3426,6 +3438,48 @@ pub(crate) fn in_existing_heap(
 }
 
 /// A title texture's host copy if it is made; not made here.
+/// Whether `this` has a host copy whose contents are ready to be exposed to
+/// shaders (either host-owned/GPU-written, or at least one real CPU upload has
+/// been scheduled/completed). Returns `false` for a title-written texture whose
+/// host copy has never been uploaded (e.g. `Staging::refresh` aborted), so
+/// `texture_slots_flip` never exposes raw recycled `pool.rs` VRAM.
+#[cfg(windows)]
+pub(crate) fn copy_ready_for_flip(this: This) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if this.is_null()
+        || !title_fills(this)
+        || crate::texture::host_wrote(this as usize)
+        || alias_of(this).is_some()
+    {
+        return true;
+    }
+    let Some(copy) = made_copy(this) else {
+        return false;
+    };
+    copy.gpu_written.any_submitted() || copy.ever_uploaded.load(Acquire)
+}
+
+/// Whether `this`'s host copy has actually received uploaded levels covering
+/// `whole`, so unclamping `partly_shown` to `whole` will not expose unuploaded
+/// top mips.
+#[cfg(windows)]
+pub(crate) fn copy_uploaded_covers(this: This, whole: u32) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    let Some(copy) = made_copy(this) else {
+        return false;
+    };
+    if copy.gpu_written.any_submitted() {
+        return true;
+    }
+    if !copy.ever_uploaded.load(Acquire) {
+        return false;
+    }
+    copy.holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|h| h.first <= whole.max(copy.base))
+}
+
 #[cfg(windows)]
 pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {

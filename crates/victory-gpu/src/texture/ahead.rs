@@ -373,6 +373,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
+        job.copy.mark_uploaded();
         job.staging.note_held();
         job.copy.ahead.store(DONE, std::sync::atomic::Ordering::Release);
         if super::ledger::on() {

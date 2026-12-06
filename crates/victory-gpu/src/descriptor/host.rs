@@ -319,10 +319,22 @@ pub(crate) fn levels_changed_after(start: u64) {
     RESHOWN_AFTER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((after, start));
+        .push((after, start, None));
 }
 
-static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Updates the partial-mip clamp on `resource` to `whole` and triggers
+/// [`levels_changed`] only once the submissions begun so far have finished on
+/// the GPU and uploaded levels cover `whole`, avoiding any 1-frame flash of
+/// unuploaded top mips.
+pub(crate) fn levels_unclamp_after(resource: usize, start: u64, whole: u32) {
+    let after = crate::host::submissions().0;
+    RESHOWN_AFTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((after, start, Some((resource, whole))));
+}
+
+static RESHOWN_AFTER: Mutex<Vec<(u64, u64, Option<(usize, u32)>)>> = Mutex::new(Vec::new());
 
 /// Starts of placed textures whose host copy was let go to move it out of a
 /// texture block being emptied (`crate::resource` `move_out`): their slots are
@@ -2776,9 +2788,21 @@ impl HostHeap {
             if !after.is_empty() {
                 let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
-                after.retain(|&(at, start)| {
+                after.retain(|&(at, start, unclamp)| {
                     if at <= finished {
-                        now.push(start);
+                        if let Some((res, whole)) = unclamp {
+                            if crate::resource::copy_uploaded_covers(
+                                res as crate::object::This,
+                                whole,
+                            ) && crate::resource::show_whole_from(
+                                res as crate::object::This,
+                                whole,
+                            ) {
+                                now.push(start);
+                            }
+                        } else {
+                            now.push(start);
+                        }
                     }
                     at > finished
                 });
@@ -3093,6 +3117,25 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            // Guard against exposing raw recycled `pool.rs` VRAM when a
+            // title-written texture's upload aborted at submission time.
+            let target_res = match &view {
+                View::Placed(false, resource, desc) if resource[0] != 1 => {
+                    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                    Some(
+                        crate::resource::placed_known(address, resource)
+                            .map(|p| p.this()),
+                    )
+                }
+                View::Shader(res, _) => Some(Some(*res as crate::object::This)),
+                _ => None,
+            };
+            if let Some(maybe_res) = target_res
+                && !maybe_res.is_some_and(crate::resource::copy_ready_for_flip)
+            {
+                LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
+                continue;
             }
             if !self.sampler && sampler_in_views(&view, "a waiting slot flipped") {
                 continue;

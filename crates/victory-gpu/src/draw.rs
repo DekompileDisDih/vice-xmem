@@ -4193,7 +4193,18 @@ impl State {
                         crate::resource::texture_at_made(address, &resource)
                     };
                     if let Some(texture) = texture {
-                        shown_changed = crate::resource::show_whole_from(texture.this(), from);
+                        let cur = crate::resource::shown_whole_from(texture.this());
+                        if cur > from {
+                            // Relaxing the partial-mip clamp to sharper top mips: defer until
+                            // this submission's GPU upload covering `from` has landed so we
+                            // never flash unuploaded black top mips for 1-3 frames.
+                            let raw = texture.this() as usize;
+                            list.defer_host(move || {
+                                crate::descriptor::host::levels_unclamp_after(raw, address, from);
+                            });
+                        } else {
+                            shown_changed = crate::resource::show_whole_from(texture.this(), from);
+                        }
                     }
                 }
             }

@@ -1590,7 +1590,12 @@ impl GpuWritten {
     /// ([`GpuWritten::record`]) is submitted.
     pub(crate) fn submit(&self, written: u64) {
         self.submitted
-            .fetch_or(written, std::sync::atomic::Ordering::Relaxed);
+            .fetch_or(written, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether any subresource has been written by a submitted GPU copy/resolve.
+    pub(crate) fn any_submitted(&self) -> bool {
+        self.submitted.load(std::sync::atomic::Ordering::Acquire) != 0
     }
 
     /// Of the `count` subresources from `first` on, those that copies and
@@ -1739,6 +1744,7 @@ impl PreludeUpload {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
         self.staging.note_held();
+        self.copy.mark_uploaded();
         let levels = self
             .staging
             .dirty_levels
