@@ -3881,6 +3881,8 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Bytes of first uploads let past a full card in this pass (D3).
+        let mut first_bytes = 0u64;
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         let baking = crate::texture::BAKING.get();
@@ -4268,6 +4270,31 @@ impl State {
                     has_its_texture = _pin.is_some();
                     if let (Some(m), Some((_, new))) = (&mut measure, &_pin) {
                         m.admitted[usize::from(*new)] += 1;
+                    }
+                }
+                // A slot with no texture of its own yet draws black or
+                // gray (a face): a bounded number of such first uploads is
+                // let just past the line (`resource::room_for_first_upload`,
+                // `VICTORY_TEXTURE_FIRST_UPLOAD_MB`; D3, from Darner
+                // 150de10 draw.rs 4920-4945). The bytes this pass let past
+                // since the card was last asked count as used.
+                if !has_its_texture
+                    && let Some(len) = heap
+                        .handle(index)
+                        .and_then(crate::descriptor::view)
+                        .and_then(|view| match view {
+                            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                                crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))
+                            }
+                            _ => None,
+                        })
+                {
+                    if crate::resource::room_for_first_upload(
+                        memory.map(|[b, used, f, r]| [b, used + first_bytes, f, r]),
+                        len,
+                    ) {
+                        first_bytes += len;
+                        has_its_texture = true;
                     }
                 }
                 if !has_its_texture {

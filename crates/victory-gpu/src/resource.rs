@@ -2034,10 +2034,86 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             let ceiling = room_cap_percent().max(pct);
             used < budget / 100 * ceiling
                 && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
-                    < budget / 100 * pct
+                    < (budget / 100 * pct).saturating_sub(face_headroom())
         }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// The allowance over the texture line ([`room_percent`]) for first uploads
+/// of slots that show no texture of theirs yet ([`room_for_first_upload`]):
+/// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0 to 512; 0: off, as
+/// before). Port from Darner 150de10, `darner-gpu/src/resource.rs`
+/// `first_upload_allowance_mb`.
+#[cfg(windows)]
+fn first_upload_allowance() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .min(512)
+    }) << 20
+}
+
+/// Headroom kept under the texture line for those first uploads: the
+/// ordinary queue ([`room`]) stops this much earlier, so it does not spend
+/// the room before a slot that draws black (a face) gets its texture.
+/// `VICTORY_FACE_HEADROOM_MB` (default 256, 0 to 512); none while the
+/// allowance is off. Darner 150de10 `face_headroom_bytes`.
+#[cfg(windows)]
+fn face_headroom() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if first_upload_allowance() == 0 {
+        return 0;
+    }
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_FACE_HEADROOM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            .min(512)
+    }) << 20
+}
+
+/// Since the start: first uploads let past a full card
+/// ([`room_for_first_upload`]), their bytes, and those refused.
+pub(crate) static FIRST_UPLOADS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether a texture of `reserve` bytes for a slot that shows no texture of
+/// its own yet (it draws black or gray until it has one, typically a face)
+/// may be made although [`room`] says the card has none: while the card's
+/// use, counted as [`room`] counts it, stays under the line plus
+/// [`first_upload_allowance`], and all of it under
+/// [`room_cap_percent`] of the budget (past the budget the system moves card
+/// memory into the PC's). Simplified from Darner 150de10
+/// `room_for_first_upload` / `first_upload_decision`: no explicit byte
+/// budget, no park, no ceiling of 80 % on the copies alone (xmem's line is
+/// on the card's use).
+#[cfg(windows)]
+pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let allowance = first_upload_allowance();
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if allowance == 0 {
+        return false;
+    }
+    let free = crate::pool::texture_room();
+    let counted = used.saturating_sub(free) + targets_room_kept();
+    let line = budget / 100 * room_percent() + allowance;
+    let whole = used.saturating_add(reserve.saturating_sub(free)) < budget / 100 * room_cap_percent();
+    let ok = whole && counted.saturating_add(reserve) < line;
+    if ok {
+        FIRST_UPLOADS[0].fetch_add(1, Relaxed);
+        FIRST_UPLOADS[1].fetch_add(reserve, Relaxed);
+    } else {
+        FIRST_UPLOADS[2].fetch_add(1, Relaxed);
+    }
+    ok
 }
 
 /// The bytes of the card's memory the texture queue leaves free for
