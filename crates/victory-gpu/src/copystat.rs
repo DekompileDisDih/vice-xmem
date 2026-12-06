@@ -769,6 +769,13 @@ fn log_memory() {
         shared_used_mb = crate::two(mb(card[3])),
         "textures"
     );
+    // The counters of the texture fixes ported from Darner (branch textur-fixes), since the start.
+    tracing::info!(
+        target: "stats",
+        stale_views = crate::descriptor::host::STALE_MADE[0].load(Relaxed),
+        stale_slots = crate::descriptor::host::STALE_MADE[1].load(Relaxed),
+        "texture_fixes"
+    );
     {
         let [textures, staging] = pool;
         tracing::info!(
