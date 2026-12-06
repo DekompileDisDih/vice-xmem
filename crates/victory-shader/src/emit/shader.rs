@@ -902,6 +902,10 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        if super::TEST_DIRECTORY_LOADS.get().is_some() {
+            super::TEST_DIRECTORY_LOADS.set(Some(self.m.test_live_pure_loads()));
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).

@@ -1,0 +1,69 @@
+name: Problem report
+description: A crash, a hang, a build error or something not working
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Text only: **no screenshots, videos, frame captures, shaders, dumps or game files.**
+        Logs can contain your user name in file paths; replace it if you prefer.
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead. How often does it happen?
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "Output of: git log -1 --format='%h (%cs)'. No git or no clone (a ZIP or a build from someone else)? Write where you got it and the date."
+      placeholder: "1152b9c (2026-12-03), or: ZIP of main, downloaded 2026-12-03"
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and system
+      description: |
+        Run this and paste the output:
+        `lspci | grep -E 'VGA|3D'; grep -m1 'model name' /proc/cpuinfo; free -h; uname -r; grep PRETTY_NAME /etc/os-release`
+        If `lspci` is not available, run the rest and type your graphics card's name.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: runtime
+    attributes:
+      label: Proton or Wine version
+      placeholder: Proton Experimental, GE-Proton11-15, Wine 11.22
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Your settings
+      description: |
+        Output of `grep -v '^#\|^GAME=' run.conf | grep .`, and anything you add to the start command.
+      render: text
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Game log
+      description: |
+        Attach `local/run/last.log` (drag the file here) right after the problem, before starting the game again.
+        For a build or setup error, paste the first error and the lines around it, or attach `deps/mesa.log` / `deps/vkd3d.log`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: kernel
+    attributes:
+      label: Kernel log (crashes, freezes, "device removed")
+      description: |
+        If available: output of `journalctl -k -b | grep -i amdgpu | tail -60`. If you had to reboot, use `-b -1`.
+      render: text

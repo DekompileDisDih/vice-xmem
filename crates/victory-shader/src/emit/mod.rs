@@ -241,9 +241,21 @@ pub fn cluster_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Share guest page-directory entries across proven in-page offsets.
+pub fn reuse_guest_pages() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REUSE_GUEST_PAGES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_REUSE_GUEST_PAGES").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_REUSE_GUEST_PAGES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECTORY_LOADS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// The clean-up passes that run over a translated program before it is

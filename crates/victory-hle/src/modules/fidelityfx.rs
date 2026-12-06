@@ -351,6 +351,11 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
     }
     let mut available = Vec::new();
     let mut fallback_3_1 = None;
+    let mut held_4_1 = None;
+    // VICTORY_FSR_PROVIDER=3.1: the analytic FSR 3.1 upscaler even where the
+    // FSR 4.1 network is offered (a card without matrix units runs that one
+    // slowly; 3.1 costs a fraction of it).
+    let prefer_3_1 = std::env::var("VICTORY_FSR_PROVIDER").is_ok_and(|v| v.trim().starts_with('3'));
     for (id, name) in ids.into_iter().zip(names).take(count as usize) {
         if !name.is_null() {
             // SAFETY: NUL-terminated name owned by the SDK.
@@ -358,7 +363,10 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
                 .to_string_lossy()
                 .into_owned();
             if is_fsr_4_1(&name) {
-                return Ok((id, name));
+                if !prefer_3_1 {
+                    return Ok((id, name));
+                }
+                held_4_1 = Some((id, name.clone()));
             }
             if name.starts_with("3.1.") {
                 fallback_3_1 = Some((id, name.clone()));
@@ -367,6 +375,13 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
         }
     }
     if let Some(provider) = fallback_3_1 {
+        return Ok(provider);
+    }
+    if let Some(provider) = held_4_1 {
+        tracing::warn!(
+            "VICTORY_FSR_PROVIDER=3.1: no 3.1 provider offered; using {}",
+            provider.1
+        );
         return Ok(provider);
     }
     Err(format!(

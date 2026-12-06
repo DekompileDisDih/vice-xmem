@@ -180,6 +180,14 @@ pub(crate) enum Term {
 
 #[cfg(test)]
 impl Module {
+    pub(crate) fn test_live_pure_loads(&self) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|id| self.pure_loads.contains(id))
+            .count()
+    }
+
     pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
         let V::Inst(i) = call else { return None };
         let Op::Call(_, args) = &self.insts[i as usize].op else {
@@ -510,7 +518,19 @@ impl Module {
         let Op::Bin(op, a, b) = self.insts[i as usize].op else {
             return (0, 0);
         };
-        let Some(k) = integer(b) else { return (0, 0) };
+        let k = if let Some(k) = integer(b) {
+            k
+        } else if op == Bin::Shl {
+            // The console lowering masks a shift count before shifting.
+            // An inline shift is still constant before folding that mask.
+            let (bits, k) = self.low_bits_of(b, depth - 1);
+            if bits != 32 {
+                return (0, 0);
+            }
+            k
+        } else {
+            return (0, 0);
+        };
         let (bits, low) = self.low_bits_of(a, depth - 1);
         match op {
             Bin::And => (bits.max(k.trailing_zeros()), low & k),

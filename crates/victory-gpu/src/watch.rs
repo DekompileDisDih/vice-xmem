@@ -1171,8 +1171,9 @@ pub(crate) fn nothing_new(
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
 
-/// The blocks a thread holding [`GUARDS`] shared is changing the state of
-/// (renderer port #6): a bit each, set by who changes it
+/// The blocks a thread is changing the state of (holding [`GUARDS`] shared,
+/// or materializing lazy pages in [`reading`]/[`kernel_writing`] before
+/// taking [`GUARDS`]; renderer port #6): a bit each, set by who changes it
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
@@ -1724,7 +1725,7 @@ pub(crate) fn look_at_holes() {
     const PARTS: usize = 100;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let blocks: Vec<usize> = {
-        let g = guards();
+        let g = guards_shared();
         let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
         let part: Vec<usize> = g
             .held
@@ -2193,6 +2194,7 @@ fn guard_shared(
             let mut claims = Claims::wait_for(&[block]);
             if g.protected.contains(block)
                 && !g.clean.contains(block)
+                && cleanable(block)
                 && cover(&g, block, block + 1, Some(&mut claims))
             {
                 g.clean.insert(block);
@@ -2217,21 +2219,29 @@ fn guard_shared(
     written
 }
 
+/// Max blocks claimed at once by [`protect_claimed`] so faulting title threads
+/// wait on at most a small chunk rather than an entire multi-megabyte run.
+const PROTECT_CHUNK: usize = 32;
+
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
 /// claims can be had now, each run, its other views' blocks only where their
 /// claims can be had too.
-fn protect_claimed(g: &Guards, from: usize, to: usize) {
-    let mut claims = Claims::none();
-    let mut start = None;
-    for block in from..to {
-        if claims.try_one(block) {
-            start.get_or_insert(block);
-        } else if let Some(s) = start.take() {
-            protect_run(g, s, block, &mut claims);
+fn protect_claimed(g: &Guards, mut from: usize, to: usize) {
+    while from < to {
+        let chunk_end = (from + PROTECT_CHUNK).min(to);
+        let mut claims = Claims::none();
+        let mut start = None;
+        for block in from..chunk_end {
+            if claims.try_one(block) {
+                start.get_or_insert(block);
+            } else if let Some(s) = start.take() {
+                protect_run(g, s, block, &mut claims);
+            }
         }
-    }
-    if let Some(s) = start {
-        protect_run(g, s, to, &mut claims);
+        if let Some(s) = start {
+            protect_run(g, s, chunk_end, &mut claims);
+        }
+        from = chunk_end;
     }
 }
 
@@ -2296,6 +2306,13 @@ pub(crate) const MANY_VIEWS: usize = 64;
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// A block may be told clean only where every other view of its page can be
+/// made read-only: [`elsewhere`] leaves out pages shown in more than
+/// `MANY_VIEWS` views, so a block of one of those is never clean.
+fn cleanable(block: usize) -> bool {
+    !crate::inplace::shown_in_many_views(block * BLOCK)
+}
+
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
 /// cannot be (the kernel writes through it now, or the runtime is changing
@@ -2307,6 +2324,15 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
+    // Every caller gets this, not only the one that inserts the bit: a page
+    // with more views than `MANY_VIEWS` is not one `elsewhere` walks, so the
+    // loop below finds nothing to do and the bit a `protect` path set stays.
+    for block in from..to {
+        if !cleanable(block) {
+            all = false;
+            g.clean.remove(block);
+        }
+    }
     for (page, others) in elsewhere(from * BLOCK, (to - from) * BLOCK) {
         let block = page / BLOCK;
         if !g.protected.contains(block) {
@@ -2595,15 +2621,22 @@ pub fn writing(at: usize, len: usize) {
 }
 
 pub fn reading(at: usize, len: usize) {
-    let mut pending = false;
-    crate::um::lazy::each_pending(at, len, |_| pending = true);
-    if !pending {
+    let mut saw_pending = false;
+    let mut made = 0;
+    crate::um::lazy::each_pending(at, len, |page| {
+        saw_pending = true;
+        let block = page / BLOCK;
+        let _claim = Claims::wait_for(&[block]);
+        if !PROTECTED.any(block, block + 1) {
+            made += u64::from(crate::um::lazy::materialize(page));
+        }
+    });
+    if !saw_pending {
         return;
     }
     let g = guards_timed();
-    let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
-        made += u64::from(crate::um::lazy::materialize(page))
+        made += u64::from(crate::um::lazy::materialize(page));
     });
     crate::um::lazy::for_kernel(made);
     open(&g, at, at.saturating_add(len));
@@ -2621,11 +2654,18 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let mut made = 0;
+    crate::um::lazy::each_pending(at, len, |page| {
+        let block = page / BLOCK;
+        let _claim = Claims::wait_for(&[block]);
+        if !PROTECTED.any(block, block + 1) {
+            made += u64::from(crate::um::lazy::materialize(page));
+        }
+    });
     {
         let mut g = guards_timed();
-        let mut made = 0;
         crate::um::lazy::each_pending(at, len, |page| {
-            made += u64::from(crate::um::lazy::materialize(page))
+            made += u64::from(crate::um::lazy::materialize(page));
         });
         crate::um::lazy::for_kernel(made);
         open(&g, at, at.saturating_add(len));
@@ -3942,12 +3982,16 @@ mod tests {
     }
 
     /// The section of [`two_views`] is closed and its views unmapped; the
-    /// guard is told they are gone first.
+    /// guard is told they are gone first, as the runtime tells it
+    /// ([`title_memory_unmapping`]). Told only of a remapping, the blocks
+    /// stayed known as views ([`VIEWS`]): memory the next test was given at
+    /// the address was not asked about, as view memory the kernel would
+    /// refuse.
     fn drop_views(section: usize, views: &[usize], bytes: usize) {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
-            title_memory_remapped(view, bytes);
+            title_memory_unmapping(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -4240,10 +4284,30 @@ mod tests {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        assert!(
+            !guards().clean.contains(one / BLOCK),
+            "its other views stay writable, so it is not covered and not clean"
+        );
         assert!(writable(two), "another view of it is left alone");
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        title_memory_remapped(filler, MANY_VIEWS * BLOCK);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A page shown in more than `MANY_VIEWS` views is not cleanable: its
+    /// other views are left writable, so [`cover`] cannot cover it and a
+    /// block of it must never be told clean.
+    #[test]
+    fn a_page_of_many_views_is_not_cleanable() {
+        let (section, one, two) = two_views(BLOCK);
+        assert!(cleanable(one / BLOCK), "two views: coverable");
+        let filler = one + (1 << 45);
+        for n in 0..MANY_VIEWS {
+            crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
+        }
+        assert!(!cleanable(one / BLOCK), "66 views: not coverable");
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
     }

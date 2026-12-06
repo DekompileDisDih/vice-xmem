@@ -28,9 +28,45 @@ ram=$(awk '/MemTotal/{printf "%.0f GB", $2/1048576}' /proc/meminfo)
 os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")
 version=$(git -C "$root" log -1 --format='%h (%cs)' 2>/dev/null)
 git -C "$root" diff --quiet HEAD 2>/dev/null || version="$version, with local changes"
+if [ -n "${s[route]:-}" ]; then
+  route_skip=${s[route_skip]:-30}
+  if [ "$route_skip" = 0 ]; then
+    measured_note="no route warm-up is left out"
+  else
+    measured_note="the first ${route_skip} s of the route are left out"
+  fi
+  route_display=${s[route]}
+  if [ "${s[route_status]:-}" = stopped ]; then
+    banner="INCOMPLETE: route stopped at ${s[route_stopped_at]:-?} s after start; figures are cut at the stop."
+  else
+    banner=""
+  fi
+  # The drive route is experimental: its path and scenes vary between runs.
+  if [ "${s[route]}" = drive ]; then
+    if [ -n "$banner" ]; then
+      banner="$banner
+EXPERIMENTAL: drive figures are not comparable; do not submit them."
+    else
+      banner="EXPERIMENTAL: drive figures are not comparable; do not submit them."
+    fi
+  fi
+elif [ "${s[route_invalid]:-0}" = 1 ] || [ "${s[route_status]:-}" = failed_after_setup ]; then
+  measured_note="INVALID RUN: the route failed after setup; the run is not comparable and should not be submitted"
+  route_display="none (route failed after setup)"
+  banner="INVALID RUN: route failed after setup; do not submit these figures."
+elif [ "${s[route_failed]:-0}" = 1 ]; then
+  measured_note="the route failed to start; the run is timed as a normal benchmark"
+  route_display="none (route failed to start)"
+  banner=""
+else
+  measured_note="the first minute is left out of runs of 2 min or more"
+  route_display="none (free roam)"
+  banner=""
+fi
 cat > "$dir/bench_results.txt" <<TXT
 PortWatch Lab report: https://portwatch-vi.xyz/lab/#report
 Copy each answer into the form. Lines marked "you:" are for you to answer.
+$banner
 
 == What you tested ==
 Build:    VIctory-xmem  (lobomfz/VIctory-xmem in the list)
@@ -45,6 +81,9 @@ Version:  ${version:-you: git log -1 in the build folder}
 Upscaler:     $fsr
 Render:       2560x1440 upscaled to a 3840x2160 output
 Ray tracing:  $([ "$rt" = rt ] && echo On || echo Off)
+Route:        $route_display
+Route status: ${s[route_status]:-not applicable}
+Route stop:   ${s[route_stopped_at]:-not stopped}${s[route_stopped_at]:+ s after start}
 Frame generation, RSR, NIS: none
               you: also check nothing in your driver or desktop adds them
               (AFMF, lsfg-vk, gamescope upscaling).
@@ -59,7 +98,7 @@ Average:      $(get average)
 Lowest:       $(get lowest)    (slowest whole second)
 Highest:      $(get highest)    (quickest whole second)
 1% low:       $(get low_1pct)    (for your notes)
-Measured:     $(get seconds) s, $(get frames) frames (the first minute is left out of runs of 2 min or more;
+Measured:     $(get seconds) s, $(get frames) frames ($measured_note;
               loading screens or menus after it are counted: say so, or run again)
 Frame-time log: not made by this benchmark. The form takes PresentMon, CapFrameX or OCAT recordings.
 

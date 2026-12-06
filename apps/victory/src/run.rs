@@ -48,8 +48,11 @@ fn series_s_output(asked: Option<&str>) -> std::result::Result<Option<String>, S
         .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
     match size {
         Some((w, h)) if w > largest_w || h > largest_h => Err(format!(
-            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes \
-             ({largest_w}x{largest_h}): the title stops at its own check while it starts"
+            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes ({largest_w}x{largest_h}).\n\
+             The title's display buffers come from a block it sizes for 1080p, so at {asked} it\n\
+             stops at its own check while it starts (usually as an exception, or a black window).\n\
+             Use VICTORY_OUTPUT={largest_w}x{largest_h} (or 1280x720) with the Series S profile,\n\
+             or CONSOLE=series-x for {asked}."
         )),
         _ => Ok(None),
     }
@@ -105,7 +108,9 @@ pub fn run(
                     unsafe { std::env::set_var("VICTORY_OUTPUT", &size) };
                 }
                 Ok(None) => {}
-                Err(why) => eprintln!("VIctory: {why}"),
+                // Refused rather than carried on: the title would stop at its
+                // own check while it starts, which reads as a crash.
+                Err(why) => anyhow::bail!("{why}"),
             }
         }
     }
@@ -465,6 +470,14 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
+    }
+    // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
+    // without it): the game's script tick hooked to take the player along.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::bench_route::apply_asked(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -941,5 +954,15 @@ mod series_s_output_tests {
         for asked in ["2560x1440", "3840x2160"] {
             assert!(series_s_output(Some(asked)).is_err(), "{asked}");
         }
+    }
+
+    /// The refusal says what to do about it: the size to use on this profile,
+    /// and the profile to use for the size that was asked for.
+    #[test]
+    fn a_refusal_names_the_way_out() {
+        let why = series_s_output(Some("2560x1440")).unwrap_err();
+        assert!(why.contains("VICTORY_OUTPUT=1920x1080"), "{why}");
+        assert!(why.contains("CONSOLE=series-x"), "{why}");
+        assert!(why.contains("stops at its own check"), "{why}");
     }
 }

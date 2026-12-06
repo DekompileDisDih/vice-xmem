@@ -2,23 +2,102 @@
 //! timed from the first one, and when the time is up the frame about to be
 //! presented, panel included, is saved as `screenshot.png` with the figures
 //! (`bench_stats.txt`) in `VICTORY_BENCH_DIR`, and the game ends.
+//!
+//! With a route (`VICTORY_BENCH_ROUTE`) the frames are timed from the
+//! route's start, after [`bench::ROUTE_SKIPPED_SECONDS`] of route warm-up; a
+//! route that cannot start is not recorded as one and the run is timed and
+//! skipped as a normal benchmark.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use victory_core::bench::{self, Recorder};
+use victory_core::bench::{self, Recorder, Route, RouteState};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+/// The longest a benchmark run waits for its route to start.
+const ROUTE_WAIT: Duration = Duration::from_secs(600);
+
 #[derive(Default)]
 struct Run {
+    /// The first frame presented, while waiting for the route.
+    first: Option<Instant>,
     started: Option<Instant>,
     last: Option<Instant>,
     sampled: Option<Instant>,
     frames: Recorder,
     vram_peak: u64,
     ram_peak: u64,
+    /// Seconds from the route's start to the frame the route stopped on.
+    route_stopped_at: Option<f64>,
+}
+
+/// How a run's route frames are summarized and labelled.
+#[derive(Debug, PartialEq)]
+struct RouteAccounting {
+    ran: bool,
+    failed: bool,
+    invalid: bool,
+    status: &'static str,
+    skip: f64,
+    end: Option<f64>,
+}
+
+/// The accounting for a requested route and its final state.
+fn route_accounting(
+    route: Option<Route>,
+    state: RouteState,
+    stopped_at: Option<f64>,
+) -> RouteAccounting {
+    if route.is_none() {
+        return RouteAccounting {
+            ran: false,
+            failed: false,
+            invalid: false,
+            status: "none",
+            skip: 0.0,
+            end: None,
+        };
+    }
+    match state {
+        RouteState::Pending | RouteState::Failed => RouteAccounting {
+            ran: false,
+            failed: true,
+            invalid: false,
+            status: "failed",
+            skip: 0.0,
+            end: None,
+        },
+        RouteState::FailedAfterSetup => RouteAccounting {
+            ran: false,
+            failed: true,
+            invalid: true,
+            status: "failed_after_setup",
+            skip: 0.0,
+            end: None,
+        },
+        RouteState::Running => RouteAccounting {
+            ran: true,
+            failed: false,
+            invalid: false,
+            status: "ran",
+            skip: bench::ROUTE_SKIPPED_SECONDS,
+            end: None,
+        },
+        RouteState::Stopped => RouteAccounting {
+            ran: true,
+            failed: false,
+            invalid: false,
+            status: "stopped",
+            skip: if stopped_at.is_some_and(|stopped| stopped < bench::ROUTE_SKIPPED_SECONDS) {
+                0.0
+            } else {
+                bench::ROUTE_SKIPPED_SECONDS
+            },
+            end: stopped_at,
+        },
+    }
 }
 
 static RUN: Mutex<Option<Run>> = Mutex::new(None);
@@ -44,8 +123,34 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
         return;
     }
     let now = Instant::now();
+    let route = bench::route();
     with(|r| {
-        r.started.get_or_insert(now);
+        if r.started.is_none() {
+            if route.is_some() {
+                match bench::route_state() {
+                    RouteState::Pending => {
+                        if now.duration_since(*r.first.get_or_insert(now)) < ROUTE_WAIT {
+                            return;
+                        }
+                        tracing::warn!(
+                            "benchmark: the route did not start in {} s; timing a normal run from now",
+                            ROUTE_WAIT.as_secs()
+                        );
+                        bench::set_route_state(RouteState::Failed);
+                    }
+                    RouteState::Failed | RouteState::FailedAfterSetup => {}
+                    RouteState::Running | RouteState::Stopped => {}
+                }
+            }
+            r.started = Some(now);
+        }
+        if route.is_some()
+            && r.route_stopped_at.is_none()
+            && bench::route_state() == RouteState::Stopped
+            && let Some(started) = r.started
+        {
+            r.route_stopped_at = Some(now.duration_since(started).as_secs_f64());
+        }
         if let Some(last) = r.last.replace(now) {
             r.frames.add(now.duration_since(last).as_secs_f64());
         }
@@ -146,8 +251,37 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             Err(e) => tracing::warn!(error = %e, "benchmark: no screenshot"),
         }
     }
+    let route = bench::route();
+    let state = bench::route_state();
     with(|r| {
-        if let Some(s) = r.frames.summary() {
+        if state == RouteState::Stopped
+            && r.route_stopped_at.is_none()
+            && let Some(started) = r.started
+        {
+            r.route_stopped_at = Some(started.elapsed().as_secs_f64());
+        }
+        let accounting = route_accounting(route, state, r.route_stopped_at);
+        if accounting.ran {
+            let route = route.expect("checked above");
+            text.push_str(&format!("route={}\n", route.name()));
+            text.push_str(&format!("route_status={}\n", accounting.status));
+            if let Some(stopped) = r.route_stopped_at {
+                text.push_str(&format!("route_stopped_at={stopped:.1}\n"));
+            }
+            text.push_str(&format!("route_skip={:.0}\n", accounting.skip));
+        } else if accounting.failed {
+            text.push_str("route_failed=1\n");
+            text.push_str(&format!("route_status={}\n", accounting.status));
+            if accounting.invalid {
+                text.push_str("route_invalid=1\n");
+            }
+        }
+        let summary = if accounting.ran {
+            r.frames.summary_between(accounting.skip, accounting.end)
+        } else {
+            r.frames.summary()
+        };
+        if let Some(s) = summary {
             text.push_str(&format!(
                 "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n",
                 s.seconds, s.frames, s.average, s.low_1pct, s.lowest, s.highest
@@ -233,4 +367,77 @@ fn png(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
     chunk(&mut png, b"IDAT", idat);
     chunk(&mut png, b"IEND", &[]);
     png
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_accounting_covers_every_state_and_stop_time() {
+        let none = RouteAccounting {
+            ran: false,
+            failed: false,
+            invalid: false,
+            status: "none",
+            skip: 0.0,
+            end: None,
+        };
+        assert_eq!(route_accounting(None, RouteState::Pending, None), none);
+        assert_eq!(
+            route_accounting(Some(Route::Downtown), RouteState::Failed, None),
+            RouteAccounting {
+                ran: false,
+                failed: true,
+                invalid: false,
+                status: "failed",
+                skip: 0.0,
+                end: None,
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Downtown), RouteState::FailedAfterSetup, None),
+            RouteAccounting {
+                ran: false,
+                failed: true,
+                invalid: true,
+                status: "failed_after_setup",
+                skip: 0.0,
+                end: None,
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Downtown), RouteState::Running, None),
+            RouteAccounting {
+                ran: true,
+                failed: false,
+                invalid: false,
+                status: "ran",
+                skip: 30.0,
+                end: None,
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(42.5)),
+            RouteAccounting {
+                ran: true,
+                failed: false,
+                invalid: false,
+                status: "stopped",
+                skip: 30.0,
+                end: Some(42.5),
+            }
+        );
+        assert_eq!(
+            route_accounting(Some(Route::Drive), RouteState::Stopped, Some(10.0)),
+            RouteAccounting {
+                ran: true,
+                failed: false,
+                invalid: false,
+                status: "stopped",
+                skip: 0.0,
+                end: Some(10.0),
+            }
+        );
+    }
 }

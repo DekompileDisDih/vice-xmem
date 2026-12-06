@@ -348,6 +348,12 @@ pub(crate) fn stands_in(this: This) -> bool {
 pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether the title resource `this` is a depth texture. Views of one are
+/// compared, not sampled as colour, so they take no neutral stand-in.
+pub(crate) fn is_depth(this: This) -> bool {
+    !this.is_null() && resource(this).desc.flags & 2 != 0
+}
+
 /// Whether the title asked for both depth and unordered access for `this`.
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {
@@ -1883,16 +1889,32 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             && r.desc.sample_count <= 1;
         // The levels views show, those of the slots shaders
         // pick by index among them.
+        let is_alias = r.host.placed.load(Relaxed) && alias_of(this).is_some();
+        let title_filled = can_pool_or_evict_as_title_filled(fills(&r.desc), is_alias);
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+        if shape_fits && r.host.placed.load(Relaxed) && !is_alias {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
             base = base_level(&r.desc, if first == u32::MAX { 0 } else { first });
         }
         let made_tex = match fit {
-            Some(_) => host_texture_in(&r.desc.from_level(base), r.host.state, clear, false, false),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            Some(_) => host_texture_in(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                false,
+                false,
+                !is_alias,
+            ),
+            None => host_texture_in(
+                &r.desc.from_level(base),
+                r.host.state,
+                clear,
+                false,
+                true,
+                !is_alias,
+            ),
         };
         let Some((texture, castable_r9g9b9e5, override_state)) = made_tex else {
             if fit.is_none() {
@@ -1923,7 +1945,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             HELD[1].fetch_add(host.bytes, Relaxed);
             HELD[3].fetch_add(footprint(&r.desc).map_or(0, |f| f.size), Relaxed);
         }
-        host.filled = fills(&r.desc);
+        host.filled = title_filled;
         if host.filled {
             sweep_members().insert(this as usize);
             KINDS[0].fetch_add(1, Relaxed);
@@ -2028,35 +2050,113 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+#[cfg(any(windows, test))]
+const TARGETS_ROOM_MOST: u64 = 3221225472;
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_MS: u64 = 20_000;
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_STEP: u64 = 64 << 20;
+/// Lower settle floor once the world is actively drawing: above the ~652 MiB
+/// pre-world footprint and below Series S 720p (~1.0-1.25 GiB) and Series X
+/// 1080p (~1.45-1.53 GiB) in-world footprints (neither of which reaches
+/// `TARGETS_ROOM_MOST / 2` = 1,536 MiB).
+#[cfg(any(windows, test))]
+const TARGETS_WORLD_FLOOR: u64 = 768 << 20;
+/// Average draws per frame that distinguish an active world from menus,
+/// pause/map screens, and loading transitions (~7-85 draws/frame in menus,
+/// ~250-420 in pause/reload screens, vs 1,050-7,500+ in gameplay).
+#[cfg(any(windows, test))]
+const WORLD_DRAWS_PER_FRAME: u64 = 1_000;
+/// Duration below [`WORLD_DRAWS_PER_FRAME`] before treating the title as
+/// having left the world (restoring the full pre-world reserve for the next load).
+#[cfg(any(windows, test))]
+const WORLD_LEAVE_MS: u64 = 5_000;
+/// Minimum frames between draw-rate samples to avoid single-frame jitter.
+#[cfg(any(windows, test))]
+const WORLD_SAMPLE_FRAMES: u64 = 10;
+
+#[cfg(any(windows, test))]
+struct TargetsRoomTracker {
+    last_targets: u64,
+    grew_at: u64,
+    sample_frames: u64,
+    sample_drawn: u64,
+    world_since: Option<u64>,
+    non_world_since: Option<u64>,
+    in_world: bool,
+}
+
+#[cfg(any(windows, test))]
+impl TargetsRoomTracker {
+    const fn new() -> Self {
+        Self {
+            last_targets: 0,
+            grew_at: 0,
+            sample_frames: 0,
+            sample_drawn: 0,
+            world_since: None,
+            non_world_since: None,
+            in_world: false,
+        }
+    }
+
+    fn kept(&mut self, targets: u64, frames: u64, drawn: u64, now: u64) -> u64 {
+        if targets >= self.last_targets.saturating_add(TARGETS_SETTLE_STEP) {
+            self.last_targets = targets;
+            self.grew_at = now;
+        } else if targets.saturating_add(TARGETS_SETTLE_STEP) <= self.last_targets {
+            self.last_targets = targets;
+        }
+
+        let df = frames.saturating_sub(self.sample_frames);
+        if df >= WORLD_SAMPLE_FRAMES {
+            let avg_draws = drawn.saturating_sub(self.sample_drawn) / df;
+            self.sample_frames = frames;
+            self.sample_drawn = drawn;
+            if avg_draws >= WORLD_DRAWS_PER_FRAME {
+                self.non_world_since = None;
+                let ws = *self.world_since.get_or_insert(now);
+                if now.saturating_sub(ws) >= TARGETS_SETTLE_MS {
+                    self.in_world = true;
+                }
+            } else {
+                self.world_since = None;
+                let nws = *self.non_world_since.get_or_insert(now);
+                if now.saturating_sub(nws) >= WORLD_LEAVE_MS {
+                    self.in_world = false;
+                }
+            }
+        }
+
+        let settled = now.saturating_sub(self.grew_at) >= TARGETS_SETTLE_MS;
+        let above_legacy = targets >= TARGETS_ROOM_MOST / 2;
+        let above_world = self.in_world && targets >= TARGETS_WORLD_FLOOR;
+        if settled && (above_legacy || above_world) {
+            0
+        } else {
+            TARGETS_ROOM_MOST.saturating_sub(targets)
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    let most = 3221225472;
-    let settle = 20000;
+    use std::sync::atomic::Ordering::Relaxed;
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    // Once render targets have settled (no >= 64 MiB growth for `settle` ms),
+    // Once render targets have settled (no >= 64 MiB growth for `TARGETS_SETTLE_MS`),
     // return the unused reserve back to the texture budget (Vertex / HotScarlett).
-    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    const STEP: u64 = 64 << 20;
-    let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = if targets >= last.saturating_add(STEP) {
-        (targets, now)
-    } else if targets.saturating_add(STEP) <= last {
-        (targets, since)
-    } else {
-        (last, since)
-    };
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
-    if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
-        0
-    } else {
-        most.saturating_sub(targets)
-    }
+    static TRACKER: std::sync::Mutex<TargetsRoomTracker> =
+        std::sync::Mutex::new(TargetsRoomTracker::new());
+    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    tracker.kept(
+        targets,
+        crate::frame::current(),
+        crate::draw::drawn(),
+        crate::host::now_ms(),
+    )
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -2406,6 +2506,107 @@ const IDLE_FRAMES: u64 = 4;
 #[cfg(windows)]
 static QUIET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A look at the textures that may go for the card's memory, spread over
+/// looks: the next sweep member to look at and the idle ones found so far.
+#[cfg(windows)]
+static LAP: std::sync::Mutex<Option<(usize, Vec<Idle>)>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+static LAP_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a look is half done (the sweep then comes back sooner).
+#[cfg(windows)]
+pub(crate) fn lap_open() -> bool {
+    LAP_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn end_lap() {
+    if lap_open() {
+        *LAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        LAP_OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Looks at the sweep's members from where the last look stopped, for at
+/// most `LAP_US` of work, and keeps those that may go. All of them once
+/// every member was looked at; `None` while the lap goes on. Called with
+/// the table of textures locked (`textures`): a member leaves it before it
+/// is freed. What an earlier look found may have gone since: the caller
+/// looks it up in the table again before it lets it go, and `take_idle`
+/// looks again at whether it is idle and held by nothing else.
+#[cfg(windows)]
+fn gather_lap(idle_ms: u64, age: u64) -> Option<Vec<Idle>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    const LAP_US: u128 = 4_000;
+    let began = crate::clock::Instant::now();
+    let mut lap = LAP.lock().unwrap_or_else(|e| e.into_inner());
+    let (from, idle) = lap.get_or_insert_with(|| (0, Vec::new()));
+    let mut stopped = None;
+    loop {
+        // The members are copied out a few at a time and their lock let
+        // go before any texture's `made` is taken: `want_level`,
+        // `take_idle` and `hosted` take `made` first and the members
+        // second. The table of textures the caller holds keeps them alive
+        // (`Drop for Resource` takes a texture out of both under it).
+        let chunk: Vec<usize> = sweep_members().range(*from..).take(256).copied().collect();
+        let Some(&last) = chunk.last() else {
+            break;
+        };
+        for &at in &chunk {
+            // SAFETY: as in `take_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0
+                || !fills(&r.desc)
+                || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if !sole_idle(r, &made, idle_ms) {
+                continue;
+            }
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let second = r.host.protect_to.load(Relaxed) > age;
+            let used = r.host.used.load(Relaxed);
+            idle.push(Idle {
+                order: (u64::from(second) << 32) | (used & 0xffff_ffff),
+                at,
+                bytes: host.bytes,
+                piece: host.piece,
+            });
+        }
+        if chunk.len() < 256 {
+            break;
+        }
+        if began.elapsed().as_micros() >= LAP_US {
+            stopped = Some(last + 1);
+            break;
+        }
+        *from = last + 1;
+    }
+    if let Some(at) = stopped {
+        *from = at;
+        LAP_OPEN.store(true, Relaxed);
+        return None;
+    }
+    LAP_OPEN.store(false, Relaxed);
+    lap.take().map(|(_, idle)| idle)
+}
+
+/// The end of a look that left its lap half done.
+#[cfg(windows)]
+fn lap_goes_on(began: crate::clock::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    SWEPT_US[0].fetch_add(1, Relaxed);
+    SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+}
+
 #[cfg(windows)]
 fn quiet(may: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2726,6 +2927,7 @@ pub(crate) fn let_go_idle() {
     };
     if keep.room == u64::MAX {
         crate::pool::drain(&[]);
+        end_lap();
         // While textures are kept for minutes, a part of them at each look,
         // the next one at the next: a play has over 100,000.
         const PART: usize = 8192;
@@ -2741,42 +2943,14 @@ pub(crate) fn let_go_idle() {
                 gone(host, at, 2);
             }
         }
-    } else if !quiet(open && keep.room == 0) {
-        let found: Vec<usize> = {
-            let members = sweep_members();
-            members
-                .iter()
-                .copied()
-                .filter(|&at| {
-                    // SAFETY: as in `take_idle`.
-                    let r = unsafe { &*(at as *const Resource) };
-                    let used = r.host.used.load(Relaxed);
-                    used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
-                })
-                .collect()
+    } else if lap_open() || !quiet(open && keep.room == 0) {
+        // The look at every texture that may go is spread over looks
+        // (`gather_lap`): ~60,000 of them took the submitting thread 25-66
+        // ms at once with the card at 87 % of its budget. Until the lap is
+        // done nothing is let go here.
+        let Some(mut idle) = gather_lap(idle_ms, age) else {
+            return lap_goes_on(began);
         };
-        let mut idle: Vec<Idle> = found
-            .into_iter()
-            .filter_map(|at| {
-                let r = unsafe { &*(at as *const Resource) };
-                if crate::texture::host_wrote(at) {
-                    return None;
-                }
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                if !sole_idle(r, &made, idle_ms) {
-                    return None;
-                }
-                let host = &made.as_ref()?.0;
-                let second = r.host.protect_to.load(Relaxed) > age;
-                let used = r.host.used.load(Relaxed);
-                Some(Idle {
-                    order: (u64::from(second) << 32) | (used & 0xffff_ffff),
-                    at,
-                    bytes: host.bytes,
-                    piece: host.piece,
-                })
-            })
-            .collect();
         idle.sort_unstable_by_key(|i| i.order);
         looked = idle.len();
         sorted = idle.len();
@@ -2800,6 +2974,9 @@ pub(crate) fn let_go_idle() {
                 .unwrap_or(Fate::Kept)
         };
         for i in idle.iter().filter(|i| fate_of(i) == Fate::Emptied) {
+            if !all.contains(&i.at) {
+                continue;
+            }
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
                 gone(host, i.at, 0);
             }
@@ -2807,6 +2984,9 @@ pub(crate) fn let_go_idle() {
         for i in idle.iter().filter(|i| i.piece.is_none()) {
             if back >= keep.back {
                 break;
+            }
+            if !all.contains(&i.at) {
+                continue;
             }
             if let Some(host) = take_idle(i.at, idle_ms, age, &mut 0) {
                 back += gone(host, i.at, 0);
@@ -2830,6 +3010,9 @@ pub(crate) fn let_go_idle() {
             // For room, only what was idle as long as the textures' own
             // share of the card asks (`host::vram_plan`): the list is in
             // the order of the last use, the longest idle first.
+            if !all.contains(&i.at) {
+                continue;
+            }
             if let Some(host) = take_idle(i.at, keep.room_ms, age, &mut grace) {
                 room += gone(host, i.at, 2);
             }
@@ -3168,17 +3351,46 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 
 /// A GPU write needs a whole copy before it records any commands. Once the
 /// GPU owns any mip, growing from title memory would lose written texels.
+/// If a placed view was allocated from the CPU-filled texture pool, marked
+/// title-filled, or created with a partial mip chain (`base > 0`) before its
+/// aliased source target was registered (view-first order), detach the old
+/// copy onto `REPLACED` BEFORE `want_level()`, allocate a full-mip private
+/// copy, and queue descriptor slot rebuilding for `make_waiting()`.
 #[cfg(windows)]
 pub(crate) fn copy_target(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     if this.is_null() || resource(this).desc.dimension == BUFFER {
         return None;
     }
-    resource(this)
-        .host
-        .copy_destination
-        .store(true, std::sync::atomic::Ordering::Release);
+    let r = resource(this);
+    r.host.copy_destination.store(true, Release);
+    let mut detached = false;
+    if r.host.placed.load(Relaxed) && alias_of(this).is_some() {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_detach = made.as_ref().is_some_and(|(host, _)| {
+            copy_target_needs_detach(true, host.piece.is_some(), host.filled, host.base > 0)
+        });
+        if needs_detach {
+            r.host.wanted.store(0, Relaxed);
+            crate::texture::unstage(this);
+            if let Some(old) = made.take() {
+                if old.0.filled {
+                    sweep_members().remove(&(this as usize));
+                }
+                REPLACED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((crate::host::moment(), old));
+                detached = true;
+            }
+        }
+    }
     want_level(this, 0);
-    host_copy(this)
+    let fresh = host_copy(this);
+    if detached {
+        crate::descriptor::queue_texture_replaced(this as usize, r.data() as u64, fresh.is_some());
+    }
+    fresh
 }
 
 /// Translate the title's mip, array slice and plane to the host copy's layout.
@@ -3222,27 +3434,23 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, false).map(|made| made.0)
 }
 
-/// A host texture like the title's: same description, in GPU memory,
-/// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>)> {
-    host_texture_as(desc, state, clear, false)
+/// Whether a texture may be treated as CPU-filled (eligible for texture-pool
+/// sub-allocation and idle eviction). Placed views that alias a GPU render
+/// target or UAV are filled by GPU copies, never CPU uploads.
+fn can_pool_or_evict_as_title_filled(fills_desc: bool, is_alias: bool) -> bool {
+    fills_desc && !is_alias
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
-#[cfg(windows)]
-fn host_texture_as(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-    reserved: bool,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>)> {
-    host_texture_in(desc, state, clear, reserved, true)
+/// Whether an existing host copy must be detached and replaced with a private,
+/// full-mip, non-pooled allocation when a placed alias view becomes a GPU copy
+/// target (view-first creation order, including partial-mip `base > 0` views).
+fn copy_target_needs_detach(
+    is_alias: bool,
+    is_pooled: bool,
+    is_title_filled: bool,
+    has_partial_mips: bool,
+) -> bool {
+    is_alias && (is_pooled || is_title_filled || has_partial_mips)
 }
 
 #[cfg(windows)]
@@ -3252,6 +3460,7 @@ fn host_texture_in(
     clear: *const c_void,
     reserved: bool,
     grow: bool,
+    allow_pool: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>)> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -3310,7 +3519,8 @@ fn host_texture_in(
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
-    if fills(desc)
+    if allow_pool
+        && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
         && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
@@ -4141,7 +4351,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     {
         return Some(Placed::retain(r as This));
     }
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let record_shard = |r: usize| {
         if shards {
             placed_shard(address, desc)
@@ -4150,9 +4359,18 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
                 .insert((address, *desc), r);
         }
     };
-    if let Some(&r) = map.get(&(address, *desc)) {
-        record_shard(r);
-        return Some(Placed::retain(r as This));
+    let known = || {
+        PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(address, *desc))
+            .map(|&r| {
+                record_shard(r);
+                Placed::retain(r as This)
+            })
+    };
+    if let Some(found) = known() {
+        return Some(found);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -4163,11 +4381,23 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     if address == 0 {
         return None;
     }
+    // The resource is made outside the table's lock: the list threads look
+    // up textures in it all the time, and while one was made under it they
+    // all waited (a timeline of a busy scene: ~40% of the list calls of
+    // 5 ms or more was waiting, most of it for this lock). Those that make
+    // one take turns by `MAKING` and look again under it, so no texture is
+    // made twice (a twin would take the first one's place in `TARGETS_AT`).
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(found) = known() {
+        return Some(found);
+    }
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
     }
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.insert((address, *desc), out as usize);
     record_shard(out as usize);
     crate::texture::placed_in_host_written(address, desc);
@@ -4419,6 +4649,89 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    #[test]
+    fn targets_room_settles_at_720p_but_not_pre_world() {
+        const MIB: u64 = 1 << 20;
+
+        // 1. High-res menu/loading/pause screen holding 1,100 MiB (between 768 and 1,536 MiB)
+        //    with low menu (~80 draws/f) or pause/reload (~400 draws/f) draw counts must NOT
+        //    release the reserve early.
+        let mut menu = TargetsRoomTracker::new();
+        assert_eq!(
+            menu.kept(1_100 * MIB, 0, 0, 1_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+        assert_eq!(
+            menu.kept(1_100 * MIB, 300, 300 * 80, 31_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+        assert_eq!(
+            menu.kept(1_100 * MIB, 600, 300 * 80 + 300 * 400, 61_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+
+        // 2. Series S 720p in-world sequence (~1,260 MiB, ~1,200-3,500 draws/frame):
+        //    stays reserved while settling, releases at 20 s, stays released in smaller
+        //    interiors (~1,200 draws/f), re-arms on +64 MiB growth, and restores full
+        //    reserve after 5 s back in a menu/reload (<1,000 draws/frame).
+        let mut s720 = TargetsRoomTracker::new();
+        // Pre-world menu (652 MiB, 80 draws/f)
+        assert_eq!(
+            s720.kept(652 * MIB, 10, 800, 1_000),
+            TARGETS_ROOM_MOST - 652 * MIB
+        );
+        // First world frame jumps to 1,260 MiB and >=1,000 draws/f
+        let mut frames = 20u64;
+        let mut drawn = 800 + 10 * 3_500;
+        assert_eq!(
+            s720.kept(1_260 * MIB, frames, drawn, 10_000),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // 19.999 s later: still reserved
+        frames += 300;
+        drawn += 300 * 3_500;
+        assert_eq!(
+            s720.kept(1_260 * MIB, frames, drawn, 29_999),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // At 20.000 s: both targets and world settled -> released to 0
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(s720.kept(1_260 * MIB, frames, drawn, 30_000), 0);
+        // Small interior (~1,200 draws/f) and slow <64 MiB creep stay released
+        frames += 150;
+        drawn += 150 * 1_200;
+        assert_eq!(s720.kept(1_320 * MIB, frames, drawn, 36_000), 0);
+        // Crossing +64 MiB step re-arms reserve for 20 s
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(
+            s720.kept(1_324 * MIB, frames, drawn, 40_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 60_000), 0);
+        // Leaving world to menu/save reload (<1,000 draws/f for 5 s) restores full reserve
+        frames += 10;
+        drawn += 10 * 400;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 61_000), 0);
+        frames += 150;
+        drawn += 150 * 80;
+        assert_eq!(
+            s720.kept(1_324 * MIB, frames, drawn, 66_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+
+        // 3. Legacy 1080p/1440p path (>=1,536 MiB) behaves identically to main even without world flag.
+        let mut hi = TargetsRoomTracker::new();
+        assert_eq!(
+            hi.kept(2_350 * MIB, 0, 0, 10_000),
+            TARGETS_ROOM_MOST - 2_350 * MIB
+        );
+        assert_eq!(hi.kept(2_350 * MIB, 0, 0, 30_000), 0);
     }
 
     type Release = extern "system" fn(This) -> u32;
@@ -6271,5 +6584,24 @@ float4 lit() : SV_Target { return 1.0; }
         println!(
             "placed copied: the view placed before the copy holds its blocks with the switch, not without"
         );
+    }
+
+    #[test]
+    fn alias_views_are_not_pooled_or_evicted_as_title_filled() {
+        assert!(can_pool_or_evict_as_title_filled(true, false));
+        assert!(!can_pool_or_evict_as_title_filled(true, true));
+        assert!(!can_pool_or_evict_as_title_filled(false, false));
+        assert!(!can_pool_or_evict_as_title_filled(false, true));
+
+        // View-first alias copy targets detach if previously pooled, title-filled,
+        // or partial-mip (`base > 0`) so descriptor refresh covers every slot kind.
+        assert!(copy_target_needs_detach(true, true, true, false));
+        assert!(copy_target_needs_detach(true, true, false, false));
+        assert!(copy_target_needs_detach(true, false, true, false));
+        assert!(copy_target_needs_detach(true, false, false, true));
+        assert!(!copy_target_needs_detach(true, false, false, false));
+        // Non-alias copy targets keep main's exact behavior.
+        assert!(!copy_target_needs_detach(false, true, true, true));
+        assert!(!copy_target_needs_detach(false, false, true, true));
     }
 }

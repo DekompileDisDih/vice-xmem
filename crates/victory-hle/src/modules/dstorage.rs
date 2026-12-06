@@ -150,7 +150,13 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            files,
+            name: kept.rsplit(['\\', '/']).next().unwrap_or(&kept).to_owned(),
+        },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -274,6 +280,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    name: String,
 }
 
 /// A file as the workers read it: the handle the title opened, and one for
@@ -1299,12 +1306,39 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Names the source on the error path, without consulting the open-file history.
+fn request_source_name(request: &Request) -> &str {
+    if request.source.is_null()
+        || request.options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0
+    {
+        return "unknown";
+    }
+    if request.options & MEMORY_SOURCE != 0 {
+        return "memory";
+    }
+    if request.destination.is_null() {
+        return "unknown";
+    }
+    // SAFETY: as in read_into, the title keeps the file object open until completion.
+    &unsafe { &*request.source.cast::<Instance<File>>() }.state.name
+}
+
+fn request_failure_hint(request: &Request, hr: HRESULT, why: &str) -> &'static str {
+    if hr == INVALID_DATA && why == "zlib" && request.options & MEMORY_SOURCE == 0 {
+        "Invalid compressed data; verify the source file against a known-good copy."
+    } else {
+        ""
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
             options = format_args!("{options:#x}"),
+            source_file = request_source_name(request),
+            hint = request_failure_hint(request, hr, why),
             offset = request.offset,
             source_size = request.source_size,
             destination_size = request.destination_size,
@@ -1504,6 +1538,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         // never learns of a failed read.
         tracing::warn!(
             %error,
+            source_file = request_source_name(request),
             offset = request.offset,
             size = out.len(),
             done,
@@ -1898,6 +1933,43 @@ mod tests {
         let (packed, rc) = zlib_rs::compress_slice(&mut buf, plain, zlib_rs::DeflateConfig::new(6));
         assert_eq!(rc, zlib_rs::ReturnCode::Ok);
         packed.to_vec()
+    }
+
+    #[test]
+    fn corrupt_file_request_identifies_the_source() {
+        let plain = pattern(8192);
+        let mut packed = compress_zlib(&plain);
+        *packed.last_mut().unwrap() ^= 1;
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&bytes);
+        let mut out = vec![0; plain.len()];
+        let r = request(
+            ZLIB,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            file,
+            128,
+            packed.len(),
+        );
+        assert_eq!(request_source_name(&r), "data.bin");
+        assert_eq!(execute(&r), Err(INVALID_DATA));
+        assert!(request_failure_hint(&r, INVALID_DATA, "zlib").contains("verify the source file"));
+        let memory = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: packed.as_ptr().cast(),
+            offset: 0,
+            ..r
+        };
+        assert_eq!(request_source_name(&memory), "memory");
+        assert_eq!(execute(&memory), Err(INVALID_DATA));
+        assert_eq!(request_failure_hint(&memory, INVALID_DATA, "zlib"), "");
+        let invalid = Request {
+            source: std::ptr::null(),
+            ..r
+        };
+        assert_eq!(request_source_name(&invalid), "unknown");
+        assert_eq!(request_failure_hint(&r, E_INVALIDARG, "copying"), "");
     }
 
     #[test]

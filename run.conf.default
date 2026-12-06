@@ -307,6 +307,11 @@ VICTORY_PARTS_ONE_CALL=
 # label: Keep command memory
 VICTORY_KEEP_HOST_BUFFERS=
 
+# With submissions sent ahead (frame generation), the once-a-second sweep waits
+# for the card to drain every 1.5 s, as before. Off: it runs behind flights.
+# label: Drain the card for the sweep
+VICTORY_SWEEP_SETTLE=
+
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 2: typed buffers too. Experimental; shaders are prepared
 # again once after a change.
@@ -343,6 +348,10 @@ VICTORY_BAKE_SOURCES_ONLY=
 # ahead of need. Experimental.
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
+
+# Experimental: reuse immutable page-directory lookups across provably in-page offsets.
+# label: Reuse guest page lookups
+VICTORY_REUSE_GUEST_PAGES=0
 
 # group: Misc
 
@@ -395,6 +404,11 @@ VICTORY_LOG=info
 # Log time spent in Present and DXGI display timestamps.
 # label: Log present timing
 VICTORY_PRESENT_TIMING=
+
+# How many frames of 50 ms or more get a "long frame" line in the run log.
+# choices: 5000|50000
+# label: Long-frame lines
+VICTORY_LONG_FRAMES=50000
 
 # group: Menu
 

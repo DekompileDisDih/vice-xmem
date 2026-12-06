@@ -1,0 +1,28 @@
+name: Feature request or question
+description: An idea, an improvement or a question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a crash, a hang or a build error, use **Problem report** instead.
+        Text only: **no screenshots, videos, frame captures, shaders, dumps or game files.**
+
+  - type: textarea
+    id: request
+    attributes:
+      label: What would you like, or what is your question
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it would help
+      description: What you can't do today, or how you work around it.
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and system
+      description: Only if it depends on them (graphics card, processor, RAM, distro).
+      render: text

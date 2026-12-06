@@ -57,6 +57,17 @@ fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     at.is_multiple_of(4) && words * 4 <= alignment - at
 }
 
+fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
+    let span = 1u32 << bits.min(16);
+    let within = residue & (span - 1);
+    (0..i64::from(span)).contains(&(i64::from(within) + i64::from(offset)))
+}
+
+struct GuestAddress {
+    effective: (V, V),
+    directory: (V, V),
+}
+
 /// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
 /// `ds_swizzle` quad reads with `2`. Off by default.
 pub fn quad_guard_on() -> bool {
@@ -4774,6 +4785,21 @@ impl<'a> Lower<'a> {
         (sum, hi)
     }
 
+    fn guest_address(&mut self, lo: V, hi: V, offset: i32) -> GuestAddress {
+        if offset != 0 && super::reuse_guest_pages() {
+            let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+            if stays_on_guest_page(bits, residue, offset) {
+                // We stay in an aligned band of at most 64 KiB, so the
+                // offset cannot carry or borrow into the high word.
+                let offset = self.s.m.i32(offset as u32);
+                let sum = self.s.m.bin(self.cur, Bin::Add, lo, offset);
+                return GuestAddress { effective: (sum, hi), directory: (lo, hi) };
+            }
+        }
+        let effective = self.address_plus(lo, hi, offset);
+        GuestAddress { effective, directory: effective }
+    }
+
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
     /// it and the byte in that view. A page without a copy reads zeros
@@ -4783,13 +4809,13 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true, 1)
+        let address = self.guest_address(lo, hi, 0);
+        self.memory_view(address, guard, store, true, 1)
     }
 
     fn memory_view(
         &mut self,
-        lo: V,
-        hi: V,
+        address: GuestAddress,
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
@@ -4802,9 +4828,13 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (lo, hi) = address.effective;
+        // Use the same immutable directory entry even when two accesses
+        // have different in-page offsets or different guards.
+        let (page_lo, page_hi) = address.directory;
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
-        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
-        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let low = self.s.m.bin(c, Bin::LShr, page_lo, k16);
+        let high = self.s.m.bin(c, Bin::And, page_hi, k8);
         let high = self.s.m.bin(c, Bin::Shl, high, k16);
         let page = self.s.m.bin(c, Bin::Or, low, high);
         // Inside the directory whatever the address (lanes that do not run
@@ -5069,8 +5099,8 @@ impl<'a> Lower<'a> {
         }
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
-        let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let address = self.guest_address(lo, hi, offset);
+        let (handle, start) = self.memory_view(address, guard, false, true, count);
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let loads = &loads[..count];
@@ -5156,7 +5186,7 @@ impl<'a> Lower<'a> {
             None | Some(Operand::Scalar { .. }) => (word(self, 0)?, word(self, 1)?),
             Some(_) => return Err("a global address with a scalar base"),
         };
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let address = self.guest_address(lo, hi, i32::from(*offset));
         let guard = self.memory_guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -5174,7 +5204,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory_view(address, guard, false, true, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -5196,7 +5226,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory_view(address, guard, true, true, 1);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -5229,7 +5259,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory_view(address, guard, true, true, 1);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -5370,8 +5400,8 @@ impl<'a> Lower<'a> {
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let address = self.guest_address(lo, hi, offset + 4 * i32::from(first));
+            let (h, byte) = self.memory_view(address, None, false, nonuniform, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -19678,6 +19708,96 @@ mod tests {
         assert!(!one_guest_page(4, 0, 4, 4));
         assert!(!one_guest_page(16, 65532, 0, 2));
         assert!(!one_guest_page(16, 1, 0, 2));
+    }
+
+    #[test]
+    fn guest_page_offset_proof_preserves_the_full_page_number() {
+        let (mut accepted, mut rejected) = (0, 0);
+        for bits in 0..=32 {
+            let mask = ((1u64 << bits) - 1) as u32;
+            for base in [0u64, 0xffff, 0xffff_fffc, 0x12_ffff_ffff, u64::MAX] {
+                for align in [0, 4, 12, 0xffff] {
+                    let address = (base & !u64::from(mask)) | u64::from(align & mask);
+                    for offset in [i32::MIN, -65536, -4, 0, 4, 28, 64, 65536, i32::MAX] {
+                        let proven = super::stays_on_guest_page(bits, address as u32, offset);
+                        // independent reference: both ends of the aligned band
+                        // must keep the same page for every compatible base.
+                        let span = 1i64 << bits.min(16);
+                        let position = (address % span as u64) as i64;
+                        let expected = (position + i64::from(offset)).div_euclid(span) == 0;
+                        assert_eq!(proven, expected, "bits={bits}, address={address:#x}, offset={offset}");
+                        if proven {
+                            accepted += 1;
+                            assert_eq!(address >> 16, address.wrapping_add_signed(i64::from(offset)) >> 16);
+                        } else {
+                            rejected += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(accepted > 0 && rejected > 0);
+        assert!(super::stays_on_guest_page(6, 32, -4));
+        assert!(!super::stays_on_guest_page(6, 0, -4));
+        assert!(!super::stays_on_guest_page(16, 65532, 4));
+    }
+
+    #[test]
+    fn guest_page_lookup_survives_interleaved_loads_and_stores() {
+        use crate::emit::{TEST_CLUSTER_GUEST_LOADS, TEST_DIRECTORY_LOADS, TEST_REUSE_GUEST_PAGES};
+        use crate::resource::{Address, MEMORY, Resources};
+        let run = |offsets: &[u32], enabled| {
+            // A thread's 64-byte record, with non-consecutive loads separated by stores.
+            let mut words = vec![0x3404_0086u32, 0x7E06_0284]; // v2 = v0 << 6, v3 = 4
+            for &offset in offsets {
+                words.extend([
+                    0xDC30_8000 | offset, 0x047D_0002, // load v4
+                    0xDC70_8000 | offset, 0x007D_0402, // store v4
+                ]);
+            }
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [32, 1, 1] }),
+                code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if matches!(inst.name(), "global_load_dword" | "global_store_dword") {
+                        res.scalar.push(((b, i), Address { param: MEMORY, offset: 0, dynamic: None, dynamic2: None }));
+                    }
+                }
+            }
+            assert_eq!(res.scalar.len(), 2 * offsets.len());
+            let cluster = TEST_CLUSTER_GUEST_LOADS.replace(Some(false));
+            let reuse = TEST_REUSE_GUEST_PAGES.replace(Some(enabled));
+            TEST_DIRECTORY_LOADS.set(Some(0));
+            let shader = lower(&Parts {
+                native: &native, p: &p, st: &st, res: &res, io: &io,
+                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+            });
+            let loads = TEST_DIRECTORY_LOADS.replace(None).unwrap();
+            TEST_CLUSTER_GUEST_LOADS.set(cluster);
+            TEST_REUSE_GUEST_PAGES.set(reuse);
+            (loads, shader.unwrap().dxil)
+        };
+        for n in [2, 4, 8] {
+            let offsets: Vec<_> = (0..n).map(|i| i * 8).collect();
+            let baseline = run(&offsets, false);
+            let candidate = run(&offsets, true);
+            assert_eq!((baseline.0, candidate.0), (n as usize, 1));
+            println!("{n} record fields: {} -> {} directory loads, {} -> {} DXIL bytes",
+                baseline.0, candidate.0, baseline.1.len(), candidate.1.len());
+        }
+        assert_eq!(run(&[0, 64], false), run(&[0, 64], true));
     }
 
     #[test]

@@ -793,23 +793,28 @@ pub(crate) fn reached(handle: u64) -> bool {
 
 pub(crate) fn told(heap: &Heap, index: u32, handle: u64) {
     if let Some(cell) = heap.named.get(index as usize) {
-        told_at(canon(), cell, handle);
+        let (moved, stood) = told_at(canon(), cell, handle);
+        if moved != 0 {
+            STATS[MOVED].fetch_add(moved, Relaxed);
+        }
+        if stood != 0 {
+            STATS[STOOD].fetch_add(stood, Relaxed);
+        }
     }
 }
 
-fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
+fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) -> (u64, u64) {
     let words = read(handle);
     let viewed = viewed(&words);
     if !viewed && cell.load(Relaxed) == 0 {
-        return;
+        return (0, 0);
     }
     let mut slot = 0;
     if viewed {
         let key = key_of(words[1], words[2]);
         slot = resolve(c, &words);
         if slot == cell.load(Relaxed) {
-            c.touch(slot);
-            return;
+            return (0, 0);
         }
         let mut tries = 0;
         while slot != 0 && !c.hold(slot, key) {
@@ -818,17 +823,20 @@ fn told_at(c: &Canon, cell: &AtomicU32, handle: u64) {
         }
     }
     let old = cell.swap(slot, AcqRel);
-    STATS[MOVED].fetch_add(1, Relaxed);
     if old != 0 {
         c.release(old);
     }
     if slot != 0 && c.host.quick_key(slot) != key_of(words[1], words[2]) {
         c.host.mirror(slot, c.handle(slot), words[3] & BUFFER != 0);
     }
-    if slot != 0 && old != 0 && slot != old && words[3] & BUFFER == 0 && c.host.stand_in(slot, old)
-    {
-        STATS[STOOD].fetch_add(1, Relaxed);
-    }
+    let stood = u64::from(
+        slot != 0
+            && old != 0
+            && slot != old
+            && words[3] & BUFFER == 0
+            && c.host.stand_in(slot, old),
+    );
+    (1, stood)
 }
 
 pub(crate) fn forgotten(i: u32, generation: u32) {
@@ -841,6 +849,41 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
         .copied();
     if let Some(slot) = slot {
         c.host.mirror(slot, c.handle(slot), false);
+    }
+}
+
+/// Rebuilds (`remake == true`) or unmakes (`remake == false`) every live
+/// canonical descriptor slot mirroring one of `entries` or a placed texture
+/// starting at `start`.
+pub(crate) fn refresh_texture(entries: &[(u32, u32)], start: u64, remake: bool) {
+    let at = READY.load(Acquire);
+    if at == 0 {
+        return;
+    }
+    // SAFETY: `READY` stores `&'static Canon` with `Release` once initialized.
+    let c = unsafe { &*(at as *const Canon) };
+    for &(i, generation) in entries {
+        let key = key_of(i, generation);
+        let slot = c.shards[shard_of(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .copied();
+        if let Some(slot) = slot {
+            c.host.refresh_slot(slot, key, remake);
+        }
+    }
+    if start != 0 {
+        c.host.refresh_placed_at(start, remake);
+        // Also cover tabled `View::Placed` slots skipped by `HostHeap::placed`
+        // (`tabled_lately`): inline placed keys encode `PLACED` and `start`.
+        let limit = (c.next.load(Relaxed) as usize).min(c.keys.len());
+        for slot in 1..limit {
+            let key = c.keys[slot].load(Acquire);
+            if crate::descriptor::is_placed_key_at(key, start) {
+                c.host.refresh_slot(slot as u32, key, remake);
+            }
+        }
     }
 }
 
@@ -862,12 +905,21 @@ pub(crate) fn round(required: bool) {
         const A_JOB: usize = 64;
         let cells: &[AtomicU32] = &heap.named;
         crate::jobs::each_view(true, runs.len().div_ceil(A_JOB), &|n| {
+            let (mut moved, mut stood) = (0u64, 0u64);
             for &(first, len) in runs.chunks(A_JOB).nth(n).unwrap_or_default() {
                 for index in first..(first + len).min(count) {
                     if let Some(cell) = cells.get(index as usize) {
-                        told_at(c, cell, start + u64::from(index) * 32);
+                        let (m, s) = told_at(c, cell, start + u64::from(index) * 32);
+                        moved += m;
+                        stood += s;
                     }
                 }
+            }
+            if moved != 0 {
+                STATS[MOVED].fetch_add(moved, Relaxed);
+            }
+            if stood != 0 {
+                STATS[STOOD].fetch_add(stood, Relaxed);
             }
         });
     });

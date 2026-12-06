@@ -2831,7 +2831,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (count_ptr as *mut u32).write_volatile(2);
         }
 
-        let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let args = readable_after_clamp();
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
@@ -3258,10 +3258,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(
-                    list.indirect_state(&scratch),
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                );
+                assert_eq!(list.indirect_state(&scratch), readable_after_clamp());
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3284,6 +3281,17 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every record of both windows runs once");
+        }
+    }
+
+    /// The state a host list's clamp leaves its scratch buffer in, as the
+    /// list tracks it: indirect arguments, or common with enhanced barriers
+    /// (no state tracked, `Around::Named`).
+    fn readable_after_clamp() -> D3D12_RESOURCE_STATES {
+        if crate::waits::precise() {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
         }
     }
 
