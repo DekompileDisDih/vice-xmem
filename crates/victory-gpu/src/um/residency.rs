@@ -85,7 +85,52 @@ const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const QUICK_RETURN: usize = 13;
 const PASS_MICROS: usize = 14;
+/// Pages moved down because the textures' host copies had no room
+/// ([`textures_want_room`], Valhalla-xmem).
+const DOWN_TEXTURES: usize = 15;
+/// MiB of title pages on the card that count as cold now (never or long not
+/// read by the card), at the last tick.
+const COLD_MB: usize = 16;
 const QUICK_MS: u64 = 2_000;
+
+/// Whether cold title pages on the card go down when the host copies of
+/// textures have no room (`VICTORY_COLD_FOR_TEXTURES`, on unless `0`).
+///
+/// The write-combined pools of the title start on the card whole as long as
+/// its room for title memory lasts (4,016 MB on a 16 GB card), and cold
+/// pages left it only to make room for warm title pages. Measured with
+/// one player's settings (1080p, FSR 4 native, frame generation, ray tracing;
+/// runs v-d1 to v-d3, 05.12.2026): 3.9 GB of title memory on the card, of
+/// it 2.2 GB in two pools of which the card had read only 0.73 GB lately,
+/// while the texture queue found no room 470-690 times in five minutes and
+/// let 10-11 GB of host copies go, 3.4-4.0 GB of them made again. With
+/// this (runs v-f2a to v-f2c): 3.2-3.7 GB of title memory on the card, the
+/// card 0.4 GB emptier, no room 235-332 times, the frame as long (55.4 ms
+/// against 55.2-56.8, its preparation as long).
+///
+/// Pages the card never read stay until `NEVER`: counted cold after `COLD`
+/// busy ticks already while the textures wanted room (runs v-g2 and v-h2),
+/// they went down sooner, and the frame's preparation took a millisecond
+/// longer in all six runs (11.1-11.7 ms against 9.8-10.6): the card reads
+/// some of them by ways the heat does not see.
+fn cold_for_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COLD_FOR_TEXTURES").is_none_or(|v| v != "0"))
+}
+
+/// Whether the texture queue found the card without room in the last two
+/// seconds (`crate::draw::HEAP_TEXTURES_FULL` grew).
+fn textures_want_room() -> bool {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let full = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed);
+    let now = crate::host::now_ms().max(1);
+    if full > SEEN.swap(full, Ordering::Relaxed) {
+        AT.store(now, Ordering::Relaxed);
+    }
+    let at = AT.load(Ordering::Relaxed);
+    at != 0 && now.saturating_sub(at) < 2_000
+}
 
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 
@@ -232,7 +277,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -768,6 +813,7 @@ fn tick(ticks: u64, budget: &mut usize) {
             }
         }
     }
+    COUNTS[COLD_MB].store((cold.len() * K64) as u64 >> 20, Ordering::Relaxed);
     if !pass {
         return;
     }
@@ -798,22 +844,36 @@ fn tick(ticks: u64, budget: &mut usize) {
             &mut remaining,
         ) * K64 as u64;
     }
+    // The textures' host copies have no room: the coldest title pages on the
+    // card make room for them, and title memory does not take more of the
+    // card meanwhile (warm pages go up only in place of cold ones, below).
+    let for_textures = !pressed && moves() && cold_for_textures() && textures_want_room();
     count(WAITING, up.len() as u64);
     if !pressed && moves() {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
-        let space = room
-            .saturating_sub(live)
-            .min((free + freed).saturating_sub(RESERVE));
+        let space = if for_textures {
+            0
+        } else {
+            room.saturating_sub(live)
+                .min((free + freed).saturating_sub(RESERVE))
+        };
+        // The coldest first (as `runs` takes them): the textures take theirs
+        // first, half the pass at most; warm pages go up in place of those
+        // left. (Swapped first, warm pages for cold ones, the textures got
+        // what the swaps left: 189 MB in five minutes in run v-e2a, with
+        // 2.3 GB of cold title pages on the card at its end.)
+        let mut cold = std::mem::take(&mut cold);
+        cold.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
+        if for_textures && !cold.is_empty() {
+            let share = (remaining / 2).max(RUN).min(cold.len());
+            let give: Vec<Move> = cold.drain(..share).collect();
+            planned(give, share, false, DOWN_TEXTURES, &mut remaining);
+        }
         let mut most = (space / K64 as u64) as usize;
         let lacking = up.len().min(remaining).saturating_sub(most);
         if lacking != 0 {
-            most += planned(
-                std::mem::take(&mut cold),
-                lacking,
-                false,
-                DOWN_COLD,
-                &mut remaining,
-            ) as usize;
+            let swap: Vec<Move> = cold.drain(..lacking.min(cold.len())).collect();
+            most += planned(swap, lacking, false, DOWN_COLD, &mut remaining) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let warm = planned(up, most, true, UP, &mut remaining) as usize;
@@ -1091,11 +1151,13 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card ({} MB of it cold), card room for the title {} MB, {} MB of the card free; since the start {} pages down for the textures' room, {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them ({} within two seconds of promotion), {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; of the pages that came to the card {} were in pools opened there, {} went up never touched by the processor, {} after the processor's mapping was taken and watched and {} back up in write-combined pools, and a touch of the processor's or a read of ours brought down {}, {}, {} and {} of them; the card's reads marked {} pages in the last tick, {:.0} a tick over {} ticks ({} of them busy); last pass {} us; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
+        n[COLD_MB],
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
         n[FREE_MB],
+        n[DOWN_TEXTURES],
         n[UP] + n[UP_SEEN],
         n[UP_SEEN],
         n[DOWN_COLD],
