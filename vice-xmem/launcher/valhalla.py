@@ -190,7 +190,7 @@ class Settings:
         try:
             data = json.loads(SETTINGS_FILE.read_text())
         except (OSError, ValueError):
-            return Settings()
+            return recommended_settings()
         known = {f.name for f in fields(Settings)}
         return Settings(**{k: v for k, v in data.items() if k in known})
 
@@ -235,7 +235,106 @@ def selected_wine(s: Settings) -> tuple[Path, Path] | None:
     return proton_bins(Path(s.proton_dir).expanduser())
 
 
-def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refresh: float = 60.0) -> dict[str, str]:
+def classify_amd_arch(gpu_name: str) -> str:
+    """Classify an AMD GPU string into 'rdna4', 'rdna3', 'rdna2', or 'other'."""
+    name = gpu_name.lower()
+    if any(k in name for k in ("9070", "9060", "9050", "navi 48", "navi 44", "gfx12")):
+        return "rdna4"
+    if any(k in name for k in ("7900", "7800", "7700", "7600", "780m", "890m", "880m", "navi 31", "navi 32", "navi 33", "phoenix", "strix", "gfx11")):
+        return "rdna3"
+    if any(k in name for k in ("6950", "6900", "6800", "6750", "6700", "6650", "6600", "6500", "6400", "680m", "navi 21", "navi 22", "navi 23", "navi 24", "vangogh", "rembrandt", "gfx103")):
+        return "rdna2"
+    return "other"
+
+
+def detect_hardware() -> dict[str, object]:
+    """Detect GPU name, AMD RDNA generation, VRAM (GB), and system RAM (GB)."""
+    ram_gb = 0.0
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemTotal"):
+                ram_gb = int(line.split()[1]) / 1024 / 1024
+                break
+    except OSError:
+        pass
+    gpu = "?"
+    if shutil.which("lspci"):
+        try:
+            out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5).stdout
+            for line in out.splitlines():
+                if re.search(r"VGA|3D controller|Display controller", line):
+                    gpu = line.split(": ", 1)[-1]
+                    if "AMD" in gpu or "ATI" in gpu:
+                        break
+        except (OSError, subprocess.SubprocessError):
+            pass
+    vram_gb = 0.0
+    try:
+        for card in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+            vendor = (card / "vendor").read_text().strip().lower() if (card / "vendor").is_file() else ""
+            vram_file = card / "mem_info_vram_total"
+            if vram_file.is_file():
+                gb = int(vram_file.read_text().strip()) / (1024 ** 3)
+                if vendor == "0x1002":
+                    vram_gb = max(vram_gb, gb)
+                elif vram_gb == 0.0:
+                    vram_gb = gb
+    except (OSError, ValueError):
+        pass
+    return {
+        "gpu": gpu,
+        "arch": classify_amd_arch(gpu),
+        "vram_gb": round(vram_gb, 1),
+        "ram_gb": round(ram_gb, 1),
+    }
+
+
+def recommended_settings(hw: dict[str, object] | None = None) -> Settings:
+    """Choose sensible first-run settings based on detected AMD GPU, VRAM, and RAM."""
+    info = hw if hw is not None else detect_hardware()
+    arch = str(info.get("arch", "other"))
+    vram_gb = float(info.get("vram_gb", 0.0))
+    ram_gb = float(info.get("ram_gb", 0.0))
+    s = Settings()
+    if 0 < ram_gb < 24:
+        s.low_memory = True
+    if arch == "rdna4":
+        s.console = "series-x"
+        s.ray_tracing = True
+        s.rt_preset = "balanced" if (0 < vram_gb <= 10.5) else "stock"
+        s.fsr_quality = "Quality"
+    elif arch == "rdna3":
+        s.console = "series-x"
+        s.ray_tracing = True
+        if vram_gb >= 14.0:
+            s.rt_preset = "balanced"
+            s.fsr_quality = "Quality"
+        else:
+            s.rt_preset = "performance"
+            s.fsr_quality = "Balanced"
+    elif arch == "rdna2":
+        if vram_gb >= 11.0:
+            s.console = "series-x"
+            s.ray_tracing = True
+            s.rt_preset = "performance"
+            s.fsr_quality = "Balanced"
+        else:
+            s.console = "series-s"
+            s.ray_tracing = False
+            s.rt_preset = "performance"
+            s.fsr_quality = "Performance"
+    else:
+        if 0 < vram_gb <= 10.5:
+            s.console = "series-s"
+            s.ray_tracing = False
+            s.rt_preset = "performance"
+            s.fsr_quality = "Balanced"
+        else:
+            s.rt_preset = "balanced"
+    return s
+
+
+def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refresh: float = 60.0, hw: dict[str, object] | None = None) -> dict[str, str]:
     """The settings as play.sh's environment."""
     try:
         monitor_width, monitor_height = (int(value) for value in monitor_resolution.lower().split("x"))
@@ -282,6 +381,14 @@ def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refre
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
     if s.ray_tracing and s.rt_preset in ("balanced", "performance"):
         env["RT_PRESET"] = s.rt_preset
+    info = hw if hw is not None else detect_hardware()
+    vram_gb = float(info.get("vram_gb", 0.0))
+    if 0 < vram_gb <= 9.0:
+        env["VICTORY_HW_BVH_VRAM_MB"] = "512"
+        env["VICTORY_ROOM_PERCENT"] = "80"
+    elif 9.0 < vram_gb <= 13.0:
+        env["VICTORY_HW_BVH_VRAM_MB"] = "768"
+        env["VICTORY_ROOM_PERCENT"] = "83"
     return env
 
 
@@ -403,26 +510,19 @@ def system_info(game_dir: Path | None = None, settings: Settings | None = None) 
     except OSError:
         pass
     rows.append(("Processor", cpu, cpu != "?"))
-    ram_gb = 0.0
-    try:
-        for line in open("/proc/meminfo"):
-            if line.startswith("MemTotal"):
-                ram_gb = int(line.split()[1]) / 1024 / 1024
-    except OSError:
-        pass
-    rows.append(("Memory", f"{ram_gb:.0f} GB" + ("" if ram_gb >= 30 else " (use Low memory mode)"), ram_gb >= 15))
-    gpu = "?"
-    if shutil.which("lspci"):
-        try:
-            out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=5).stdout
-            for line in out.splitlines():
-                if re.search(r"VGA|3D controller|Display controller", line):
-                    gpu = line.split(": ", 1)[-1]
-                    if "AMD" in gpu or "ATI" in gpu:
-                        break
-        except (OSError, subprocess.SubprocessError):
-            pass
-    rows.append(("Graphics card", gpu, gpu != "?"))
+    hw = detect_hardware()
+    ram_gb = float(hw["ram_gb"])
+    rows.append(("Memory", f"{ram_gb:.0f} GB" + ("" if ram_gb >= 24 else " (Low memory auto-recommended)"), ram_gb >= 15))
+    gpu = str(hw["gpu"])
+    arch = str(hw["arch"])
+    vram_gb = float(hw["vram_gb"])
+    tag = []
+    if arch != "other":
+        tag.append(arch.upper())
+    if vram_gb > 0:
+        tag.append(f"{vram_gb:.0f} GB VRAM")
+    gpu_desc = f"{gpu} ({' · '.join(tag)})" if tag and gpu != "?" else gpu
+    rows.append(("Graphics card", gpu_desc, gpu != "?"))
     wine = selected_wine(settings or Settings.load())
     rows.append(("Wine", str(wine[0]) if wine else "missing or invalid Proton/Wine (see System)", wine is not None))
     driver = (RUNTIME / "drivers" / "mesa" / "lib" / "libvulkan_radeon.so").exists()
@@ -1814,6 +1914,15 @@ def selftest() -> int:
     assert launch_env(Settings(rt_preset="balanced"))["RT_PRESET"] == "balanced"
     assert launch_env(Settings(rt_preset="performance"))["RT_PRESET"] == "performance"
     assert "RT_PRESET" not in launch_env(Settings(ray_tracing=False, rt_preset="performance"))
+    # Hardware auto-detection profiles (RDNA 4 / RDNA 3 / RDNA 2 / low VRAM & RAM).
+    rdna4_16 = recommended_settings({"arch": "rdna4", "vram_gb": 16.0, "ram_gb": 32.0})
+    assert (rdna4_16.console, rdna4_16.ray_tracing, rdna4_16.rt_preset, rdna4_16.low_memory) == ("series-x", True, "stock", False)
+    rdna3_12 = recommended_settings({"arch": "rdna3", "vram_gb": 12.0, "ram_gb": 32.0})
+    assert (rdna3_12.console, rdna3_12.ray_tracing, rdna3_12.rt_preset) == ("series-x", True, "performance")
+    rdna2_8 = recommended_settings({"arch": "rdna2", "vram_gb": 8.0, "ram_gb": 16.0})
+    assert (rdna2_8.console, rdna2_8.ray_tracing, rdna2_8.low_memory) == ("series-s", False, True)
+    low_vram_env = launch_env(Settings(), hw={"arch": "rdna2", "vram_gb": 8.0, "ram_gb": 16.0})
+    assert low_vram_env["VICTORY_HW_BVH_VRAM_MB"] == "512" and low_vram_env["VICTORY_ROOM_PERCENT"] == "80"
     assert launch_env(Settings(frame_generation=True))["FG"] == "ml"
     assert launch_env(Settings(frame_generation=True, frame_generation_mode="1"))["FG"] == "1"
     assert launch_env(Settings(upscaler="game", frame_generation=True))["FSR"] == "0"
