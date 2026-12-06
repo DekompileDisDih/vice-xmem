@@ -1058,6 +1058,21 @@ fn heads_meet(a: u64, a_end: u64, b: u64, b_end: u64) -> bool {
 
 /// Since the start: views written that made others stale, and the slots
 /// made stale by them (for the log line `stats: texture_fixes`).
+/// Whether a slot may go on showing the texture it showed before (a kin of
+/// the new one, [`kin_kept`]) while its new one is made: always with
+/// `VICTORY_KEEP_WHEN_FULL` (on unless `0`), else only while the card has
+/// room (`crate::resource::room_lately`), as before. The old one already
+/// lives on the card: keeping it shown takes no more of it, and on a full
+/// card the slot otherwise showed the neutral texture (gray, or black for
+/// 3D and cube textures). B2, from Darner 150de10 (`descriptor/host.rs`
+/// 8790, `kept_meanwhile` keeps without a room test); with B1 a slot does
+/// not show a wrong old texture for long, its new one is made small.
+fn kept_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_WHEN_FULL").is_none_or(|v| v != "0"))
+        || crate::resource::room_lately()
+}
+
 pub(crate) static STALE_MADE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -3282,7 +3297,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin_kept(kin, &old, &view),
+                kin => kept_room() && kin_kept(kin, &old, &view),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3920,7 +3935,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || (crate::resource::room_lately() && kin_kept(kin, &old, &new)))
+            || !(kin == Kin::Same || (kept_room() && kin_kept(kin, &old, &new)))
         {
             return false;
         }
@@ -4277,7 +4292,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin_kept(kin, &old, &view);
+                    let kept = kept_room() && kin_kept(kin, &old, &view);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -4310,7 +4325,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin_kept(kin, &old, &view),
+                    kin => kept_room() && kin_kept(kin, &old, &view),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
