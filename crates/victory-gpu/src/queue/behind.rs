@@ -546,7 +546,7 @@ enum Job {
     ),
     /// A signal of the queue's: `(queue, fence, value)`.
     Signal(usize, usize, u64),
-    Map(Box<dyn FnOnce() + Send>),
+    Map(std::sync::Arc<[(usize, usize)]>, Box<dyn FnOnce() + Send>),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -564,7 +564,28 @@ enum Ask {
     Wait(usize, u64),
     Value(crate::list::ValueWait),
     Lists(Recordings),
+    Unmaps(std::sync::Arc<[(usize, usize)]>),
 }
+
+/// Whether `Job::Map` defers non-blockingly in `Lane::step` when its target VA
+/// ranges overlap pending GPU-deferred unmaps (`VICTORY_PIPE_SUBMIT=1`; off by
+/// default). Lets `victory-submit` keep preparing and submitting ready
+/// graphics/compute submissions while copy-queue maps wait for GPU unmap fences
+/// to land instead of blocking the entire submission lane.
+pub(super) fn pipe_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PIPE_SUBMIT")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("VICTORY_PIPE_SUBMIT=1: non-blocking cross-queue map scheduling active");
+        }
+        on
+    })
+}
+
+/// Times `Ask::Unmaps` yielded in `Lane::step` so another queue could run.
+static PIPE_MAP_DEFERRED: AtomicU64 = AtomicU64::new(0);
 
 impl Work for Job {
     type Ask = Ask;
@@ -574,6 +595,7 @@ impl Work for Job {
             &Job::Wait(_, fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(_, wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Map(ranges, _) if !ranges.is_empty() => Some(Ask::Unmaps(ranges.clone())),
             _ => None,
         }
     }
@@ -616,6 +638,7 @@ impl Work for Job {
         // (Without the switch no mark is taken: the memory is not read.)
         match self {
             Job::Value(_, wait) => wait.met(),
+            Job::Map(..) => false,
             _ => true,
         }
     }
@@ -649,6 +672,14 @@ impl Work for Job {
             }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
+            Ask::Unmaps(ranges) => {
+                if crate::host::has_pending_unmaps(ranges) {
+                    PIPE_MAP_DEFERRED.fetch_add(1, Relaxed);
+                    false
+                } else {
+                    true
+                }
+            }
         }
     }
 
@@ -756,7 +787,7 @@ impl Work for Job {
             Job::Map(..) => "the line: page mappings",
             _ => "the line: a wait that is met",
         });
-        if forced {
+        if forced && !matches!(self, Job::Map(..)) {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -831,7 +862,7 @@ impl Work for Job {
                 crate::host::SUBMIT_SPLIT_US[11]
                     .fetch_add(t_sig.elapsed().as_micros() as u64, Relaxed);
             }
-            Job::Map(apply) => {
+            Job::Map(_, apply) => {
                 let t_map = Instant::now();
                 apply();
                 crate::host::SUBMIT_SPLIT_US[7]
@@ -1040,12 +1071,13 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
 
 pub(super) fn map(
     this: This,
+    ranges: std::sync::Arc<[(usize, usize)]>,
     apply: Box<dyn FnOnce() + Send>,
 ) -> Result<(), Box<dyn FnOnce() + Send>> {
     if OURS.get() {
         return Err(apply);
     }
-    lane().push(this as usize, [Job::Map(apply)]);
+    lane().push(this as usize, [Job::Map(ranges, apply)]);
     Ok(())
 }
 
@@ -1143,6 +1175,7 @@ pub(super) fn line(frames: f64) {
     let am_defer = crate::host::ASYNC_MAP_STATS[1].swap(0, Relaxed) as f64 / frames;
     let am_fall = crate::host::ASYNC_MAP_STATS[2].swap(0, Relaxed) as f64 / frames;
     let am_stall = crate::host::ASYNC_MAP_STATS[3].swap(0, Relaxed) as f64 / frames;
+    let pipe_defer = PIPE_MAP_DEFERRED.swap(0, Relaxed) as f64 / frames;
     let pd: [f64; 6] = std::array::from_fn(|i| {
         crate::host::PREP_DEF_US[i].swap(0, Relaxed) as f64 / 1000.0 / frames
     });
@@ -1158,6 +1191,7 @@ pub(super) fn line(frames: f64) {
         am_defer = crate::two(am_defer),
         am_fall = crate::two(am_fall),
         am_stall = crate::two(am_stall),
+        pipe_defer = crate::two(pipe_defer),
         prep_ask_ms = crate::two(prep_ask_ms),
         prep_ref_ms = crate::two(prep_ref_ms),
         prep_def_ms = crate::two(prep_def_ms),

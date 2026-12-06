@@ -3897,6 +3897,22 @@ fn late_threads() {
     });
 }
 
+/// Non-blocking check for whether any pending fence-deferred `Late::Unmap`
+/// (`VICTORY_ASYNC_MAP=1`) overlaps any `(base, end)` range in `ranges`.
+/// Used by `VICTORY_PIPE_SUBMIT=1` so `Lane::step` can keep preparing and
+/// submitting ready graphics/compute work while a copy-queue map waits for
+/// its overlapping unmap fence to land.
+pub fn has_pending_unmaps(ranges: &[(usize, usize)]) -> bool {
+    if ranges.is_empty() || !async_map() {
+        return false;
+    }
+    let line = line();
+    !line.pending_unmaps.is_empty()
+        && ranges
+            .iter()
+            .any(|&(from, to)| touches(&line.pending_unmaps, from, to))
+}
+
 /// Waits until no pending fence-deferred `Late::Unmap` (`VICTORY_ASYNC_MAP=1`)
 /// overlaps any `(base, end)` range in `ranges`. Must be called BEFORE locking
 /// `xmem::physical()` so `victory-relay` can acquire it without deadlocking.

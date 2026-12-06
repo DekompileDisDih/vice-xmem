@@ -648,6 +648,11 @@ extern "system" fn copy_page_mappings(
         });
     }
     let planned = plan(&gathered);
+    let map_ranges: std::sync::Arc<[(usize, usize)]> = if behind::pipe_submit() {
+        planned.map_ranges.as_slice().into()
+    } else {
+        std::sync::Arc::from([])
+    };
     let apply: Box<dyn FnOnce() + Send> = Box::new(move || {
         let done = match crate::host::host() {
             Some(host) if crate::host::async_map() => {
@@ -691,7 +696,7 @@ extern "system" fn copy_page_mappings(
             ONCE.call_once(|| tracing::warn!("a page mapping failed"));
         }
     });
-    if let Err(apply) = behind::map(this, apply) {
+    if let Err(apply) = behind::map(this, map_ranges, apply) {
         apply();
     }
     S_OK
