@@ -88,6 +88,8 @@ pub(crate) struct Usage {
     pub heap_views: bool,
     /// A handle from the sampler heap.
     pub heap_samplers: bool,
+    /// A 16-bit floating-point (`half`) or integer (`i16`) value.
+    pub low_precision: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
 }
@@ -897,14 +899,34 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // `Bitcast(Select(c, Bitcast(a), Bitcast(b)))` -> `Select(c, a, b)`.
+                        if let V::Inst(si) = x
+                            && let Op::Select(c, ta, fb) = self.insts[si as usize].op
+                            && let (V::Inst(ai), V::Inst(bi)) = (ta, fb)
+                            && let (Op::Cast(Cast::Bitcast, a0), Op::Cast(Cast::Bitcast, b0)) =
+                                (self.insts[ai as usize].op.clone(), self.insts[bi as usize].op.clone())
+                            && self.type_of(a0) == ty
+                            && self.type_of(b0) == ty
+                        {
+                            self.insts[i as usize].op = Op::Select(c, a0, b0);
+                            *changed = true;
+                            return None;
+                        }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
                             Const::Float(bits) if self.int_bits(ty) == Some(32) => {
                                 Some(self.int_const(ty, i64::from(bits as i32)))
+                            }
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
+                            Const::Half(bits) if self.int_bits(ty) == Some(16) => {
+                                Some(self.int_const(ty, i64::from(bits as i16)))
                             }
                             _ => None,
                         }
@@ -926,10 +948,113 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Pack/unpack peepholes for 16-bit half-word pairs packed in i32:
+                        // 1) `Trunc(Or(lo, Shl(hi, 16)), i16)` -> `Trunc(lo, i16)`
+                        // 2) `Trunc(LShr(Or(lo16, Shl(ZExt(hi: i16), 16)), 16), i16)` -> `hi`
+                        if op == Cast::Trunc
+                            && to == 16
+                            && let V::Inst(xi) = x
+                        {
+                            match self.insts[xi as usize].op {
+                                Op::Bin(Bin::Or, a, b) => {
+                                    let is_hi_shift = |v: V| {
+                                        matches!(
+                                            v,
+                                            V::Inst(s)
+                                                if matches!(
+                                                    self.insts[s as usize].op,
+                                                    Op::Bin(Bin::Shl, _, sh)
+                                                        if self.int_k(sh).is_some_and(|k| k.1 >= 16)
+                                                )
+                                        )
+                                    };
+                                    if is_hi_shift(b) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    if is_hi_shift(a) {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, b);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                }
+                                Op::Bin(Bin::LShr, src, sh)
+                                    if self.int_k(sh).is_some_and(|k| k.1 == 16) =>
+                                {
+                                    if let V::Inst(oi) = src
+                                        && let Op::Bin(Bin::Or, a, b) = self.insts[oi as usize].op
+                                    {
+                                        let is_lo16 = |v: V| {
+                                            if let Some((_, k)) = self.int_k(v) {
+                                                return (k >> 16) == 0;
+                                            }
+                                            let V::Inst(vi) = v else { return false };
+                                            match self.insts[vi as usize].op {
+                                                Op::Cast(Cast::ZExt, inner) => self
+                                                    .int_bits(self.type_of(inner))
+                                                    .is_some_and(|b| b <= 16),
+                                                Op::Bin(Bin::And, x, y) => self
+                                                    .int_k(x)
+                                                    .or_else(|| self.int_k(y))
+                                                    .is_some_and(|k| (k.1 >> 16) == 0),
+                                                _ => false,
+                                            }
+                                        };
+                                        let shl16_of_i16 = |v: V| -> Option<V> {
+                                            let V::Inst(si) = v else { return None };
+                                            let Op::Bin(Bin::Shl, val, s) =
+                                                self.insts[si as usize].op
+                                            else {
+                                                return None;
+                                            };
+                                            if !self.int_k(s).is_some_and(|k| k.1 == 16) {
+                                                return None;
+                                            }
+                                            let V::Inst(zi) = val else { return None };
+                                            if let Op::Cast(Cast::ZExt | Cast::SExt, inner) =
+                                                self.insts[zi as usize].op
+                                                && self.type_of(inner) == ty
+                                            {
+                                                return Some(inner);
+                                            }
+                                            None
+                                        };
+                                        if is_lo16(a)
+                                            && let Some(hi) = shl16_of_i16(b)
+                                        {
+                                            return Some(hi);
+                                        }
+                                        if is_lo16(b)
+                                            && let Some(hi) = shl16_of_i16(a)
+                                        {
+                                            return Some(hi);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                         None
                     }
                     _ => None,
                 }
+            }
+            Op::Call(_, ref args) if args.len() == 2 => {
+                // `legacyF16ToF32(ZExt(Bitcast(h: half, i16), i32)) -> FpExt(h, f32)` (op 131).
+                let code = self.int_k(args[0]).map(|k| k.1);
+                let x = args[1];
+                if code == Some(131)
+                    && let V::Inst(zi) = x
+                    && let Op::Cast(Cast::ZExt, b) = self.insts[zi as usize].op
+                    && let V::Inst(bi) = b
+                    && let Op::Cast(Cast::Bitcast, h) = self.insts[bi as usize].op
+                    && matches!(self.types[self.type_of(h).0 as usize], TypeDef::Half)
+                {
+                    self.insts[i as usize].op = Op::Cast(Cast::FpExt, h);
+                    *changed = true;
+                }
+                None
             }
             _ => None,
         }
@@ -1511,6 +1636,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let low16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         // The first field of a handle's annotation: its kind, with the UAV
         // bit; the second: the component type and count.
         let annotation = |h: V| -> Option<(i64, i64)> {
@@ -1539,7 +1665,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.low_precision |= low16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let t = self.type_of(v);
+                    u.int64 |= wide(t);
+                    u.low_precision |= low16(t);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -2308,6 +2439,7 @@ mod tests {
                 V::Const(c) => {
                     match (&m.consts[c as usize].1, m.int_bits(m.consts[c as usize].0)) {
                         (Const::Int(x), Some(bits)) => *x as u64 & mask(bits),
+                        (Const::Half(bits), _) => u64::from(*bits),
                         (Const::Float(bits), _) => u64::from(*bits),
                         _ => 0,
                     }

@@ -616,6 +616,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Cached native SM 6.2 `half` values `[low_half, high_half]` per IR value
+    /// to avoid `Bitcast`/`Trunc`/`ZExt` round-trips across FP16 chains.
+    f16_vals: HashMap<Value, [Option<V>; 2]>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -2784,6 +2787,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            f16_vals: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -6285,6 +6289,102 @@ impl<'a> Lower<'a> {
             46,
             &[a, b, c],
         )
+    }
+
+    /// Whether SM 6.2 native 16-bit `half` codegen is active for this shader.
+    fn native_f16_on(&self) -> bool {
+        super::native_fp16() && !f16_nearest_on()
+    }
+
+    /// Reinterprets the low 16 bits of an `i32` as a native SM 6.2 `half`.
+    fn i32_low16_to_half(&mut self, low16: V) -> V {
+        let f16t = self.s.f16_ty();
+        let i16t = self.s.i16_ty();
+        let c = self.cur;
+        let bits = self.s.m.cast(c, Cast::Trunc, low16, i16t);
+        self.s.m.cast(c, Cast::Bitcast, bits, f16t)
+    }
+
+    /// Zero-extends the 16-bit representation of a native `half` into `i32`.
+    fn half_to_i32_low16(&mut self, h: V) -> V {
+        let i16t = self.s.i16_ty();
+        let i32t = self.s.t.i32;
+        let c = self.cur;
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        self.s.m.cast(c, Cast::ZExt, bits, i32t)
+    }
+
+    fn unary_f16(&mut self, op: u32, x: V) -> V {
+        let f16t = self.s.f16_ty();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, f16t, op, &[x])
+    }
+
+    fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
+        let f16t = self.s.f16_ty();
+        self.s
+            .op(self.cur, "binary.f16", Attr::ReadNone, f16t, op, &[a, b])
+    }
+
+    /// Native `half` FMax/FMin: single DXIL op on AMD RDNA (`rdna::MAX_MIN`),
+    /// with `-0 < +0` ordering preserved on non-RDNA / WARP.
+    fn max_min_f16(&mut self, max: bool, a: V, b: V) -> V {
+        let r = self.binary_f16(if max { 35 } else { 36 }, a, b);
+        if host_rdna() & super::rdna::MAX_MIN != 0 {
+            return r;
+        }
+        let c = self.cur;
+        let i16t = self.s.i16_ty();
+        let f16t = self.s.f16_ty();
+        let ia = self.s.m.cast(c, Cast::Bitcast, a, i16t);
+        let ib = self.s.m.cast(c, Cast::Bitcast, b, i16t);
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let mag = self.s.m.int_const(i16t, 0x7FFF);
+        let either = self.s.m.bin(c, Bin::And, either, mag);
+        let zero = self.s.m.int_const(i16t, 0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        let pick = if max {
+            self.s.m.bin(c, Bin::And, ia, ib)
+        } else {
+            self.s.m.bin(c, Bin::Or, ia, ib)
+        };
+        let pick = self.s.m.cast(c, Cast::Bitcast, pick, f16t);
+        self.s.m.select(c, zeros, pick, r)
+    }
+
+    fn fmad_f16(&mut self, a: V, b: V, c: V) -> V {
+        let f16t = self.s.f16_ty();
+        self.s
+            .op(self.cur, "tertiary.f16", Attr::ReadNone, f16t, 46, &[a, b, c])
+    }
+
+    /// Extracts half `high` of `op` as a native SM 6.2 `half`, reusing
+    /// [`Self::f16_vals`] when available to eliminate unpack/bitcast round-trips.
+    fn half_of_operand(&mut self, inst: &Inst, op: &Operand, high: bool) -> Result<V, Why> {
+        let reg = match *op {
+            Operand::Vector { reg, .. } => Some(Reg::V(reg)),
+            Operand::Scalar { code, .. } => Some(Reg::S(code)),
+            Operand::Const(c @ 240..=248) => {
+                self.s.f16_ty();
+                let bits = if high { 0 } else { inline_f16(c) as u16 };
+                return Ok(self.s.m.f16(bits));
+            }
+            _ => None,
+        };
+        if let Some(r) = reg
+            && let Some(val) = inst.read(r)
+            && let Some(Some(h)) = self.f16_vals.get(&val).map(|pair| pair[usize::from(high)])
+        {
+            return Ok(h);
+        }
+        let x = self.f16_operand(inst, op)?;
+        let c = self.cur;
+        let low = if high {
+            let k16 = self.s.m.i32(16);
+            self.s.m.bin(c, Bin::LShr, x, k16)
+        } else {
+            x
+        };
+        Ok(self.i32_low16_to_half(low))
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero: the nearest-even
@@ -14137,8 +14237,30 @@ impl<'a> Lower<'a> {
                     let a = f(self, 0)?;
                     return float(self, a);
                 }
+                let src_val = match v.src.first() {
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                let src_f16 = src_val.and_then(|val| self.f16_vals.get(&val).copied());
+                let src_flt = src_val.and_then(|val| self.floats.get(&val).copied());
                 let a = s(self, 0)?;
-                int(self, a)
+                int(self, a)?;
+                if guard.is_none()
+                    && Self::sdwa_dst(inst).is_none()
+                    && v.sdwa.is_none()
+                    && v.dpp.is_none()
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(new) = inst.write(Reg::V(reg))
+                {
+                    if let Some(pair) = src_f16 {
+                        self.f16_vals.insert(new, pair);
+                    }
+                    if let Some(fv) = src_flt {
+                        self.floats.insert(new, fv);
+                    }
+                }
+                Ok(())
             }
             "v_ldexp_f32" => {
                 // x * 2^n, exact as the hardware's (no rounding but at the
@@ -14519,18 +14641,30 @@ impl<'a> Lower<'a> {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
                 let mut xs = Vec::new();
+                let native_f16 = self.native_f16_on();
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
                     let mut x = if v.opsel_hi >> i & 1 != 0 {
-                        let x = self.f16_operand(inst, op)?;
-                        let h = if v.opsel >> i & 1 != 0 {
-                            let k16 = self.s.m.i32(16);
-                            self.s.m.bin(c, Bin::LShr, x, k16)
+                        if native_f16 {
+                            let h = self.half_of_operand(inst, op, v.opsel >> i & 1 != 0)?;
+                            self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
                         } else {
-                            x
-                        };
-                        self.s
-                            .op(c, "legacyF16ToF32", Attr::ReadNone, self.s.t.f32, 131, &[h])
+                            let x = self.f16_operand(inst, op)?;
+                            let h = if v.opsel >> i & 1 != 0 {
+                                let k16 = self.s.m.i32(16);
+                                self.s.m.bin(c, Bin::LShr, x, k16)
+                            } else {
+                                x
+                            };
+                            self.s.op(
+                                c,
+                                "legacyF16ToF32",
+                                Attr::ReadNone,
+                                self.s.t.f32,
+                                131,
+                                &[h],
+                            )
+                        }
                     } else {
                         let x = self.operand(inst, op)?;
                         self.as_float(x)
@@ -14555,6 +14689,37 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a mixed-precision result");
                 };
+                if native_f16 {
+                    let f16t = self.s.f16_ty();
+                    let h_val = self.s.m.cast(c, Cast::FpTrunc, r, f16t);
+                    let h = self.half_to_i32_low16(h_val);
+                    let old_val = inst.read(Reg::V(reg));
+                    let old = match old_val {
+                        Some(o) => self.i32_of(o)?,
+                        None => self.s.m.i32(0),
+                    };
+                    let hi_dst = name == "v_fma_mixhi_f16";
+                    let (keep, shifted) = if hi_dst {
+                        let k16 = self.s.m.i32(16);
+                        (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
+                    } else {
+                        (0xFFFF_0000, h)
+                    };
+                    let keep = self.s.m.i32(keep);
+                    let old = self.s.m.bin(c, Bin::And, old, keep);
+                    let x = self.s.m.bin(c, Bin::Or, old, shifted);
+                    self.write(inst, Reg::V(reg), x, guard);
+                    if guard.is_none()
+                        && let Some(new) = inst.write(Reg::V(reg))
+                    {
+                        let mut pair = old_val
+                            .and_then(|o| self.f16_vals.get(&o).copied())
+                            .unwrap_or([None, None]);
+                        pair[usize::from(hi_dst)] = Some(h_val);
+                        self.f16_vals.insert(new, pair);
+                    }
+                    return Ok(());
+                }
                 let old = match inst.read(Reg::V(reg)) {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
@@ -14576,6 +14741,17 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                if self.native_f16_on() {
+                    // RTZ conversion (`f16_toward_zero`) clamps finite values
+                    // `|x| > 65504` to `+-65504` instead of overflowing to Inf
+                    // (unlike RNE `Cast::FpTrunc`), while still populating
+                    // `f16_vals` with native `half`s for downstream FP16 ops.
+                    let lo_i = self.f16_toward_zero(a);
+                    let hi_i = self.f16_toward_zero(bb);
+                    let lo = self.i32_low16_to_half(lo_i);
+                    let hi = self.i32_low16_to_half(hi_i);
+                    return self.write_packed_f16(inst, lo, hi, guard);
+                }
                 let lo = self.f16_toward_zero(a);
                 let hi = self.f16_toward_zero(bb);
                 let sh = self.s.m.i32(16);
@@ -14585,7 +14761,29 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
                 // Rounded to nearest even (the MODE default) into the low half.
-                let a = f(self, 0)?;
+                let mut a = f(self, 0)?;
+                if self.native_f16_on() {
+                    match v.omod {
+                        0 => {}
+                        k => {
+                            let kf = self.s.m.f32([1.0f32, 2.0, 4.0, 0.5][usize::from(k)].to_bits());
+                            a = self.s.m.bin(self.cur, Bin::Mul, a, kf);
+                        }
+                    }
+                    if v.clamp {
+                        a = self.unary(7, a);
+                    }
+                    let r = self.s.op(
+                        self.cur,
+                        "legacyF32ToF16",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        130,
+                        &[a],
+                    );
+                    let h = self.i32_low16_to_half(r);
+                    return self.write_half_f16(inst, h, guard);
+                }
                 let r = self
                     .s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
@@ -14597,7 +14795,18 @@ impl<'a> Lower<'a> {
             }
             "v_pack_b32_f16" => {
                 // Two f16 sources (op_sel: their high halves; abs and neg on
-                // the sign bit) into the low and high half.
+                // the sign bit) into the low and high half. Only use native
+                // half packing when abs/neg are clear (abs/neg are exact
+                // bitwise sign operations on raw 16-bit payloads).
+                if self.native_f16_on() && v.abs == 0 && v.neg == 0 {
+                    let mut hs = Vec::with_capacity(2);
+                    for k in 0..2 {
+                        let op = v.src.get(k).ok_or("a missing operand")?;
+                        let h = self.half_of_operand(inst, op, v.opsel >> k & 1 != 0)?;
+                        hs.push(h);
+                    }
+                    return self.write_packed_f16(inst, hs[0], hs[1], guard);
+                }
                 let mut halves = Vec::new();
                 for k in 0..2 {
                     let op = v.src.get(k).ok_or("a missing operand")?;
@@ -14621,6 +14830,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
+                if self.native_f16_on() {
+                    let h = self.half_src_f16(inst, 0)?;
+                    let r = self.s.m.cast(self.cur, Cast::FpExt, h, self.s.t.f32);
+                    return float(self, r);
+                }
                 let a = s(self, 0)?;
                 let r = self
                     .s
@@ -14678,9 +14892,38 @@ impl<'a> Lower<'a> {
                     let r = self.s.m.select(c, cond, bb, a);
                     return float(self, r);
                 }
+                let src_pair = |l: &Self, idx: usize| -> Option<[Option<V>; 2]> {
+                    let r = match v.src.get(idx) {
+                        Some(&Operand::Vector { reg, .. }) => Reg::V(reg),
+                        Some(&Operand::Scalar { code, .. }) => Reg::S(code),
+                        _ => return None,
+                    };
+                    l.f16_vals.get(&inst.read(r)?).copied()
+                };
+                let p0 = src_pair(self, 0);
+                let p1 = src_pair(self, 1);
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                int(self, r)?;
+                if guard.is_none()
+                    && Self::sdwa_dst(inst).is_none()
+                    && v.sdwa.is_none()
+                    && v.dpp.is_none()
+                    && let (Some(p0), Some(p1)) = (p0, p1)
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(new) = inst.write(Reg::V(reg))
+                {
+                    let mut out = [None, None];
+                    for k in 0..2 {
+                        if let (Some(h0), Some(h1)) = (p0[k], p1[k]) {
+                            out[k] = Some(self.s.m.select(c, cond, h1, h0));
+                        }
+                    }
+                    if out[0].is_some() || out[1].is_some() {
+                        self.f16_vals.insert(new, out);
+                    }
+                }
+                Ok(())
             }
             "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32" | "v_add3_u32" | "v_add_co_u32"
             | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32" | "v_sub_co_ci_u32"
@@ -15277,6 +15520,80 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
+    /// An f16 source as a native SM 6.2 `half`, with its abs/neg modifiers.
+    fn half_src_f16(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let mut h = if (k == 0 && self.src0.is_some()) || Self::sdwa_src(inst, k).is_some() {
+            let x = self.half_src(inst, k)?;
+            self.i32_low16_to_half(x)
+        } else {
+            let op = *v.src.get(k).ok_or("a missing operand")?;
+            let high = v.opsel >> k & 1 != 0;
+            self.half_of_operand(inst, &op, high)?
+        };
+        if v.abs >> k & 1 != 0 {
+            h = self.unary_f16(6, h);
+        }
+        if v.neg >> k & 1 != 0 {
+            let z = self.s.m.f16(0x8000);
+            h = self.s.m.bin(self.cur, Bin::Sub, z, h);
+        }
+        Ok(h)
+    }
+
+    /// Writes a native `half` into the low or high half of `v.dst` and caches it
+    /// in `self.f16_vals` (preserving the untouched half when cached).
+    fn write_half_f16(&mut self, inst: &Inst, h: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a 16-bit result outside a VGPR");
+        };
+        let high = v.opsel >> 3 & 1 != 0;
+        let old_pair = inst
+            .read(Reg::V(reg))
+            .and_then(|o| self.f16_vals.get(&o).copied());
+        let x = self.half_to_i32_low16(h);
+        self.write_half(inst, x, guard)?;
+        if guard.is_none()
+            && v.sdwa.is_none()
+            && let Some(new) = inst.write(Reg::V(reg))
+        {
+            let mut pair = old_pair.unwrap_or([None, None]);
+            pair[usize::from(high)] = Some(h);
+            self.f16_vals.insert(new, pair);
+        }
+        Ok(())
+    }
+
+    /// Packs two native `half` values `(lo, hi)` into `v.dst` and caches both in
+    /// `self.f16_vals` so subsequent FP16 instructions consume them without unpacking.
+    fn write_packed_f16(&mut self, inst: &Inst, lo: V, hi: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a packed 16-bit result outside a VGPR");
+        };
+        let c = self.cur;
+        let lo_i = self.half_to_i32_low16(lo);
+        let hi_i = self.half_to_i32_low16(hi);
+        let k16 = self.s.m.i32(16);
+        let hi_s = self.s.m.bin(c, Bin::Shl, hi_i, k16);
+        let packed = self.s.m.bin(c, Bin::Or, lo_i, hi_s);
+        self.write(inst, Reg::V(reg), packed, guard);
+        if guard.is_none()
+            && v.sdwa.is_none()
+            && let Some(new) = inst.write(Reg::V(reg))
+        {
+            self.f16_vals.insert(new, [Some(lo), Some(hi)]);
+        }
+        Ok(())
+    }
+
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
     fn half_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
@@ -15420,8 +15737,114 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
+            if self.native_f16_on() {
+                let h = self.half_src_f16(inst, 0)?;
+                let f = self.s.m.cast(self.cur, Cast::FpExt, h, f32t);
+                return self.write_f(inst, f, guard);
+            }
             let f = self.half_fsrc(inst, 0)?;
             return self.write_f(inst, f, guard);
+        }
+        if self.native_f16_on() {
+            let finish_f16 = |l: &mut Self, mut h: V| -> Result<(), Why> {
+                match v.omod {
+                    0 => {}
+                    k => {
+                        let bits: u16 = [0x3C00, 0x4000, 0x4400, 0x3800][usize::from(k)];
+                        let kf = l.s.m.f16(bits);
+                        h = l.s.m.bin(l.cur, Bin::Mul, h, kf);
+                    }
+                }
+                if v.clamp {
+                    h = l.unary_f16(7, h);
+                }
+                l.write_half_f16(inst, h, guard)
+            };
+            if name == "v_cvt_f16_f32" {
+                let mut f = self.fsrc(inst, 0)?;
+                match v.omod {
+                    0 => {}
+                    k => {
+                        let kf = self.s.m.f32([1.0f32, 2.0, 4.0, 0.5][usize::from(k)].to_bits());
+                        f = self.s.m.bin(self.cur, Bin::Mul, f, kf);
+                    }
+                }
+                if v.clamp {
+                    f = self.unary(7, f);
+                }
+                let r = self
+                    .s
+                    .op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                let h = self.i32_low16_to_half(r);
+                return self.write_half_f16(inst, h, guard);
+            }
+            if float2.contains(&name) {
+                let (a, b) = (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?);
+                let r = match name {
+                    "v_add_f16" => self.s.m.bin(self.cur, Bin::Add, a, b),
+                    "v_sub_f16" => self.s.m.bin(self.cur, Bin::Sub, a, b),
+                    "v_subrev_f16" => self.s.m.bin(self.cur, Bin::Sub, b, a),
+                    "v_mul_f16" => self.s.m.bin(self.cur, Bin::Mul, a, b),
+                    "v_max_f16" => self.max_min_f16(true, a, b),
+                    _ => self.max_min_f16(false, a, b),
+                };
+                return finish_f16(self, r);
+            }
+            if float3.contains(&name) && name != "v_med3_f16" {
+                let (a, b) = (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?);
+                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let high = v.opsel >> 3 & 1 != 0;
+                    self.half_of_operand(inst, &Operand::Vector { reg, dwords: 1 }, high)?
+                } else {
+                    self.half_src_f16(inst, 2)?
+                };
+                let r = match name {
+                    "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
+                        self.fmad_f16(a, b, acc)
+                    }
+                    "v_max3_f16" => {
+                        let t = self.max_min_f16(true, a, b);
+                        self.max_min_f16(true, t, acc)
+                    }
+                    _ => {
+                        let t = self.max_min_f16(false, a, b);
+                        self.max_min_f16(false, t, acc)
+                    }
+                };
+                return finish_f16(self, r);
+            }
+            if matches!(
+                name,
+                "v_rcp_f16"
+                    | "v_sqrt_f16"
+                    | "v_rsq_f16"
+                    | "v_log_f16"
+                    | "v_exp_f16"
+                    | "v_trunc_f16"
+                    | "v_floor_f16"
+                    | "v_ceil_f16"
+                    | "v_rndne_f16"
+            ) {
+                let a = self.half_src_f16(inst, 0)?;
+                let r = match name {
+                    "v_rcp_f16" => {
+                        let one = self.s.m.f16(0x3C00);
+                        self.s.m.bin(self.cur, Bin::SDiv, one, a)
+                    }
+                    "v_sqrt_f16" => self.unary_f16(24, a),
+                    "v_rsq_f16" => self.unary_f16(25, a),
+                    "v_log_f16" => self.unary_f16(23, a),
+                    "v_exp_f16" => self.unary_f16(21, a),
+                    "v_trunc_f16" => self.unary_f16(29, a),
+                    "v_floor_f16" => self.unary_f16(27, a),
+                    "v_ceil_f16" => self.unary_f16(28, a),
+                    _ => self.unary_f16(26, a),
+                };
+                return finish_f16(self, r);
+            }
         }
         let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
             match v.omod {
@@ -15773,6 +16196,58 @@ impl<'a> Lower<'a> {
         };
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
+        }
+        if float && self.native_f16_on() {
+            let mut out = Vec::with_capacity(2);
+            for high in [false, true] {
+                let mut xs = Vec::with_capacity(n);
+                for k in 0..n {
+                    let mut h = if op == "fmac_f16" {
+                        if k == 0 && self.src0.is_some() {
+                            let x = self.fmac_half(inst, k, high)?;
+                            self.i32_low16_to_half(x)
+                        } else {
+                            let oper = if k == 2 { v.dst } else { v.src.get(k).copied() }
+                                .ok_or("a missing operand")?;
+                            match oper {
+                                Operand::Const(_) => {
+                                    return Err("a constant operand of v_pk_fmac_f16");
+                                }
+                                Operand::Literal(x) if x >> 16 != x & 0xFFFF => {
+                                    return Err("a constant operand of v_pk_fmac_f16");
+                                }
+                                Operand::Literal(x) => {
+                                    self.s.f16_ty();
+                                    self.s.m.f16(x as u16)
+                                }
+                                _ => self.half_of_operand(inst, &oper, high)?,
+                            }
+                        }
+                    } else {
+                        let oper = *v.src.get(k).ok_or("a missing operand")?;
+                        let sel = if high { v.opsel_hi } else { v.opsel } >> k & 1 != 0;
+                        self.half_of_operand(inst, &oper, sel)?
+                    };
+                    let neg = if high { v.neg_hi } else { v.neg };
+                    if neg >> k & 1 != 0 {
+                        let z = self.s.m.f16(0x8000);
+                        h = self.s.m.bin(self.cur, Bin::Sub, z, h);
+                    }
+                    xs.push(h);
+                }
+                let mut r = match op {
+                    "add_f16" => self.s.m.bin(self.cur, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(self.cur, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.max_min_f16(false, xs[0], xs[1]),
+                    "max_f16" => self.max_min_f16(true, xs[0], xs[1]),
+                    _ => self.fmad_f16(xs[0], xs[1], xs[2]),
+                };
+                if v.clamp {
+                    r = self.unary_f16(7, r);
+                }
+                out.push(r);
+            }
+            return self.write_packed_f16(inst, out[0], out[1], guard);
         }
         let c = self.cur;
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -16509,7 +16984,11 @@ impl<'a> Lower<'a> {
             }
             "f32" | "f16" => {
                 let (a, b) = if ty == "f16" {
-                    (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
+                    if self.native_f16_on() {
+                        (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?)
+                    } else {
+                        (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
+                    }
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };

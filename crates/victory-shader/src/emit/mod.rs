@@ -192,10 +192,30 @@ pub fn kill_continue() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_CONTINUE").is_some_and(|v| v == "1"))
 }
 
+/// Whether SM 6.2 native 16-bit floating-point (`half`) DXIL codegen is active
+/// (`VICTORY_NATIVE_FP16=1`; off by default). Lowers RDNA `*_f16` and `v_pk_*_f16`
+/// instructions to native DXIL `half` operations instead of widening to `f32` via
+/// `legacyF16ToF32` / `legacyF32ToF16`, enabling packed 2x FP16 throughput and lower
+/// VGPR pressure on RDNA 2-4. Part of the translation: the shader cache keys on it.
+pub fn native_fp16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE_FP16.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_NATIVE_FP16")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
 #[cfg(test)]
 std::thread_local! {
     /// A test's choice for [`kill_continue`], for its thread only.
     pub(crate) static TEST_KILL_CONTINUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`native_fp16`], for its thread only.
+    pub(crate) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The iteration count after which a translated loop is left, per lane and

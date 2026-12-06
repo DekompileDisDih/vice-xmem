@@ -142,6 +142,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::int_image_ops() {
             bytes.extend_from_slice(b"int_image_ops_v1\0");
         }
+        if victory_shader::emit::native_fp16() {
+            bytes.extend_from_slice(b"native_fp16_v1\0");
+        }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
         // made without it stay valid.
