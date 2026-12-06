@@ -196,6 +196,10 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Slots given up as streamed out that show the neutral texture
+    /// ([`HostHeap::texture_slot_gone`], `VICTORY_GONE_NEUTRAL`): taken first
+    /// when their memory is mapped again ([`HostHeap::texture_slots_remapped`]).
+    gone_slots: Mutex<std::collections::HashSet<u32>>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -1195,6 +1199,24 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 /// made stale; ranges of memory noted as mapped, unmapped or written;
 /// ranges dropped because no pass took them; slots made due by such
 /// ranges; and made slots whose memory was found unmapped (made null).
+/// Since the start: slots given up as streamed out that were shown the
+/// neutral texture instead of a null view ([`HostHeap::texture_slot_gone`]),
+/// and of them those put first in the queue when their memory was mapped
+/// again ([`HostHeap::texture_slots_remapped`]).
+pub(crate) static GONE_NEUTRAL: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot given up as streamed out shows the neutral texture and goes
+/// first in the queue when its memory comes back (`VICTORY_GONE_NEUTRAL=0`: a
+/// null view, and its place among the others, as before). A null view reads
+/// black: shirts, walls and faces the title streamed out for a moment stayed
+/// black until the pass got to their slots again (Darner 150de10:
+/// `gone_neutral_on`, runs with 539 and 952 such slots).
+fn gone_neutral_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GONE_NEUTRAL").is_none_or(|v| v != "0"))
+}
+
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -1296,6 +1318,10 @@ struct Waiting {
     waited: bool,
     /// When a look last found its memory away (or no more of it): 0 none.
     away: u64,
+    /// A slot given up as streamed out whose memory came back
+    /// ([`TextureQueue::changed_soon`]): taken first by the next pass that
+    /// has it due.
+    soon: bool,
 }
 
 impl Waiting {
@@ -1397,7 +1423,10 @@ impl Queued {
 
 /// Slots due of a [`TextureQueue`], of those looked at before and of the
 /// others: the frame each was written in, the slot and its write's number.
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// The slots due, as (frame written, slot, write): looked at before, never
+/// looked at, and given up as streamed out whose memory came back
+/// (`VICTORY_GONE_NEUTRAL`: taken first).
+type Due = [Vec<(u64, u32, u64)>; 3];
 
 pub(crate) struct TextureLease<'a>(&'a HostHeap, u32);
 impl Drop for TextureLease<'_> {
@@ -1463,6 +1492,7 @@ impl TextureQueue {
                 since,
                 waited,
                 away,
+                soon: false,
             },
         );
     }
@@ -1494,14 +1524,16 @@ impl TextureQueue {
 
     /// What [`TextureQueue::due`] says of `due` (with nothing held: some
     /// ten thousand slots are sorted).
-    fn in_order([mut again, mut fresh]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
+    fn in_order([mut again, mut fresh, mut soon]: Due, max: usize, frame: u64) -> Vec<(u32, u64)> {
         again.sort_unstable_by_key(|v| v.2);
         fresh.sort_unstable_by_key(|v| v.2);
-        let count = max.min(again.len() + fresh.len());
+        soon.sort_unstable_by_key(|v| v.2);
+        let count = max.min(again.len() + fresh.len() + soon.len());
         let mut newest = again.is_empty() || frame & 2 == 0;
         let mut retry = frame & 1 == 0;
         let mut fresh = fresh.into_iter();
         let mut order = Vec::with_capacity(count);
+        order.extend(soon.into_iter().take(count).map(|(_, index, write)| (index, write)));
         while order.len() < count {
             let (_, index, write) = if !again.is_empty() && (retry || fresh.len() == 0) {
                 again.pop().unwrap()
@@ -1672,8 +1704,19 @@ impl TextureQueue {
                 since,
                 waited,
                 away,
+                soon: false,
             },
         );
+    }
+
+    /// [`TextureQueue::changed`] of a slot given up as streamed out whose
+    /// memory came back: taken first by the next pass that has it due
+    /// (Darner 150de10 `changed_soon`, there with `FLAG_SOON`).
+    fn changed_soon(&mut self, index: u32, frame: u64, due: u64) {
+        self.changed(index, frame, due);
+        if let Some(w) = self.slots.get_mut(&index) {
+            w.soon = true;
+        }
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1699,8 +1742,12 @@ impl TextureQueue {
             // when the current view was written.
             overdue = overdue.max(frame.saturating_sub(w.due.max(w.written)));
             if collect {
-                let fresh = usize::from(w.looks == 0 && w.mapped == 0);
-                due[fresh].push((w.written, index, w.write));
+                let list = if w.soon {
+                    2
+                } else {
+                    usize::from(w.looks == 0 && w.mapped == 0)
+                };
+                due[list].push((w.written, index, w.write));
             }
         }
         // In slot order, as a walk of `slots` gives them.
@@ -2291,6 +2338,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             away: Mutex::default(),
+            gone_slots: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -2777,10 +2825,19 @@ impl HostHeap {
         slots.sort_unstable();
         slots.dedup();
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        let mut gone = self.gone_slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            // A slot given up as streamed out whose memory came back goes
+            // first (`VICTORY_GONE_NEUTRAL`, Darner `refresh_remapped`).
+            if !gone.is_empty() && gone.remove(&slot) {
+                textures.changed_soon(slot, frame, frame + 1);
+                GONE_NEUTRAL[1].fetch_add(1, Relaxed);
+            } else {
+                textures.changed(slot, frame, frame + 1);
+            }
         }
+        drop(gone);
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len() + ready
     }
@@ -2986,7 +3043,14 @@ impl HostHeap {
     /// `AWAY_MS` after it was first found away.
     pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
         const AWAY_MS: u64 = 3000;
-        let wait = AWAY_MS;
+        // `VICTORY_TEXTURE_AWAY_MS` (Darner 150de10: `DARNER_TEXTURE_AWAY_MS`).
+        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let wait = *WAIT.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_AWAY_MS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(AWAY_MS)
+        });
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -3008,7 +3072,16 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        if gone_neutral_on() {
+            self.unmake_neutral(index);
+            self.gone_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(index);
+            GONE_NEUTRAL[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.unmake(index);
+        }
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
@@ -3275,16 +3348,36 @@ impl HostHeap {
         }
     }
 
+    /// [`HostHeap::unmake`], but the slot shows the neutral texture (a 2D
+    /// texture's or an array's; else a null view of its kind, or a stand-in
+    /// of its kind under `VICTORY_NEUTRAL_ALL_KINDS`): what the pass shows
+    /// while a texture's first upload runs, not black. Under its lock. Port
+    /// from Darner 150de10, `descriptor/host.rs` `unmake_neutral`.
+    fn unmake_neutral(&self, index: u32) {
+        self.quick_is(index, 0);
+        let Some(key) = self.made.get(index) else {
+            return;
+        };
+        self.made.set(index, 0);
+        if key == 0 {
+            return;
+        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
+    }
+
     /// Makes host slot `index` read nothing again, as it is before its view
     /// is made: the neutral texture for a 2D texture's view or an array's
     /// (as the waiting paths show), a null view of the kind it held for the
     /// others. Under its lock ([`Made`]).
-    ///
-    /// A null 2D view reads zeros, and a title's shader that unpacks a
-    /// normal's channels turns zeros into a normal outside the sphere: the
-    /// trees and shrubs that flashed neon green while their memory was found
-    /// to be another's (issue 37). Grey is a normal the shader can use, and
-    /// a texture still uploading shows grey as it does elsewhere.
     fn unmake(&self, index: u32) {
         self.quick_is(index, 0);
         let Some(key) = self.made.get(index) else {
@@ -6999,6 +7092,27 @@ mod tests {
         assert_eq!(q.census(400), [4, 1, 2, 1, 399, 0, 1]);
         q.changed(1, 401, 401);
         assert_eq!(q.scan(401, true).0[1], [(401, 1, 6)]);
+    }
+
+    /// A slot given up as streamed out whose memory came back
+    /// ([`TextureQueue::changed_soon`], `VICTORY_GONE_NEUTRAL`) goes before
+    /// every other due slot, however old its write.
+    #[test]
+    fn slots_whose_memory_came_back_go_first() {
+        let mut q = TextureQueue::default();
+        for i in 0..8u32 {
+            q.written(10 + i, u64::from(i) + 1, 0, false);
+        }
+        q.changed_soon(3, 1, 0);
+        for frame in 9..13 {
+            assert_eq!(q.due(frame, 100)[0].0, 3, "frame {frame}");
+            assert_eq!(q.due(frame, 1).len(), 1);
+            assert_eq!(q.due(frame, 1)[0].0, 3);
+        }
+        assert_eq!(q.due(9, 100).len(), 9);
+        // Written again as usual: no longer first.
+        q.written(3, 20, 0, false);
+        assert!(!q.slots[&3].soon);
     }
 
     #[test]
