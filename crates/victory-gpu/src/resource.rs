@@ -2898,7 +2898,16 @@ pub(crate) fn let_go_idle() {
                 .filter(|b| !b.draining)
                 .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
                 .sum();
-            crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
+            // Do not let the pre-world `targets_room_kept()` reserve trigger
+            // panic texture eviction while real VRAM usage has >= 20% headroom
+            // (at 3440x1440 with 3.3+ GB free, phantom reserve caused 16k-texture
+            // eviction storms and 9 new 64 MiB block allocations in 5 seconds).
+            let kept = if budget > 0 && used < budget / 100 * 80 {
+                0
+            } else {
+                targets_room_kept()
+            };
+            crate::host::vram_plan(budget, used, kept, coming_back, free, open)
         }
         None => {
             let (idle_ms, room) = crate::host::vram_keep(0, 0);
