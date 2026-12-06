@@ -2023,6 +2023,65 @@ fn find_blas_base_shr8(
         }
     }
 
+    // Also handle 32-bit `image_bvh_intersect_ray` loops where the TLAS SRD is
+    // passed in `rsrc: Scalar { code, dwords: 4 }` rather than via `vaddr[0]`.
+    if tlas_shr8.is_none() {
+        let mut rsrc_stack: Vec<Value> = Vec::new();
+        for &b in body {
+            for inst in &p.blocks[b].insts {
+                if inst.name() == "image_bvh_intersect_ray"
+                    && let Fields::Image {
+                        rsrc: Operand::Scalar { code, .. },
+                        ..
+                    } = &inst.fields
+                    && let Some(rv) = inst.read(Reg::S(*code))
+                {
+                    rsrc_stack.push(rv);
+                }
+            }
+        }
+        let mut rsrc_vis = HashSet::new();
+        while let Some(v) = rsrc_stack.pop() {
+            if !rsrc_vis.insert(v) || rsrc_vis.len() > 128 {
+                continue;
+            }
+            let Some(&(db, idx)) = def_inst.get(&v) else {
+                tlas_shr8 = Some(v);
+                break;
+            };
+            if !body.contains(&db) {
+                tlas_shr8 = Some(v);
+                break;
+            }
+            match idx {
+                None => {
+                    if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == v) {
+                        for &a in &ph.args {
+                            rsrc_stack.push(a);
+                        }
+                    }
+                }
+                Some(di) => {
+                    let inst = &p.blocks[db].insts[di];
+                    let nm = inst.name();
+                    if nm.starts_with("s_mov_")
+                        || nm.starts_with("s_cselect_")
+                        || nm.starts_with("s_or_")
+                        || nm.starts_with("s_and_")
+                        || nm.starts_with("s_lshr_")
+                        || nm.starts_with("s_lshl_")
+                    {
+                        for &(reg, r) in &inst.reads {
+                            if matches!(reg, Reg::S(c) if c < 106) {
+                                rsrc_stack.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (base_lo_defs, base_hi_defs, tlas_shr8)
 }
 
@@ -2137,8 +2196,10 @@ fn find_ray_flags(
                     }
                 }
             }
-            // Also handle `v_bfi_b32(12, v_lshlrev_b32(2, v_cull), ray_state)` when
-            // opaque bits `[5:4]` were constant-folded out (e.g. `FORCE_OPAQUE` loops).
+            // Also handle `v_bfi_b32(12 | 60, v_lshlrev_b32(2, inner), ray_state)` where
+            // `inner` is either `v_mul_i32_i24(k, v_cull)` directly (e.g. `FORCE_OPAQUE`
+            // loops) or unfused `v_or_b32(opq, v_and_b32(3, v_mul_i32_i24(k, v_cull)))`
+            // (scalarized `image_bvh_intersect_ray` loops).
             if inst.name() == "v_bfi_b32"
                 && let Fields::Valu(val) = &inst.fields
                 && val.src.len() >= 3
@@ -2153,19 +2214,61 @@ fn find_ray_flags(
                     && sval.src.len() >= 2
                     && const_of(sval.src[0]) == Some(2)
                     && let Some(inner) = read_val(sinst, sval.src[1])
-                    && let Some(&(ib, Some(ii))) = def_inst.get(&inner)
-                    && body.contains(&ib)
                 {
-                    let iinst = &p.blocks[ib].insts[ii];
-                    if iinst.name() == "v_mul_i32_i24"
-                        && let Fields::Valu(ival) = &iinst.fields
-                        && ival.src.len() >= 2
+                    let mut cands = vec![inner];
+                    if let Some(&(ib, Some(ii))) = def_inst.get(&inner)
+                        && body.contains(&ib)
                     {
-                        let k = const_of(ival.src[0]).or_else(|| const_of(ival.src[1]));
-                        match k {
-                            Some(1) => flags |= ray_flags::CULL_BACK_FACING_TRIANGLES,
-                            Some(u32::MAX) => flags |= ray_flags::CULL_FRONT_FACING_TRIANGLES,
-                            _ => {}
+                        let iinst = &p.blocks[ib].insts[ii];
+                        if iinst.name() == "v_or_b32"
+                            && let Fields::Valu(oval) = &iinst.fields
+                            && oval.src.len() >= 2
+                        {
+                            for &op in &oval.src[..2] {
+                                match const_of(op) {
+                                    Some(8) => flags |= ray_flags::FORCE_NON_OPAQUE,
+                                    Some(4) => flags |= ray_flags::FORCE_OPAQUE,
+                                    _ => {}
+                                }
+                                if let Some(av) = read_val(iinst, op) {
+                                    cands.push(av);
+                                    if let Some(&(ab, Some(ai))) = def_inst.get(&av)
+                                        && body.contains(&ab)
+                                    {
+                                        let ainst = &p.blocks[ab].insts[ai];
+                                        if ainst.name() == "v_and_b32"
+                                            && let Fields::Valu(aval) = &ainst.fields
+                                            && aval.src.len() >= 2
+                                            && (const_of(aval.src[0]) == Some(3)
+                                                || const_of(aval.src[1]) == Some(3))
+                                        {
+                                            for &aop in &aval.src[..2] {
+                                                if let Some(mv) = read_val(ainst, aop) {
+                                                    cands.push(mv);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for cand in cands {
+                        if let Some(&(ib, Some(ii))) = def_inst.get(&cand)
+                            && body.contains(&ib)
+                        {
+                            let iinst = &p.blocks[ib].insts[ii];
+                            if iinst.name() == "v_mul_i32_i24"
+                                && let Fields::Valu(ival) = &iinst.fields
+                                && ival.src.len() >= 2
+                            {
+                                let k = const_of(ival.src[0]).or_else(|| const_of(ival.src[1]));
+                                match k {
+                                    Some(1) => flags |= ray_flags::CULL_BACK_FACING_TRIANGLES,
+                                    Some(u32::MAX) => flags |= ray_flags::CULL_FRONT_FACING_TRIANGLES,
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                 }
@@ -2180,6 +2283,92 @@ fn find_instance_mask(
     body: &HashSet<usize>,
     def_inst: &HashMap<Value, (usize, Option<usize>)>,
 ) -> Option<RayMask> {
+    let is_addr_plus_48 = |start: Value| -> bool {
+        let mut st = vec![start];
+        let mut vis = HashSet::new();
+        while let Some(v) = st.pop() {
+            if !vis.insert(v) || vis.len() > 16 {
+                continue;
+            }
+            let Some(&(ab, ai)) = def_inst.get(&v) else {
+                continue;
+            };
+            if !body.contains(&ab) {
+                continue;
+            }
+            let Some(i) = ai else {
+                if let Some(ph) = p.blocks[ab].phis.iter().find(|ph| ph.value == v) {
+                    for &a in &ph.args {
+                        st.push(a);
+                    }
+                }
+                continue;
+            };
+            let ainst = &p.blocks[ab].insts[i];
+            let anm = ainst.name();
+            let has_48 = |ops: &[Operand]| {
+                ops.iter().any(|op| {
+                    matches!(*op, Operand::Literal(48))
+                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(48))
+                })
+            };
+            if (anm == "v_or_b32" || anm == "v_add_co_u32" || anm == "v_add_nc_u32")
+                && matches!(&ainst.fields, Fields::Valu(val) if has_48(&val.src))
+            {
+                return true;
+            }
+            if (anm == "s_or_b32" || anm == "s_add_u32")
+                && matches!(&ainst.fields, Fields::Sop { src, .. } if has_48(src))
+            {
+                return true;
+            }
+            if anm == "v_readfirstlane_b32" || anm.starts_with("v_mov_") {
+                if let Fields::Valu(val) = &ainst.fields
+                    && let Some(&op) = val.src.first()
+                {
+                    match op {
+                        Operand::Vector { reg, .. } => {
+                            if let Some(rv) = ainst.read(Reg::V(reg)) {
+                                st.push(rv);
+                            }
+                        }
+                        Operand::Scalar { code, .. } if code < 106 => {
+                            if let Some(rv) = ainst.read(Reg::S(code)) {
+                                st.push(rv);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if anm.starts_with("s_mov_") {
+                for &(r, rv) in &ainst.reads {
+                    if matches!(r, Reg::S(0..=105)) {
+                        st.push(rv);
+                    }
+                }
+            } else if anm.starts_with("v_cndmask")
+                && let Fields::Valu(val) = &ainst.fields
+            {
+                for op in val.src.iter().take(2).copied() {
+                    match op {
+                        Operand::Vector { reg, .. } => {
+                            if let Some(rv) = ainst.read(Reg::V(reg)) {
+                                st.push(rv);
+                            }
+                        }
+                        Operand::Scalar { code, .. } if code < 106 => {
+                            if let Some(rv) = ainst.read(Reg::S(code)) {
+                                st.push(rv);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        false
+    };
+
     let is_id_mask_load = |start: Value| -> bool {
         let mut st = vec![start];
         let mut vis = HashSet::new();
@@ -2203,41 +2392,121 @@ fn find_instance_mask(
             };
             let inst = &p.blocks[db].insts[di];
             let nm = inst.name();
-            if !nm.starts_with("global_load_dword") {
-                continue;
-            }
-            // Dword 0 of `global_load_dword*` from `inst_node + 48` (`v_or_b32(..., 48)`).
             let is_dw0 = inst.writes.first().is_some_and(|&(_, w)| w == v);
             if !is_dw0 {
                 continue;
             }
-            if let Fields::Flat { offset, .. } = &inst.fields
-                && *offset == 48
-            {
-                return true;
-            }
-            if inst.reads.iter().any(|&(r, rv)| {
-                matches!(r, Reg::V(_))
-                    && def_inst.get(&rv).is_some_and(|&(ab, ai)| {
-                        ai.is_some_and(|i| {
-                            let ainst = &p.blocks[ab].insts[i];
-                            ainst.name() == "v_or_b32"
-                                && matches!(&ainst.fields, Fields::Valu(val) if val.src.iter().any(|op| {
-                                    matches!(*op, Operand::Literal(48))
-                                        || matches!(*op, Operand::Const(c) if crate::resource::inline(c) == Some(48))
-                                }))
-                        })
-                    })
-            }) {
-                return true;
+            if nm.starts_with("global_load_dword") {
+                if let Fields::Flat { offset, .. } = &inst.fields
+                    && *offset == 48
+                {
+                    return true;
+                }
+                if inst.reads.iter().any(|&(r, rv)| matches!(r, Reg::V(_)) && is_addr_plus_48(rv)) {
+                    return true;
+                }
+            } else if nm.starts_with("s_load_dword") {
+                if let Fields::Smem { offset, base, .. } = &inst.fields {
+                    if *offset == 48 {
+                        return true;
+                    }
+                    if *offset == 0
+                        && let Operand::Scalar { code, .. } = *base
+                        && inst.read(Reg::S(code)).is_some_and(&is_addr_plus_48)
+                    {
+                        return true;
+                    }
+                }
             }
         }
         false
     };
 
+    let resolve_shl24_mask = |mv: Value| -> Option<RayMask> {
+        if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
+            return Some(RayMask::Shr24(pre));
+        }
+        let Some(&(db, idx)) = def_inst.get(&mv) else {
+            return Some(RayMask::Shr24(mv));
+        };
+        if !body.contains(&db) {
+            return Some(RayMask::Shr24(mv));
+        }
+        // Unwrap in-loop `s_lshl_b32(src, 24)` or `v_lshlrev_b32(24, src)`.
+        if let Some(di) = idx {
+            let dinst = &p.blocks[db].insts[di];
+            let is_24 = |op: Operand| {
+                matches!(op, Operand::Literal(24))
+                    || matches!(op, Operand::Const(c) if crate::resource::inline(c) == Some(24))
+            };
+            let src_val = if dinst.name() == "s_lshl_b32"
+                && let Fields::Sop { src, .. } = &dinst.fields
+                && src.len() >= 2
+                && is_24(src[1])
+                && let Operand::Scalar { code, .. } = src[0]
+                && code < 106
+            {
+                dinst.read(Reg::S(code))
+            } else if dinst.name() == "v_lshlrev_b32"
+                && let Fields::Valu(val) = &dinst.fields
+                && val.src.len() >= 2
+                && is_24(val.src[0])
+            {
+                match val.src[1] {
+                    Operand::Vector { reg, .. } => dinst.read(Reg::V(reg)),
+                    Operand::Scalar { code, .. } if code < 106 => dinst.read(Reg::S(code)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(sv) = src_val {
+                if let Some(pre) = unchanged_passthrough(p, body, def_inst, sv) {
+                    return Some(RayMask::Val(pre));
+                }
+                if def_inst.get(&sv).is_none_or(|(sb, _)| !body.contains(sb)) {
+                    return Some(RayMask::Val(sv));
+                }
+            }
+        }
+        None
+    };
+
     for &b in body {
         for inst in &p.blocks[b].insts {
-            if inst.name() != "v_and_b32" {
+            let nm = inst.name();
+            if nm == "s_and_b32"
+                && let Fields::Sop { src, .. } = &inst.fields
+                && src.len() >= 2
+            {
+                for (load_idx, mask_idx) in [(0, 1), (1, 0)] {
+                    let Some(lv) = (match src[load_idx] {
+                        Operand::Scalar { code, .. } if code < 106 => inst.read(Reg::S(code)),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    if is_id_mask_load(lv) {
+                        match src[mask_idx] {
+                            Operand::Literal(bits)
+                                if (bits & 0x00FF_FFFF) == 0 && (bits >> 24) != 0 =>
+                            {
+                                return Some(RayMask::Const(bits >> 24));
+                            }
+                            Operand::Scalar { code, .. } if code < 106 => {
+                                if let Some(mv) = inst.read(Reg::S(code))
+                                    && let Some(m) = resolve_shl24_mask(mv)
+                                {
+                                    return Some(m);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            if nm != "v_and_b32" {
                 continue;
             }
             let Fields::Valu(val) = &inst.fields else {
@@ -2262,23 +2531,17 @@ fn find_instance_mask(
                             return Some(RayMask::Const(bits >> 24));
                         }
                         Operand::Vector { reg, .. } => {
-                            if let Some(mv) = inst.read(Reg::V(reg)) {
-                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
-                                    return Some(RayMask::Shr24(pre));
-                                }
-                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
-                                    return Some(RayMask::Shr24(mv));
-                                }
+                            if let Some(mv) = inst.read(Reg::V(reg))
+                                && let Some(m) = resolve_shl24_mask(mv)
+                            {
+                                return Some(m);
                             }
                         }
                         Operand::Scalar { code, .. } if code < 106 => {
-                            if let Some(mv) = inst.read(Reg::S(code)) {
-                                if let Some(pre) = unchanged_passthrough(p, body, def_inst, mv) {
-                                    return Some(RayMask::Shr24(pre));
-                                }
-                                if def_inst.get(&mv).is_none_or(|(db, _)| !body.contains(db)) {
-                                    return Some(RayMask::Shr24(mv));
-                                }
+                            if let Some(mv) = inst.read(Reg::S(code))
+                                && let Some(m) = resolve_shl24_mask(mv)
+                            {
+                                return Some(m);
                             }
                         }
                         _ => {}
@@ -6029,6 +6292,64 @@ mod tests {
                             }
                         }
                         let lifted = detect(&ir);
+                        if std::env::var_os("VICTORY_TEST_DUMP_AHS").is_some_and(|v| v == "1") {
+                            let mut hdrs: Vec<usize> = lifted.by_header.keys().copied().collect();
+                            hdrs.sort();
+                            for h in hdrs {
+                                let rt = &lifted.by_header[&h];
+                                if let Some(ahs) = &rt.ahs {
+                                    if !ahs.payloads.is_empty() {
+                                        eprintln!(
+                                            "PAYLOAD_LOOP {:?} hdr={} exit={} flags=0x{:x} mask={:?} any_hit={} tlas={:?} ahs_entry={} ahs_merge={} ahs_blocks={:?} sentinel=0x{:x} n_payloads={}",
+                                            path.file_name().unwrap(),
+                                            h,
+                                            rt.exit,
+                                            rt.extracted_flags,
+                                            rt.mask,
+                                            rt.any_hit,
+                                            rt.tlas_load_site,
+                                            ahs.entry,
+                                            ahs.merge,
+                                            ahs.blocks,
+                                            ahs.sentinel,
+                                            ahs.payloads.len()
+                                        );
+                                        eprintln!("  outputs={:?}", rt.outputs);
+                                        eprintln!("  inputs={:?}", ahs.inputs);
+                                        eprintln!("  probe_incoming={:?}", ahs.probe_incoming);
+                                        for (pi, pl) in ahs.payloads.iter().enumerate() {
+                                            eprintln!("  payload[{pi}] init={:?} incoming={:?}", pl.init, pl.incoming);
+                                        }
+                                    }
+                                }
+                                if let Some(spec) = std::env::var_os("VICTORY_TEST_DUMP_LOOP") {
+                                    let spec = spec.to_string_lossy();
+                                    let fname = path.file_name().unwrap().to_string_lossy();
+                                    if let Some((pfx, hdr_s)) = spec.split_once(':') {
+                                        if fname.starts_with(pfx) && hdr_s.parse::<usize>().ok() == Some(h) {
+                                            let mut body_sorted: Vec<usize> = rt.body.iter().copied().collect();
+                                            body_sorted.sort();
+                                            for bb in body_sorted {
+                                                let blk = &ir.blocks[bb];
+                                                eprintln!("=== BLOCK b{bb} preds={:?} exit={:?} ===", blk.preds, blk.exit);
+                                                for phi in &blk.phis {
+                                                    eprintln!("  PHI {:?} {:?} = {:?}", phi.value, phi.reg, phi.args);
+                                                }
+                                                for (ii, inst) in blk.insts.iter().enumerate() {
+                                                    eprintln!(
+                                                        "  [{ii:2}] {}  w={:?} r={:?} f={:?}",
+                                                        inst.name(),
+                                                        inst.writes,
+                                                        inst.reads,
+                                                        inst.fields
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         shader_lifted += lifted.by_header.len();
                         lifted_loops += lifted.by_header.len();
                         lifted_ahs += lifted.by_header.values().filter(|r| r.ahs.is_some()).count();

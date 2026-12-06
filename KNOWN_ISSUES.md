@@ -23,12 +23,17 @@ Tracked remaining issues as of 2026-12-06.
   2. Removed the bogus `RAY_FLAG_FORCE_NON_OPAQUE` override on `AhsPayload` loops so opaque triangles bypass `InlineAHS`.
   3. Added `VICTORY_HW_BVH_DYNAMIC=1` + mid-frame `dirty_blases` rebuilds (`cap 64 -> 256`) to stop stale dynamic character/vehicle BLASes from producing pink/blue spots.
   - That eliminated ~99% of the severe pink/blue/white GI corruption, **but leftover artifacts remain** on water/car glass reflections (greyish patches) and shadowed areas under bridges (dark moving shadows).
-- **Why ad-hoc visual whack-a-mole is NOT sustainable:**
-  - `AhsPayload` lifts multiple distinct RT shaders (GI, reflections, shadows) with custom per-ray payload state (`HitT`, `FrontFace`, `InstanceMask`, `RayFlags`, `InstanceID`, `PrimitiveIndex`, `Barycentrics`, `ObjectToWorld`, multi-hit attenuation).
-  - Visually hunting one shader at a time in live gameplay misses subtle per-shader divergences (e.g., water/glass reflection rays vs. shadow rays vs. GI rays).
-- **Proper end-to-end engineering solution needed:**
-  1. **Keep `VICTORY_HW_BVH_PAYLOAD=1` auditable per-shader** (or gate reflection/shadow shaders cleanly until verified).
-  2. **Build an automated GPU Differential Parity Test Harness** (extending `victory-shader` GPU tests / `victory replay --compare`):
-     - Capture 1 deterministic RT frame containing water, car glass, and under-bridge shadows (`VICTORY_RECORD=<dir>`).
-     - Run **both** software-BVH (`VICTORY_HW_BVH_PAYLOAD=0`) and hardware-BVH (`VICTORY_HW_BVH_PAYLOAD=1`) on the exact same frame via `victory replay --compare`.
-     - Diff per-pass outputs (pixel-exact / RMSE per RT dispatch hash) to immediately pinpoint **which exact shader hash + loop header** diverges on water, glass, and under-bridge shadows, and verify every fix deterministically in <10 seconds before any live run.
+- **What we found and fixed via systematic IR audit of all 9 `AhsPayload` shaders (`gi9/*.bin`) + RX 9060 XT GPU test:**
+  1. **`find_instance_mask` returned `None` (`0xFF`) on 20/41 `AhsPayload` loops across 5 of the 9 shaders:**
+     - `41d9434155880e8a` & `6d7fe7745ab9c6d8` (8 loops): computed `s_lshl_b32(S_mask, 24)` inside `body` before `v_and_b32`, which `find_instance_mask` rejected because the shift was in-loop. Now unwrapped to `RayMask::Val(S_mask)`.
+     - `381ef16494cc782d` & `8e5d070d8d4793ea` (6 loops): scalarized TLAS instance fetches (`s_load_dwordx4` from `inst_node + 48` via `v_cndmask_b32` + `v_readfirstlane_b32`, masked via `s_and_b32` with `s_lshl_b32(S_mask, 24)`). Now extracted as `RayMask::Val(S_mask)`.
+     - `22f3f0f74693bff9` (6 loops): scalarized `s_and_b32(S(8), 0xA000_0000)` now extracted as `RayMask::Const(0xA0)`.
+     - **Zero** `AhsPayload` loops now fall back to `mask = 0xFF`.
+  2. **`find_ray_flags` dropped `CULL_BACK_FACING_TRIANGLES` (`0x10`) to `0x0` on 6 loops (`381ef16494cc782d`, `8e5d070d8d4793ea`):**
+     - Compiler emitted unfused `v_or_b32(opq, v_and_b32(3, v_mul_i32_i24(1, v_cull)))` inside `v_bfi_b32(60, v_lshlrev_b32(2, ...))` instead of fused `v_and_or_b32`. Now recognized and emitted as `0x10`.
+  3. **`find_blas_base_shr8` ignored 32-bit `image_bvh_intersect_ray` loops (`381ef16494cc782d`, `8e5d070d8d4793ea`):**
+     - Left `tlas_load_site = None` (slot 0 fallback). Now traces `rsrc` (`Scalar { code, dwords: 4 }`) back to the originating `s_load_dwordx4`.
+  4. **Verification:**
+     - All 9 lifted `AhsPayload` shaders pass Microsoft `dxil.dll` (`IDxcValidator::Validate` → `VALID OK`, 0 errors).
+     - Added permanent RX 9060 XT DXR 1.1 GPU test `emit::rayquery_tests::ray_query_ahs_payload_mask_and_cull_parity` verifying 2-geometry `OPAQUE_SPLIT` BLAS + `InlineAHS` `AhsPayload` + `InstanceInclusionMask` (`0xA0`) + `RAY_FLAG_CULL_BACK_FACING_TRIANGLES` (`0x10`) — passed 3/3 on live hardware.
+  - **Status:** Ready for live visual verification on water, car glass, and under-bridge shadows.
