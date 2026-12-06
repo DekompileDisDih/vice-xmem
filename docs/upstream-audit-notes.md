@@ -15,9 +15,14 @@
 - **Water flow map copy-back default (`001123e`)** — `crates/victory-gpu/src/texback.rs`: added `64x64f50` (`R8G8_UNORM`) to `DEFAULT` so rivers and pools no longer push the player/boats in one fixed direction.
 - **Sampler-in-view-heap crash fix (`c8e29fa`)** — `crates/victory-gpu/src/descriptor/host.rs`: guards all 4 view-making paths with `sampler_in_views()` so `CreateSampler` never writes into a CBV/SRV/UAV view heap slot (fixes AMD driver crash).
 
+### Round 2 — Ported & Verified
+- **Zero-copy `R32_UINT ↔ R9G9B9E5_SHAREDEXP` relaxed format casting (`ReVIctory be69a40`)** — `crates/victory-gpu/src/resource.rs`, `descriptor/host.rs`, `draw.rs`, `external.rs`: gated behind opt-in `VICTORY_DIRECT_ALIAS=1` (checks `D3D12_FEATURE_D3D12_OPTIONS12::RelaxedFormatCastingSupported` + `ID3D12Device10::CreateCommittedResource3` with automatic fallback).
+- **Real AVX2+FMA partitioned FFT audio DSP convolution (`ReVIctory 3e5cb1d`)** — `crates/victory-hle/src/modules/dsp.rs`, `dsp/convolve.rs`: replaces passthrough stub with real spatial/reverb convolution on async DSP worker threads (`VICTORY_DSP_CONVOLUTION=auto|samples|dry|0`, `VICTORY_DSP_ASYNC`, `VICTORY_DSP_THREADS`, `VICTORY_DSP_IR_S`).
+- **`HostHeap::flip()` lock-free `quick_is` cache restore (`ReVIctory 3e5cb1d`)** — `crates/victory-gpu/src/descriptor/host.rs`: restores `self.quick_is(f.index, f.key)` after uploaded texture flips so subsequent frames hit the lock-free fast path instead of `Made::lock`.
+
 ---
 
-## 2. High-Value Candidates Queued for Next Porting Rounds
+## 2. Remaining Candidates Queued for Future Rounds
 
 ### Performance (Next Priority)
 1. **Zero-copy `R32_UINT ↔ R9G9B9E5` relaxed format casting (`ReVIctory be69a40`)** — `resource.rs`, `descriptor/host.rs`, `draw.rs`, `list.rs`. Eliminates per-frame GPU copies on lighting/probe/sky-cache textures when `RelaxedFormatCastingSupported` is true (gate behind `VICTORY_DIRECT_ALIAS=1` until verified on vkd3d-proton).

@@ -33,13 +33,16 @@ impl Recording<'_> {
 
     /// Prepare aliases, mip uploads and depth twins like a compute SRV.
     pub fn prepare_input(&self, resource: This) -> Option<()> {
-        let texture = crate::resource::host_resource(resource)?;
-        let aliased = crate::resource::alias_of(resource)
-            .is_some_and(|source| crate::texture::alias(self.0, resource, source));
+        let direct = crate::resource::direct_alias_of(resource);
+        let tracked = direct.unwrap_or(resource);
+        let texture = crate::resource::host_resource(tracked)?;
+        let aliased = direct.is_some()
+            || crate::resource::alias_of(resource)
+                .is_some_and(|source| crate::texture::alias(self.0, resource, source));
         if !aliased && crate::texture::title_written(texture) {
             crate::texture::upload_from(self.0, resource, 0);
         }
-        self.0.twin_use(resource, false, false);
+        self.0.twin_use(tracked, false, false);
         Some(())
     }
 

@@ -6374,10 +6374,14 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
-            // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // a texture the host writes: either cast directly on the source
+            // texture (zero-copy via RelaxedFormatCasting), or copied on the
+            // host (title memory does not have what shaders wrote).
+            let direct = crate::resource::direct_alias_of(*resource as This);
+            let aliased = direct.is_some()
+                || crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let tracked = direct.unwrap_or(*resource as This);
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -6392,7 +6396,7 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            list.twin_use(tracked, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
@@ -6402,7 +6406,7 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            crate::list::ensure_state(list, tracked, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
