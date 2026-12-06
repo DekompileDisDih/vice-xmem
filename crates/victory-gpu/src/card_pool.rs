@@ -58,7 +58,7 @@ static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
 /// For the VRAM line (`stats: vram`, Valhalla-xmem): the pool's blocks and
 /// the bytes of their slots in use.
-pub(crate) fn census() -> [u64; 2] {
+pub(crate) fn vram_census() -> [u64; 2] {
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.as_ref().map_or([0, 0], |p| {
         [

@@ -779,7 +779,7 @@ fn log_memory() {
         let [blocks, held, resting, going] = crate::pool::texture_census();
         let host_all = crate::resource::HOST_TEXTURES[1].load(Relaxed);
         let filled = crate::resource::KINDS[1].load(Relaxed);
-        let [small, small_used] = crate::card_pool::census();
+        let [small, small_used] = crate::card_pool::vram_census();
         let [card_buffers, bvh] = crate::shadow::vram_breakdown();
         let mb = |b: u64| b >> 20;
         tracing::info!(
