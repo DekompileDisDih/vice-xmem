@@ -138,6 +138,11 @@ FSR_QUALITY = [
 # on the console. (16 ms ticks put 30 fps video on a 2-2-2-3 tick cadence:
 # Bink's logo video juddered, 2026-11-26.)
 FRAME_CAPS = [("30 fps", "33.333"), ("60 fps", "16.667"), ("120 fps", "8.333"), ("Unlimited", "0")]
+RT_PRESETS = [
+    ("Stock (Series X)", "stock"),
+    ("Balanced (50% rays)", "balanced"),
+    ("Performance (quarter-res, 35% rays)", "performance"),
+]
 
 
 @dataclass
@@ -155,6 +160,7 @@ class Settings:
     reflections_hold: bool = True
     ambient: float = 0.8
     ray_tracing: bool = True
+    rt_preset: str = "stock"
     safe_mode: bool = False  # without the newest, faster ways
     low_memory: bool = False  # for PCs with 16 GB
     pipeline_wait_ms: int = 30
@@ -274,6 +280,8 @@ def launch_env(s: Settings, monitor_resolution: str = "1920x1080", monitor_refre
         env["CONSOLE"] = "series-s"
     if s.upscaler == "fsr":
         env["VICTORY_FFX_SCALE"] = f"{dict(FSR_QUALITY).get(s.fsr_quality, 0.6667):g}"
+    if s.ray_tracing and s.rt_preset in ("balanced", "performance"):
+        env["RT_PRESET"] = s.rt_preset
     return env
 
 
@@ -879,6 +887,10 @@ def run_window() -> int:
             rows.add("Frame generation", "Requires FSR upscaling. ML may fall back to FSR 3.1 if unsupported.", self.frame_generation)
             self.ray_tracing = Toggle()
             rows.add("Ray tracing", "Enable the BVH builder used by the game's ray-traced lighting.", self.ray_tracing)
+            self.rt_preset = QComboBox()
+            for name, value in RT_PRESETS:
+                self.rt_preset.addItem(name, value)
+            rows.add("RT preset", "Ray-traced GI quality. Balanced halves rays; Performance uses quarter-res RT for higher FPS.", self.rt_preset)
             self.fsr4 = Toggle()
             self.chips = QHBoxLayout()
             self.chips.setSpacing(8)
@@ -1098,7 +1110,7 @@ def run_window() -> int:
                     self.mouse_keyboard, self.mouse_invert_y]
 
         def connect_changes(self) -> None:
-            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.frame_generation, self.console_profile):
+            for w in (self.resolution, self.frame_cap, self.upscaler, self.fsr_quality, self.frame_generation, self.rt_preset, self.console_profile):
                 w.currentIndexChanged.connect(self.changed)
             for w in self.toggles():
                 w.toggled.connect(self.changed)
@@ -1118,6 +1130,7 @@ def run_window() -> int:
             self.ambient.setValue(int(round(s.ambient * 100)))
             self.reflections_hold.setChecked(s.reflections_hold)
             self.ray_tracing.setChecked(s.ray_tracing)
+            self.rt_preset.setCurrentIndex(max(0, self.rt_preset.findData(s.rt_preset)))
             self.upscaler.setCurrentIndex(max(0, self.upscaler.findData(s.upscaler)))
             self.fsr_quality.setCurrentIndex(max(0, self.fsr_quality.findData(s.fsr_quality)))
             self.fsr4.setChecked(s.fsr4)
@@ -1145,6 +1158,7 @@ def run_window() -> int:
             s.ambient = self.ambient.value() / 100
             s.reflections_hold = self.reflections_hold.isChecked()
             s.ray_tracing = self.ray_tracing.isChecked()
+            s.rt_preset = self.rt_preset.currentData()
             s.upscaler = self.upscaler.currentData()
             s.fsr_quality = self.fsr_quality.currentData()
             s.fsr4 = self.fsr4.isChecked()
@@ -1169,6 +1183,7 @@ def run_window() -> int:
             fsr = self.upscaler.currentData() == "fsr"
             for w in (self.fsr_quality, self.frame_generation):
                 w.setEnabled(fsr)
+            self.rt_preset.setEnabled(self.ray_tracing.isChecked())
             self.ambient_label.setText(f"{self.ambient.value() / 100:.2f}")
             up = f"FSR 4 {s.fsr_quality}" if s.upscaler == "fsr" else "GAME UPSCALER"
             chips = [self.monitor_resolution() if s.resolution == "auto" else s.resolution, up.upper(),
@@ -1795,6 +1810,10 @@ def selftest() -> int:
     assert launch_env(Settings(), "1920x1080")["VICTORY_PILLARBOX"] == "0"
     assert env["XOUT"] == "2560x1440" and env["FSR"] == "1" and env["FG"] == "0"
     assert env["VICTORY_BVH_BUILDER"] == "1" and env["VICTORY_FFX_SCALE"] == "0.6667"
+    assert "RT_PRESET" not in env
+    assert launch_env(Settings(rt_preset="balanced"))["RT_PRESET"] == "balanced"
+    assert launch_env(Settings(rt_preset="performance"))["RT_PRESET"] == "performance"
+    assert "RT_PRESET" not in launch_env(Settings(ray_tracing=False, rt_preset="performance"))
     assert launch_env(Settings(frame_generation=True))["FG"] == "ml"
     assert launch_env(Settings(frame_generation=True, frame_generation_mode="1"))["FG"] == "1"
     assert launch_env(Settings(upscaler="game", frame_generation=True))["FSR"] == "0"
@@ -1807,7 +1826,7 @@ def selftest() -> int:
     # Saves and the log stay outside the source tree (docs/asset-policy.md).
     assert not inside_repo(SAVES_DIR) and not inside_repo(LOG_FILE) and not inside_repo(DATA_ROOT)
     # Every variable the launcher sets is read: by play.sh or the runtime's sources.
-    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True)
+    every = Settings(upscaler="fsr", resolution="1920x1080", console="series-s", ray_tracing=True, rt_preset="balanced")
     names = set(launch_env(every))
     sources = [LAUNCH] + list((REPO / "crates").rglob("*.rs")) + list((REPO / "apps").rglob("*.rs"))
     text = "\n".join(p.read_text(errors="replace") for p in sources if p.exists())
