@@ -776,6 +776,10 @@ fn log_memory() {
         stale_slots = crate::descriptor::host::STALE_MADE[1].load(Relaxed),
         gone_neutral = crate::descriptor::host::GONE_NEUTRAL[0].load(Relaxed),
         gone_first = crate::descriptor::host::GONE_NEUTRAL[1].load(Relaxed),
+        neutral_2d = crate::descriptor::host::NEUTRAL_KINDS[0].load(Relaxed),
+        neutral_1d = crate::descriptor::host::NEUTRAL_KINDS[1].load(Relaxed),
+        neutral_3d = crate::descriptor::host::NEUTRAL_KINDS[2].load(Relaxed),
+        neutral_cube = crate::descriptor::host::NEUTRAL_KINDS[3].load(Relaxed),
         bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
         bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"
