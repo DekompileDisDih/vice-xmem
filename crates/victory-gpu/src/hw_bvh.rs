@@ -894,6 +894,8 @@ pub(crate) struct HwBlas {
     pub(crate) alloc_size: u64,
     /// Whether this BLAS has already been compacted via `COMPACT`.
     pub(crate) compacted: bool,
+    /// Whether this BLAS currently lives in temporary uncompacted `temp_slabs`.
+    pub(crate) is_temp: bool,
 }
 
 /// A native DXR 1.1 top-level acceleration structure for one frame.
@@ -996,6 +998,7 @@ struct BlasSlab {
 struct PendingBlasFree {
     ready_frame: u64,
     freed_frame: u64,
+    is_temp: bool,
     slab_idx: usize,
     offset: u64,
     size: u64,
@@ -1052,8 +1055,12 @@ pub(crate) struct HwBvhManager {
     tlases: HashMap<u64, HwTlas>,
     /// Last frame each `(tlas_addr, is_compute)` was rebuilt.
     tlas_frame: HashMap<(u64, bool), u64>,
-    /// Shared 64 MiB VRAM slabs for sub-allocating native HW BLASes at 256-byte alignment.
+    /// Shared 64 MiB VRAM slabs for sub-allocating permanent (compacted) HW BLASes.
     blas_slabs: Vec<BlasSlab>,
+    /// Dedicated temporary 64 MiB VRAM slabs (capped at 192 MiB) for uncompacted
+    /// BLAS builds when `VICTORY_HW_BVH_COMPACT=1`, keeping permanent `blas_slabs`
+    /// fragmentation-free and tiny.
+    temp_slabs: Vec<BlasSlab>,
     /// Shared 64 MiB VRAM buffer for `SLOT_HW_REMAP` (8 TLAS slots + packed BLAS `prim_remap`).
     remap_pool: Option<ScratchBuf>,
     remap_pool_va: u64,
@@ -1114,6 +1121,7 @@ impl HwBvhManager {
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
             blas_slabs: Vec::new(),
+            temp_slabs: Vec::new(),
             remap_pool: None,
             remap_pool_va: 0,
             remap_next: REMAP_PRIM_START,
@@ -1227,6 +1235,7 @@ impl HwBvhManager {
             tlases: HashMap::new(),
             tlas_frame: HashMap::new(),
             blas_slabs: Vec::new(),
+            temp_slabs: Vec::new(),
             remap_pool: None,
             remap_pool_va: 0,
             remap_next: REMAP_PRIM_START,
@@ -1287,33 +1296,41 @@ impl HwBvhManager {
     }
 
     /// Schedules a slab slice from a removed/replaced `HwBlas` for safe delayed reuse.
-    fn queue_blas_free(&mut self, slab_idx: usize, offset: u64, size: u64, frame: u64) {
+    fn queue_blas_free(
+        &mut self,
+        is_temp: bool,
+        slab_idx: usize,
+        offset: u64,
+        size: u64,
+        frame: u64,
+    ) {
         if !reclaim_on() || slab_idx == usize::MAX || size == 0 {
             return;
         }
         self.pending_frees.push_back(PendingBlasFree {
             ready_frame: frame.saturating_add(16),
             freed_frame: frame,
+            is_temp,
             slab_idx,
             offset,
             size,
         });
     }
 
-    /// Prunes stale secondary TLASes idle for `> 120` frames and returns any
+    /// Prunes stale secondary TLASes idle for `> 30` frames and returns any
     /// `pending_frees` whose GPU work and all live TLASes have safely advanced.
     fn drain_pending_frees(&mut self, frame: u64) {
         if !reclaim_on() {
             return;
         }
-        // Drop secondary TLASes that have not been rebuilt in > 120 frames so
-        // they cannot pin freed slab slices forever.
+        // Drop secondary TLASes that have not been rebuilt in > 30 frames so
+        // inactive one-shot TLASes cannot pin freed slab slices.
         if self.tlases.len() > 1 {
             let stale: Vec<u64> = self
                 .tlases
                 .iter()
                 .filter_map(|(&addr, t)| {
-                    (frame.saturating_sub(t.last_built_frame) > 120).then_some(addr)
+                    (frame.saturating_sub(t.last_built_frame) > 30).then_some(addr)
                 })
                 .collect();
             for addr in stale {
@@ -1333,7 +1350,12 @@ impl HwBvhManager {
                 break;
             }
             let pf = self.pending_frees.pop_front().unwrap();
-            if let Some(slab) = self.blas_slabs.get_mut(pf.slab_idx) {
+            let slabs = if pf.is_temp {
+                &mut self.temp_slabs
+            } else {
+                &mut self.blas_slabs
+            };
+            if let Some(slab) = slabs.get_mut(pf.slab_idx) {
                 Self::slab_return(slab, pf.offset, pf.size);
             }
         }
@@ -1369,7 +1391,7 @@ impl HwBvhManager {
             .blases
             .iter()
             .filter_map(|(&addr, b)| {
-                (b.slab_idx != usize::MAX && frame.saturating_sub(b.born_frame) >= 60)
+                (!b.is_temp && b.slab_idx != usize::MAX && frame.saturating_sub(b.born_frame) >= 60)
                     .then_some((b.born_frame, addr, b.alloc_size))
             })
             .collect();
@@ -1385,7 +1407,7 @@ impl HwBvhManager {
             if let Some(old) = self.blases.remove(&addr) {
                 freed = freed.saturating_add(old.alloc_size);
                 self.blas_evicted_count += 1;
-                self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
+                self.queue_blas_free(old.is_temp, old.slab_idx, old.slab_off, old.alloc_size, frame);
                 crate::host::retire_resource(old.blas_buffer);
                 crate::host::retire_resource(old.prim_remap);
             }
@@ -1400,7 +1422,13 @@ impl HwBvhManager {
     pub(crate) fn invalidate_blas(&mut self, blas_addr: u64) {
         self.ready_blases.remove(&blas_addr);
         if let Some(old) = self.blases.remove(&blas_addr) {
-            self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, self.last_frame);
+            self.queue_blas_free(
+                old.is_temp,
+                old.slab_idx,
+                old.slab_off,
+                old.alloc_size,
+                self.last_frame,
+            );
             crate::host::retire_resource(old.blas_buffer);
             crate::host::retire_resource(old.prim_remap);
             self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1429,7 +1457,13 @@ impl HwBvhManager {
             let frame = self.last_frame;
             for addr in evicted {
                 if let Some(old) = self.blases.remove(&addr) {
-                    self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
+                    self.queue_blas_free(
+                        old.is_temp,
+                        old.slab_idx,
+                        old.slab_off,
+                        old.alloc_size,
+                        frame,
+                    );
                     crate::host::retire_resource(old.blas_buffer);
                     crate::host::retire_resource(old.prim_remap);
                 }
@@ -1630,6 +1664,7 @@ impl HwBvhManager {
                 slab_off: 0,
                 alloc_size: 0,
                 compacted: false,
+                is_temp: false,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -1958,6 +1993,7 @@ impl HwBvhManager {
                 slab_off: 0,
                 alloc_size: 0,
                 compacted: false,
+                is_temp: false,
             },
         );
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
@@ -2386,7 +2422,12 @@ impl HwBvhManager {
                 .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut prebuild);
         }
         let result_size = align_up(prebuild.ResultDataMaxSizeInBytes.max(256), 256);
-        let (blas_buffer, blas_va, slab_idx, slab_off) = self.alloc_blas_slice(result_size, frame)?;
+        let is_temp = compact_on();
+        let (blas_buffer, blas_va, slab_idx, slab_off) = if is_temp {
+            self.alloc_temp_slice(result_size)?
+        } else {
+            self.alloc_blas_slice(result_size, frame)?
+        };
         host_list.keep(&blas_buffer);
 
         let scratch = Self::ensure_scratch(
@@ -2450,14 +2491,74 @@ impl HwBvhManager {
                 slab_off,
                 alloc_size: result_size,
                 compacted: false,
+                is_temp,
             },
         ) {
-            self.queue_blas_free(old.slab_idx, old.slab_off, old.alloc_size, frame);
+            self.queue_blas_free(old.is_temp, old.slab_idx, old.slab_off, old.alloc_size, frame);
             crate::host::retire_resource(old.blas_buffer);
             crate::host::retire_resource(old.prim_remap);
         }
         self.blas_table_gen = self.blas_table_gen.wrapping_add(1);
         Some(blas_va)
+    }
+
+    /// Sub-allocates a temporary uncompacted BLAS slice from dedicated `temp_slabs`
+    /// (capped at 192 MiB) when `VICTORY_HW_BVH_COMPACT=1`. Keeps permanent
+    /// compacted `blas_slabs` completely free of uncompacted fragmentation.
+    fn alloc_temp_slice(&mut self, bytes: u64) -> Option<(ID3D12Resource, u64, usize, u64)> {
+        const TEMP_CAP_BYTES: u64 = 192 << 20;
+        let size = align_up(bytes.max(256), 256);
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (si, slab) in self.temp_slabs.iter().enumerate() {
+            for (fi, &(_, flen)) in slab.free_list.iter().enumerate() {
+                if flen >= size && best.is_none_or(|(_, _, blen)| flen < blen) {
+                    best = Some((si, fi, flen));
+                    if flen == size {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((si, fi, flen)) = best {
+            let slab = &mut self.temp_slabs[si];
+            let (off, _) = slab.free_list[fi];
+            if flen == size {
+                slab.free_list.swap_remove(fi);
+            } else {
+                slab.free_list[fi] = (off + size, flen - size);
+            }
+            return Some((slab.res.clone(), slab.gpu_va + off, si, off));
+        }
+        for (si, slab) in self.temp_slabs.iter_mut().enumerate().rev() {
+            if slab.used + size <= slab.size {
+                let off = slab.used;
+                let va = slab.gpu_va + off;
+                slab.used += size;
+                return Some((slab.res.clone(), va, si, off));
+            }
+        }
+        let used_total: u64 = self.temp_slabs.iter().map(|s| s.size).sum();
+        let slab_size = BLAS_SLAB_BYTES.max(size.next_power_of_two());
+        if used_total.saturating_add(slab_size) > TEMP_CAP_BYTES {
+            return None;
+        }
+        let res = make_default_uav_buffer(
+            &self.device,
+            slab_size,
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            "victory: hw_bvh temp blas slab",
+        )?;
+        // SAFETY: valid D3D12 buffer VA.
+        let gpu_va = unsafe { res.GetGPUVirtualAddress() };
+        let si = self.temp_slabs.len();
+        self.temp_slabs.push(BlasSlab {
+            res: res.clone(),
+            gpu_va,
+            used: size,
+            size: slab_size,
+            free_list: Vec::new(),
+        });
+        Some((res, gpu_va, si, 0))
     }
 
     /// Sub-allocates a 256-byte aligned BLAS slice from shared 64 MiB VRAM slabs,
@@ -2625,7 +2726,7 @@ impl HwBvhManager {
         let mut any_compacted = false;
         for ((blas_addr, orig_va, orig_size), raw_compact) in entries.into_iter().zip(sizes) {
             let compact_size = align_up(raw_compact.max(256), 256);
-            if raw_compact == 0 || compact_size + 4096 >= orig_size {
+            if raw_compact == 0 {
                 continue;
             }
             let Some(existing) = self.blases.get(&blas_addr) else {
@@ -2634,7 +2735,14 @@ impl HwBvhManager {
             if existing.gpu_va != orig_va || existing.compacted {
                 continue;
             }
+            // Always move BLASes out of temporary `temp_slabs` into permanent
+            // `blas_slabs` so `temp_slabs` drains cleanly; for non-temp slices,
+            // only compact when saving >= 4 KiB.
+            if !existing.is_temp && compact_size + 4096 >= orig_size {
+                continue;
+            }
             let old_buf = existing.blas_buffer.clone();
+            let old_is_temp = existing.is_temp;
             let old_slab_idx = existing.slab_idx;
             let old_slab_off = existing.slab_off;
             let Some((c_buf, c_va, c_slab_idx, c_slab_off)) =
@@ -2663,8 +2771,9 @@ impl HwBvhManager {
                 b.alloc_size = compact_size;
                 b.born_frame = frame;
                 b.compacted = true;
+                b.is_temp = false;
             }
-            self.queue_blas_free(old_slab_idx, old_slab_off, orig_size, frame);
+            self.queue_blas_free(old_is_temp, old_slab_idx, old_slab_off, orig_size, frame);
             self.blas_compacted_count += 1;
             self.blas_saved_bytes = self
                 .blas_saved_bytes
@@ -3654,6 +3763,7 @@ pub(crate) fn sync_frame_in_place(
             let n = LOGGED_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n == 0 || n % 120 == 0 {
                 let blas_mb: u64 = mgr.blas_slabs.iter().map(|s| s.size).sum::<u64>() / (1024 * 1024);
+                let temp_mb: u64 = mgr.temp_slabs.iter().map(|s| s.size).sum::<u64>() / (1024 * 1024);
                 let live_blas_mb: u64 =
                     mgr.blases.values().map(|b| b.alloc_size).sum::<u64>() / (1024 * 1024);
                 let free_slab_mb: u64 = mgr
@@ -3671,6 +3781,7 @@ pub(crate) fn sync_frame_in_place(
                     tlases = mgr.tlases.len(),
                     cached_blases = mgr.blases.len(),
                     blas_mb,
+                    temp_mb,
                     live_blas_mb,
                     free_slab_mb,
                     compacted = mgr.blas_compacted_count,
