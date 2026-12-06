@@ -1827,6 +1827,15 @@ pub(crate) fn heat_from(at: usize, len: usize) {
     residency::heat(at, len.min(2 << 20));
 }
 
+/// For the VRAM line (`stats: vram`, Valhalla-xmem): bytes of title memory
+/// on the card now, and the card's room for it.
+pub(crate) fn card_title_bytes() -> [u64; 2] {
+    [
+        LIVE_VRAM.load(Ordering::Relaxed),
+        get().and_then(|um| um.vram).map_or(0, |v| v.1),
+    ]
+}
+
 pub(crate) fn panel_counts() -> (u64, u64, u64, u64) {
     (
         STATS[0].load(Ordering::Relaxed),

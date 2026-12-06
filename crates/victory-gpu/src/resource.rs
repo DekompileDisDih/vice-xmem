@@ -2696,21 +2696,35 @@ pub(crate) fn card_accounting(
         return;
     }
     let began = crate::clock::Instant::now();
-    let mut copies: Vec<(usize, ResourceDesc, u64)> = Vec::new();
+    let mut copies: Vec<(usize, ResourceDesc, u64, u32)> = Vec::new();
     // Textures the title fills without a host copy: never one, one let go.
     let mut without = [0u64; 2];
+    // Their title memory (Valhalla-xmem, branch claude/vram): where, and
+    // how many bytes, to ask how much of it lies on the card.
+    let mut without_memory: Vec<(usize, u64)> = Vec::new();
+    // The title memory of the textures the host renders to or writes
+    // (render targets, depth, unordered access): the card uses their host
+    // copies, not this memory.
+    let mut written_memory: Vec<(usize, u64)> = Vec::new();
     {
         let all = textures();
         for &at in all.iter() {
             // SAFETY: as in `let_go_idle`.
             let r = unsafe { &*(at as *const Resource) };
             if !fills(&r.desc) {
+                written_memory.push((r.data() as usize, footprint(&r.desc).map_or(0, |f| f.size)));
                 continue;
             }
             let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             match made.as_ref() {
-                Some((host, _)) => copies.push((r.data() as usize, r.desc, host.bytes)),
-                None => without[usize::from(r.host.gone.load(Relaxed))] += 1,
+                Some((host, _)) => copies.push((r.data() as usize, r.desc, host.bytes, host.base)),
+                None => {
+                    without[usize::from(r.host.gone.load(Relaxed))] += 1;
+                    without_memory.push((
+                        r.data() as usize,
+                        footprint(&r.desc).map_or(0, |f| f.size),
+                    ));
+                }
             }
         }
     }
@@ -2734,13 +2748,47 @@ pub(crate) fn card_accounting(
         // a level not mapped; with the largest level not mapped; with no
         // level mapped; copies without a console layout (not asked).
         let mut c = [0u64; 7];
-        for &(memory, desc, bytes) in &copies {
+        // Title memory of the textures with a host copy: its bytes, and the
+        // bytes of it that lie on the card (the texture is then on the card
+        // twice: in the console's layout and as the host copy); the same of
+        // the textures without one.
+        let mut twice = [0u64; 6];
+        for &(memory, len) in &written_memory {
+            twice[4] += len;
+            #[cfg(feature = "diagnostics")]
+            {
+                twice[5] += crate::um::card_bytes(memory, len as usize) as u64;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = memory;
+        }
+        for &(memory, len) in &without_memory {
+            twice[2] += len;
+            #[cfg(feature = "diagnostics")]
+            {
+                twice[3] += crate::um::card_bytes(memory, len as usize) as u64;
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = memory;
+        }
+        // Copies with a level not mapped, by the lowest level a slot shows
+        // now (`first_viewed`): no slot shows the texture; a slot shows it
+        // from the copy's first level; all slots show it from a later
+        // level (the copy could begin there), with the bytes of the levels
+        // before it (an estimate by texels, as `unmapped`).
+        let mut shown = [0u64; 5];
+        for &(memory, desc, bytes, base) in &copies {
             c[0] += 1;
             c[1] += bytes;
             let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
                 c[6] += 1;
                 continue;
             };
+            twice[0] += layout.size;
+            #[cfg(feature = "diagnostics")]
+            {
+                twice[1] += crate::um::card_bytes(memory, layout.size as usize) as u64;
+            }
             if layout.size == 0
                 || crate::texture::gpu_mapped(memory as *const u8, layout.size as usize)
             {
@@ -2785,6 +2833,42 @@ pub(crate) fn card_accounting(
             }
             c[2] += (u128::from(bytes) * u128::from(missing) / u128::from(all)) as u64;
             c[5] += u64::from(!any);
+            if missing != 0 {
+                match crate::descriptor::host::first_viewed(memory as u64) {
+                    None => shown[0] += 1,
+                    Some(first) if first <= base => {
+                        shown[1] += 1;
+                        // How much of the copy's first level is mapped: none
+                        // or a part (the title maps it tile by tile).
+                        let level = (base as usize).min(mips.len().saturating_sub(1));
+                        if level < tail {
+                            let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+                            let from = mips[level].offset;
+                            if end > from {
+                                let there = crate::texture::mapped_bytes(
+                                    (memory as u64 + from) as *const u8,
+                                    (end - from) as usize,
+                                );
+                                if there == 0 {
+                                    shown[4] += 1;
+                                }
+                            }
+                        }
+                    }
+                    Some(first) => {
+                        shown[2] += 1;
+                        let before: u64 = mips
+                            .iter()
+                            .skip(base as usize)
+                            .take((first - base) as usize)
+                            .map(texels)
+                            .sum();
+                        let from_base: u64 =
+                            mips.iter().skip(base as usize).map(texels).sum::<u64>().max(1);
+                        shown[3] += (u128::from(bytes) * u128::from(before) / u128::from(from_base)) as u64;
+                    }
+                }
+            }
         }
         // Of the due textures without a host copy: how many; the bytes of
         // their memory; with all of it mapped, and those bytes; with part
@@ -2869,6 +2953,23 @@ pub(crate) fn card_accounting(
              copy was let go ({gone_mb} MB: {gone_whole} all mapped {gone_whole_mb} MB, {gone_part} in part {gone_part_mb} MB mapped, \
              {gone_none} not mapped); since the line before: {let_go} host copies let go {let_go_mb} MB, {again} made again {again_mb} MB, \
              {made} made in all; noting took {noted_us} us on the frame's thread, the walk {walk_ms} ms on its own"
+        );
+        tracing::info!(
+            "card accounting, title memory of textures on the card: of those with a host copy {} MB of {} MB (on the card twice), \
+             of those without one {} MB of {} MB, of those the host renders to or writes {} MB of {} MB; copies with a level not mapped: {} shown by no slot, {} shown from the copy's \
+             first level ({} of them with nothing of that level mapped, the rest a part), {} shown only from a later level \
+             ({} MB before it)",
+            twice[1] >> 20,
+            twice[0] >> 20,
+            twice[3] >> 20,
+            twice[2] >> 20,
+            twice[5] >> 20,
+            twice[4] >> 20,
+            shown[0],
+            shown[1],
+            shown[4],
+            shown[2],
+            shown[3] >> 20,
         );
         WALKING.store(false, Relaxed);
     };

@@ -769,6 +769,41 @@ fn log_memory() {
         shared_used_mb = crate::two(mb(card[3])),
         "textures"
     );
+    // Where the card's memory goes (Valhalla-xmem, branch claude/vram): title
+    // memory on the card, texture blocks (what textures hold in them, what
+    // rests, what is free), host textures alive (all, the copies of textures
+    // the title fills, the rest: render targets and the like), small card
+    // buffers, card copies of title buffers and ray-tracing arenas.
+    {
+        let [title, title_room] = crate::um::card_title_bytes();
+        let [blocks, held, resting, going] = crate::pool::texture_census();
+        let host_all = crate::resource::HOST_TEXTURES[1].load(Relaxed);
+        let filled = crate::resource::KINDS[1].load(Relaxed);
+        let [small, small_used] = crate::card_pool::census();
+        let [card_buffers, bvh] = crate::shadow::vram_breakdown();
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            target: "stats",
+            budget_mb = mb(card[0]),
+            used_mb = mb(card[1]),
+            title_mb = mb(title),
+            title_room_mb = mb(title_room),
+            blocks_mb = mb(blocks),
+            blocks_held_mb = mb(held),
+            blocks_resting_mb = mb(resting),
+            blocks_free_mb = mb(blocks.saturating_sub(held).saturating_sub(resting)),
+            blocks_going_mb = mb(going),
+            host_textures_mb = mb(host_all),
+            filled_mb = mb(filled),
+            other_textures_mb = mb(host_all.saturating_sub(filled)),
+            small_buffers_mb = mb(small),
+            small_used_mb = mb(small_used),
+            card_buffers_mb = mb(card_buffers),
+            bvh_mb = mb(bvh),
+            rest_mb = mb(card[1].saturating_sub(title + blocks + host_all.saturating_sub(held.min(host_all)) + small + card_buffers + bvh)),
+            "vram"
+        );
+    }
     // The counters of the texture fixes ported from Darner (branch textur-fixes), since the start.
     tracing::info!(
         target: "stats",

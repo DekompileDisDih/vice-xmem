@@ -527,6 +527,19 @@ pub(crate) fn texture_room() -> u64 {
         .saturating_sub(pool.resting_bytes)
 }
 
+/// For the VRAM line (`stats: vram`, Valhalla-xmem): the bytes of the
+/// texture blocks, of the pieces textures hold in them, of the pieces given
+/// back that rest, and of blocks being let go.
+pub(crate) fn texture_census() -> [u64; 4] {
+    let pool = lock(&TEXTURES);
+    [
+        pool.blocks() as u64 * BLOCK,
+        HELD.load(Ordering::Relaxed),
+        pool.resting_bytes,
+        GOING.load(Ordering::Relaxed),
+    ]
+}
+
 /// Textures the card had no room for, put in free space of blocks already
 /// made (`texture_with_growth` without growth, `resource::in_existing_heap`),
 /// and those that found none, since the start.
