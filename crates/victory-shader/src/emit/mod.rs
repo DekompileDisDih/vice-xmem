@@ -540,11 +540,23 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
         }
         other => other,
     };
+    let run_with_fallback = || {
+        let first = run();
+        // A 64-lane host (AMD RDNA) also runs 32-lane waves: if a program fails
+        // to translate in 64-lane form, retry with the 32-lane forms. Every
+        // program that already translates stays unchanged.
+        if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_max_wave() == 64 {
+            if let Ok(shader) = lower::with_forced_wave32(&run) {
+                return Ok(shader);
+            }
+        }
+        first
+    };
     if lower::rt_lift::hw_bvh_payload_global() {
         let hash = blake3::hash(container).to_hex()[..16].to_owned();
-        lower::rt_lift::with_shader_hash(hash, run)
+        lower::rt_lift::with_shader_hash(hash, run_with_fallback)
     } else {
-        run()
+        run_with_fallback()
     }
 }
 
@@ -634,6 +646,36 @@ pub(crate) fn emit(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    // A console wave64 compute program on a 64-lane host (AMD RDNA) refused
+    // where not every lane runs: retry without early-outs, then without skips,
+    // so cross-lane code sits where every lane runs (e.g. 16-bit wave sums
+    // under per-lane branches, lane masks read as data).
+    if lower::host_max_wave() != 32
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+    {
+        for form in [
+            ir::without_early_outs(p),
+            ir::without_skips(p, false),
+            ir::without_skips(p, true),
+        ] {
+            let Some(p) = form else { continue };
+            let Ok(st) = structure::structure(&p) else {
+                continue;
+            };
+            let Ok(io) = io::raise(&p, native) else {
+                continue;
+            };
+            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else {
+                continue;
+            };
+            let again = emit_program(c, native, &p, &st, &io, &res);
+            if again.is_ok() {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out

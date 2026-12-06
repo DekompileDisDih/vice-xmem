@@ -47,6 +47,26 @@ const NOT_FOR_CONVOLUTION: u32 = 4;
 const PASS_IR_FLOATS: u32 = 0x1_0000;
 const PASS_GAIN: f32 = 5.0;
 
+/// Whether DSP pass-through/convolution streams produce audio (`VICTORY_DSP_CONVOLVE=0`
+/// leaves their outputs silent, against crackling TVs and phone calls).
+fn convolve_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Extra gain multiplier applied on top of `PASS_GAIN` (`VICTORY_DSP_GAIN`, 0..=4;
+/// default `1.0`). Lower values prevent loud TVs and phone calls from clipping.
+fn dsp_gain() -> f32 {
+    static GAIN: OnceLock<f32> = OnceLock::new();
+    *GAIN.get_or_init(|| {
+        std::env::var("VICTORY_DSP_GAIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|g| g.is_finite())
+            .map_or(1.0, |g| g.clamp(0.0, 4.0))
+    })
+}
+
 pub(crate) struct Dsp {
     max_streams: u32,
     active: Mutex<u32>,
@@ -427,9 +447,12 @@ fn run(job: Job) {
             let frames = s.frames as usize;
             let samples = frames * s.channels as usize;
             out_scratch.resize(samples, 0.0);
-            if let Some(inp) = input.as_deref() {
+            if convolve_on()
+                && let Some(inp) = input.as_deref()
+            {
+                let gain = PASS_GAIN * dsp_gain();
                 for (dst, &sample) in out_scratch.iter_mut().zip(inp) {
-                    *dst = (sample * PASS_GAIN).clamp(-1.0, 1.0);
+                    *dst = (sample * gain).clamp(-1.0, 1.0);
                 }
             } else {
                 out_scratch.fill(0.0);

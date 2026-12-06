@@ -2672,6 +2672,9 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            if !self.sampler && sampler_in_views(&view, "a slot made again") {
+                continue;
+            }
             if let Some(kept) = make_descriptor(&view, self.at(slot), None, true) {
                 self.put(slot);
                 self.keep(slot, kept);
@@ -2898,6 +2901,9 @@ impl HostHeap {
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
+            }
+            if !self.sampler && sampler_in_views(&view, "a waiting slot flipped") {
+                continue;
             }
             if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true) {
                 #[cfg(feature = "diagnostics")]
@@ -3371,6 +3377,9 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
+        if !self.sampler && sampler_in_views(&old, "a reused slot") {
+            return false;
+        }
         let Some(kept) = make_descriptor(&old, self.at(to), None, true) else {
             return false;
         };
@@ -3749,7 +3758,8 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
+            let kept = if later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored"))
+            {
                 None
             } else {
                 make_descriptor(&view, self.at(index), self.twin(index), true)
@@ -4950,6 +4960,25 @@ fn constant_twinned(
             }
             crate::port_cbv::twinned();
         }
+    }
+    true
+}
+
+/// Guards against `CreateSampler` writing into a CBV/SRV/UAV view heap slot
+/// (which is invalid in D3D12 and causes driver faults on AMD). Returns `true`
+/// when `view` is a sampler record and logs a rate-limited warning.
+fn sampler_in_views(view: &View, place: &'static str) -> bool {
+    if !matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+        return false;
+    }
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if seen <= 16 || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            place,
+            "a sampler's record in a heap of views: a null view there instead"
+        );
     }
     true
 }

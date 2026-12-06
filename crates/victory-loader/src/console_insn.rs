@@ -364,6 +364,17 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Whether `code`, at the place of an illegal-instruction fault, begins with what a console-only
+/// instruction is replaced by: a jump to a stub (the `clzero` loops, `extrq` / `insertq`), the
+/// two waits' stand-ins ([`wait_patch`]) or the no-operations `clwb` becomes. None of these
+/// raises that fault itself, so a fault found there is one from before they were put there.
+fn replaced_already(code: &[u8]) -> bool {
+    matches!(
+        code,
+        [0xe9, ..] | [0x90, ..] | [0x0f, 0x1f, 0x00, ..] | [0xf3, 0x90, ..]
+    )
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -393,7 +404,13 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
     let Some((what, len)) = decode::decode(code) else {
-        return 0;
+        // Two threads can fault on one unpatched console-only instruction at the same moment:
+        // the winner replaces it in place, and the loser arrives here seeing the replacement.
+        return if replaced_already(code) {
+            CONTINUE_EXECUTION
+        } else {
+            0
+        };
     };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> =
         std::sync::Mutex::new(Vec::new());

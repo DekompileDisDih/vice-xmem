@@ -42,8 +42,12 @@ pub(crate) struct Pending {
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
-    /// A pass over the screen ([`GraphicsState::screen_pass`]).
+    /// A pass over the screen ([`GraphicsState::screen_pass`]) or a known
+    /// one-time bake/LUT pass ([`crate::draw::BAKE_PIXEL_SHADERS`]).
     screen: bool,
+    /// A budgeted wait already dropped a draw with this pipeline: never
+    /// budget-drop it again so unknown one-time draws can only be lost once.
+    dropped_once: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -66,8 +70,14 @@ impl Pending {
                 .unwrap_or_default()
                 .as_bytes(),
         );
+        let is_bake = shaders.iter().any(|s| {
+            crate::draw::BAKE_PIXEL_SHADERS
+                .iter()
+                .any(|&h| s.hash.starts_with(h))
+        });
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            screen: is_bake || graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            dropped_once: AtomicBool::new(false),
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -406,7 +416,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.dropped_once.load(Ordering::Relaxed) {
+            join(p, Duration::from_secs(8));
+        } else {
+            wait(p, crate::frame::current());
+            if p.made.get().is_none() {
+                p.dropped_once.store(true, Ordering::Relaxed);
+            }
+        }
     }
     p.made.get()?.as_ref()
 }

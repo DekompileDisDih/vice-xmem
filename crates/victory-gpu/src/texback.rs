@@ -30,9 +30,9 @@ use crate::object::This;
 fn kinds() -> &'static [(u64, u32, u32)] {
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        // The water's four compute-written kinds, and the phone camera's
-        // 960x536 linear RGBA8 photo target.
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,960x536f28";
+        // The water's compute-written kinds (including 64x64 R8G8_UNORM flow map),
+        // and the phone camera's 960x536 linear RGBA8 photo target.
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,64x64f50,960x536f28";
         let list = DEFAULT.to_owned();
         let kinds: Vec<(u64, u32, u32)> = list
             .split(',')
