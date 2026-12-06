@@ -933,7 +933,7 @@ struct ScratchBuf {
 }
 
 const HDR_BATCH: usize = 256;
-const BLAS_TABLE_SLOTS: usize = 8192; // must be power of two
+const BLAS_TABLE_SLOTS: usize = 32768; // must be power of two
 
 /// One frame slot of the 3-frame async GPU header-probe ring (`16 KiB` readback).
 struct HdrSlot {

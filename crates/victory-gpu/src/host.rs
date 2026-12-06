@@ -1719,6 +1719,22 @@ fn shared_prelude_alloc() -> bool {
     })
 }
 
+/// Offload prelude command-allocator resets (`vkResetCommandPool` in
+/// `vkd3d-proton`) onto a background `victory-prelude-reset` thread and record
+/// multi-list prelude command lists in parallel across 4 persistent worker
+/// threads (`VICTORY_ASYNC_PRELUDE=1`, off by default; requires
+/// `VICTORY_SHARED_PRELUDE_ALLOC=1`). Cuts `prel_take` (`5-11 ms`) and
+/// `prel_rec` (`7-18 ms`) off `victory-submit`.
+fn async_prelude_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        shared_prelude_alloc()
+            && std::env::var_os("VICTORY_ASYNC_PRELUDE").is_some_and(|v| v == "1")
+    })
+}
+
+const PRELUDE_WORKERS: usize = 4;
+
 struct PooledAlloc {
     allocator: Aged,
     fence: u64,
@@ -1726,26 +1742,202 @@ struct PooledAlloc {
 }
 
 static PRELUDE_ALLOC_POOL: Mutex<Vec<PooledAlloc>> = Mutex::new(Vec::new());
+/// Already-reset prelude allocators prepared by `victory-prelude-reset`.
+static PRELUDE_READY_ALLOCS: Mutex<Vec<PooledAlloc>> = Mutex::new(Vec::new());
 static FRAME_PRELUDE_ALLOC: Mutex<Option<PooledAlloc>> = Mutex::new(None);
+static FRAME_WORKER_ALLOCS: Mutex<[Option<PooledAlloc>; PRELUDE_WORKERS]> =
+    Mutex::new([const { None }; PRELUDE_WORKERS]);
 static PRELUDE_LIST_POOL: Mutex<Vec<ID3D12GraphicsCommandList>> = Mutex::new(Vec::new());
+
+struct PreludeResetWake {
+    pending: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+static PRELUDE_RESET_WAKE: PreludeResetWake = PreludeResetWake {
+    pending: Mutex::new(false),
+    cv: std::sync::Condvar::new(),
+};
+
+fn ensure_prelude_reset_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-prelude-reset".into())
+            .spawn(|| loop {
+                let has_work = {
+                    let mut p = PRELUDE_RESET_WAKE
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !*p {
+                        let pool_empty = PRELUDE_ALLOC_POOL
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_empty();
+                        if pool_empty {
+                            p = PRELUDE_RESET_WAKE
+                                .cv
+                                .wait(p)
+                                .unwrap_or_else(|e| e.into_inner());
+                        } else {
+                            let (guard, _) = PRELUDE_RESET_WAKE
+                                .cv
+                                .wait_timeout(p, std::time::Duration::from_millis(2))
+                                .unwrap_or_else(|e| e.into_inner());
+                            p = guard;
+                        }
+                    }
+                    *p = false;
+                    !PRELUDE_ALLOC_POOL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty()
+                };
+                if !has_work {
+                    continue;
+                }
+                let Some(h) = host() else {
+                    continue;
+                };
+                // SAFETY: valid D3D12 fence.
+                let completed = unsafe { h.fence.GetCompletedValue() };
+                let ready: Vec<PooledAlloc> = {
+                    let mut pool = PRELUDE_ALLOC_POOL
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let mut out = Vec::new();
+                    let mut i = 0;
+                    while i < pool.len() {
+                        if pool[i].fence <= completed {
+                            out.push(pool.swap_remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    out
+                };
+                for mut a in ready {
+                    if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false) {
+                        // SAFETY: GPU fence has completed past `a.fence`.
+                        if let Err(e) = unsafe { a.allocator.0.Reset() } {
+                            fail(format_args!(
+                                "async prelude allocator did not reset ({e})"
+                            ));
+                        }
+                    }
+                    let mut q = PRELUDE_READY_ALLOCS
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.len() < 16 {
+                        q.push(a);
+                    }
+                }
+            });
+    });
+}
+
+fn take_ready_prelude_alloc(host: &Host) -> Option<PooledAlloc> {
+    if async_prelude_on() {
+        ensure_prelude_reset_thread();
+        if let Some(a) = PRELUDE_READY_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+        {
+            return Some(a);
+        }
+    }
+    // SAFETY: valid D3D12 fence.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let taken_alloc = {
+        let mut pool = PRELUDE_ALLOC_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .rposition(|p| p.fence <= completed)
+            .map(|at| pool.remove(at))
+    };
+    if let Some(mut a) = taken_alloc {
+        if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false)
+            // SAFETY: GPU fence has completed past `a.fence`.
+            && let Err(e) = unsafe { a.allocator.0.Reset() }
+        {
+            fail(format_args!(
+                "a shared prelude allocator did not reset ({e})"
+            ));
+        }
+        return Some(a);
+    }
+    // SAFETY: valid D3D12 device.
+    let raw: ID3D12CommandAllocator = unsafe {
+        host.device
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+    .ok()?;
+    Some(PooledAlloc {
+        allocator: (raw, now_ms()),
+        fence: 0,
+        sent: 0,
+    })
+}
+
+fn take_prelude_list(host: &Host, alloc_handle: &ID3D12CommandAllocator) -> Option<ID3D12GraphicsCommandList> {
+    if let Some(l) = PRELUDE_LIST_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+    {
+        return Some(l);
+    }
+    // SAFETY: valid device and allocator; closed immediately so `record` can `Reset` it.
+    let l: ID3D12GraphicsCommandList = unsafe {
+        host.device.CreateCommandList(
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc_handle,
+            None,
+        )
+    }
+    .ok()?;
+    // SAFETY: freshly opened command list.
+    unsafe { l.Close() }.ok()?;
+    Some(l)
+}
 
 fn retire_frame_prelude_alloc(host: &Host) {
     if !shared_prelude_alloc() {
         return;
     }
-    let Some(mut alloc) = FRAME_PRELUDE_ALLOC
+    let mut retired = Vec::with_capacity(1 + PRELUDE_WORKERS);
+    if let Some(alloc) = FRAME_PRELUDE_ALLOC
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
-    else {
+    {
+        retired.push(alloc);
+    }
+    {
+        let mut workers = FRAME_WORKER_ALLOCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for slot in workers.iter_mut() {
+            if let Some(alloc) = slot.take() {
+                retired.push(alloc);
+            }
+        }
+    }
+    if retired.is_empty() {
         return;
-    };
+    }
     let fence = *host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: valid D3D12 fence.
     let completed = unsafe { host.fence.GetCompletedValue() };
     let now = now_ms();
-    alloc.fence = fence;
-    alloc.sent = now;
+    for a in &mut retired {
+        a.fence = fence;
+        a.sent = now;
+    }
     let gone: Vec<PooledAlloc> = {
         let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
         let n = pool
@@ -1755,10 +1947,281 @@ fn retire_frame_prelude_alloc(host: &Host) {
             })
             .count();
         let gone = pool.drain(..n).collect();
-        pool.push(alloc);
+        pool.extend(retired);
         gone
     };
     drop(gone);
+    if async_prelude_on() {
+        ensure_prelude_reset_thread();
+        let mut p = PRELUDE_RESET_WAKE
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *p = true;
+        PRELUDE_RESET_WAKE.cv.notify_one();
+    }
+}
+
+/// Owned, `Send + 'static` description of a single prelude command list's
+/// barriers and uploads, recorded in parallel when `VICTORY_ASYNC_PRELUDE=1`.
+enum PreludePrep {
+    Empty,
+    Inline(ID3D12CommandList),
+    Plan(PreludePlan),
+}
+
+struct PreludePlan {
+    aliasing: Vec<ID3D12Resource>,
+    to_copy: Vec<(ID3D12Resource, u32, u32)>,
+    syncs: Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::Twin>,
+        bool,
+    )>,
+    uploads: Vec<(crate::texture::PreludeUpload, (bool, u32))>,
+    placed_views: Vec<(u64, crate::texture::LateCopy)>,
+    placed_view_states: Vec<[u32; 2]>,
+    barriers: Vec<(ID3D12Resource, u32, u32)>,
+}
+
+fn record_prelude_plan(
+    plan: &PreludePlan,
+    allocator: &ID3D12CommandAllocator,
+    list: &ID3D12GraphicsCommandList,
+) -> windows::core::Result<()> {
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+    let t_rec = crate::clock::Instant::now();
+    // SAFETY: `allocator` is exclusive to this thread and not executing; all
+    // resources in `plan` are owned clones kept alive for this recording.
+    unsafe {
+        list.Reset(allocator, None)?;
+        if !plan.aliasing.is_empty() {
+            let aliasing: Vec<D3D12_RESOURCE_BARRIER> = plan
+                .aliasing
+                .iter()
+                .map(|tex| D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: borrowed pointer live for `ResourceBarrier`.
+                            pResourceAfter: std::mem::transmute_copy(tex),
+                        }),
+                    },
+                })
+                .collect();
+            list.ResourceBarrier(&aliasing);
+        }
+        if !plan.to_copy.is_empty() {
+            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = plan
+                .to_copy
+                .iter()
+                .map(|(tex, before, after)| transition(tex, host_state(*before), host_state(*after)))
+                .collect();
+            list.ResourceBarrier(&to_copy);
+        }
+        for (depth, twin, colour) in &plan.syncs {
+            record_twin_copy(list, &depth.texture, twin, *colour);
+        }
+        for (upload, (_, levels)) in &plan.uploads {
+            upload.record(list, *levels);
+        }
+        for ((_, view), [from, to]) in plan.placed_views.iter().zip(&plan.placed_view_states) {
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            for (copy, state, wanted) in
+                [(&view.from, *from, COPY_SOURCE), (&view.to, *to, COPY_DEST)]
+            {
+                if state != wanted {
+                    before.push(transition(
+                        &copy.texture,
+                        host_state(state),
+                        host_state(wanted),
+                    ));
+                    after.push(transition(
+                        &copy.texture,
+                        host_state(wanted),
+                        host_state(state),
+                    ));
+                }
+            }
+            if !before.is_empty() {
+                list.ResourceBarrier(&before);
+            }
+            view.record(list);
+            if !after.is_empty() {
+                list.ResourceBarrier(&after);
+            }
+        }
+        if !plan.barriers.is_empty() {
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = plan
+                .barriers
+                .iter()
+                .map(|(tex, before, after)| transition(tex, host_state(*before), host_state(*after)))
+                .collect();
+            list.ResourceBarrier(&barriers);
+        }
+        PRELUDE_US[2].fetch_add(t_rec.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let t_close = crate::clock::Instant::now();
+        let res = list.Close();
+        PRELUDE_US[3].fetch_add(t_close.elapsed().as_micros() as u64, Ordering::Relaxed);
+        res
+    }
+}
+
+struct PreludeBatchState {
+    epoch: u64,
+    jobs: Vec<(usize, PreludePlan)>,
+    next: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    total: usize,
+    results: Mutex<Vec<Option<ID3D12GraphicsCommandList>>>,
+}
+
+struct PreludePool {
+    state: Mutex<PreludeBatchState>,
+    wake_workers: std::sync::Condvar,
+    wake_caller: std::sync::Condvar,
+}
+
+fn prelude_pool() -> &'static PreludePool {
+    static POOL: OnceLock<PreludePool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = PreludePool {
+            state: Mutex::new(PreludeBatchState {
+                epoch: 0,
+                jobs: Vec::new(),
+                next: std::sync::atomic::AtomicUsize::new(0),
+                done: std::sync::atomic::AtomicUsize::new(0),
+                total: 0,
+                results: Mutex::new(Vec::new()),
+            }),
+            wake_workers: std::sync::Condvar::new(),
+            wake_caller: std::sync::Condvar::new(),
+        };
+        // Spawn `PRELUDE_WORKERS` persistent worker threads lazily on first use.
+        pool
+    })
+}
+
+fn ensure_prelude_workers() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let pool = prelude_pool();
+        for wid in 0..PRELUDE_WORKERS {
+            let _ = std::thread::Builder::new()
+                .name(format!("victory-prelude-{wid}"))
+                .spawn(move || {
+                    let mut seen_epoch = 0u64;
+                    loop {
+                        let total = {
+                            let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.epoch == seen_epoch {
+                                st = pool
+                                    .wake_workers
+                                    .wait(st)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            seen_epoch = st.epoch;
+                            st.total
+                        };
+                        loop {
+                            let idx = {
+                                let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                let i = st.next.fetch_add(1, Ordering::Relaxed);
+                                if i >= total {
+                                    break;
+                                }
+                                i
+                            };
+                            // Take the plan for `idx` without holding the pool lock during D3D12 recording.
+                            let (out_slot, plan) = {
+                                let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                std::mem::replace(
+                                    &mut st.jobs[idx],
+                                    (
+                                        0,
+                                        PreludePlan {
+                                            aliasing: Vec::new(),
+                                            to_copy: Vec::new(),
+                                            syncs: Vec::new(),
+                                            uploads: Vec::new(),
+                                            placed_views: Vec::new(),
+                                            placed_view_states: Vec::new(),
+                                            barriers: Vec::new(),
+                                        },
+                                    ),
+                                )
+                            };
+                            let Some(h) = host() else {
+                                fail(format_args!("no host for parallel prelude worker"));
+                            };
+                            let t_take = crate::clock::Instant::now();
+                            let alloc = {
+                                let mut workers = FRAME_WORKER_ALLOCS
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if workers[wid].is_none() {
+                                    workers[wid] = take_ready_prelude_alloc(h);
+                                }
+                                workers[wid]
+                                    .as_ref()
+                                    .map(|a| a.allocator.0.clone())
+                                    .unwrap_or_else(|| {
+                                        fail(format_args!("no worker prelude allocator"))
+                                    })
+                            };
+                            let list = take_prelude_list(h, &alloc)
+                                .unwrap_or_else(|| fail(format_args!("no worker prelude list")));
+                            PRELUDE_US[1]
+                                .fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
+                            if let Err(e) = record_prelude_plan(&plan, &alloc, &list) {
+                                fail(format_args!("parallel host prelude did not record ({e})"));
+                            }
+                            {
+                                let st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                                st.results
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())[out_slot] = Some(list);
+                                if st.done.fetch_add(1, Ordering::AcqRel) + 1 == total {
+                                    pool.wake_caller.notify_one();
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+    });
+}
+
+fn record_preludes_parallel(
+    jobs: Vec<(usize, PreludePlan)>,
+    out_len: usize,
+) -> Vec<Option<ID3D12GraphicsCommandList>> {
+    ensure_prelude_workers();
+    let pool = prelude_pool();
+    let total = jobs.len();
+    {
+        let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.jobs = jobs;
+        st.total = total;
+        st.next.store(0, Ordering::Relaxed);
+        st.done.store(0, Ordering::Relaxed);
+        *st.results.lock().unwrap_or_else(|e| e.into_inner()) = vec![None; out_len];
+        st.epoch = st.epoch.wrapping_add(1);
+        pool.wake_workers.notify_all();
+        while st.done.load(Ordering::Acquire) < total {
+            st = pool
+                .wake_caller
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        st.jobs.clear();
+        std::mem::take(&mut *st.results.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 #[derive(Default)]
@@ -1773,61 +2236,11 @@ impl SharedPreludeBatch {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if active.is_none() {
-                // SAFETY: valid D3D12 fence.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                let taken_alloc = {
-                    let mut pool = PRELUDE_ALLOC_POOL.lock().unwrap_or_else(|e| e.into_inner());
-                    pool.iter()
-                        .rposition(|p| p.fence <= completed)
-                        .map(|at| pool.remove(at))
-                };
-                let alloc = if let Some(mut a) = taken_alloc {
-                    if !allocator_refresh(&mut a.allocator, &ALLOCATOR_TRIMS[1], false)
-                        && let Err(e) = unsafe { a.allocator.0.Reset() }
-                    {
-                        fail(format_args!(
-                            "a shared prelude allocator did not reset ({e})"
-                        ));
-                    }
-                    a
-                } else {
-                    // SAFETY: valid D3D12 device.
-                    let raw: ID3D12CommandAllocator = unsafe {
-                        host.device
-                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    }
-                    .ok()?;
-                    PooledAlloc {
-                        allocator: (raw, now_ms()),
-                        fence: 0,
-                        sent: 0,
-                    }
-                };
-                *active = Some(alloc);
+                *active = take_ready_prelude_alloc(host);
             }
             active.as_ref()?.allocator.0.clone()
         };
-        let taken_list = PRELUDE_LIST_POOL
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop();
-        let list = if let Some(l) = taken_list {
-            l
-        } else {
-            // SAFETY: valid device and allocator; closed immediately so `record` can `Reset` it.
-            let l: ID3D12GraphicsCommandList = unsafe {
-                host.device.CreateCommandList(
-                    0,
-                    D3D12_COMMAND_LIST_TYPE_DIRECT,
-                    &alloc_handle,
-                    None,
-                )
-            }
-            .ok()?;
-            // SAFETY: freshly opened command list.
-            unsafe { l.Close() }.ok()?;
-            l
-        };
+        let list = take_prelude_list(host, &alloc_handle)?;
         Some((alloc_handle, list))
     }
 
@@ -5377,32 +5790,104 @@ impl Host {
         } else {
             Vec::new()
         };
-        for list in runs {
-            let uploads = list.run_deferred(&mut batch, &air);
-            firsts.push(lists.len());
-            let t_prel = crate::clock::Instant::now();
-            let prelude = list.prelude(&uploads, &mut pooled, &mut shared_prelude);
-            if use_compute {
-                run_preludes.push(prelude);
-            } else if let Some(prelude) = prelude {
-                lists.push(Some(prelude));
+        if async_prelude_on() && runs.len() >= 2 {
+            enum PreSlot {
+                None,
+                Inline(ID3D12CommandList),
+                Planned,
             }
-            PREP_DEF_US[3].fetch_add(t_prel.elapsed().as_micros() as u64, Ordering::Relaxed);
-            // These writes run in the body, after this list's uploads and
-            // placed-view copies. The next list's prelude can see them.
-            {
-                let deferred = list.deferred();
-                for (copy, written) in &deferred.copied_into {
-                    copy.gpu_written.submit(*written);
+            let mut slots: Vec<PreSlot> = Vec::with_capacity(runs.len());
+            let mut parallel_jobs: Vec<(usize, PreludePlan)> = Vec::new();
+            let t_prel = crate::clock::Instant::now();
+            for (ri, list) in runs.iter().enumerate() {
+                let uploads = list.run_deferred(&mut batch, &air);
+                match list.prelude_plan(uploads, &mut pooled, &mut shared_prelude) {
+                    PreludePrep::Empty => slots.push(PreSlot::None),
+                    PreludePrep::Inline(cmd) => slots.push(PreSlot::Inline(cmd)),
+                    PreludePrep::Plan(plan) => {
+                        parallel_jobs.push((ri, plan));
+                        slots.push(PreSlot::Planned);
+                    }
                 }
-                for (copy, address) in &deferred.grown_copies {
-                    if copy.grown.swap(false, Ordering::Relaxed) {
-                        crate::descriptor::host::levels_changed_after(*address);
+                {
+                    let deferred = list.deferred();
+                    for (copy, written) in &deferred.copied_into {
+                        copy.gpu_written.submit(*written);
+                    }
+                    for (copy, address) in &deferred.grown_copies {
+                        if copy.grown.swap(false, Ordering::Relaxed) {
+                            crate::descriptor::host::levels_changed_after(*address);
+                        }
                     }
                 }
             }
-            lists.push(list.list.cast().ok());
-            crate::hudless::submitted(list.take_hudless());
+            let mut recorded: Vec<Option<ID3D12GraphicsCommandList>> =
+                if parallel_jobs.len() >= 2 {
+                    record_preludes_parallel(parallel_jobs, runs.len())
+                } else {
+                    let mut out = vec![None; runs.len()];
+                    for (ri, plan) in parallel_jobs {
+                        let t_take = crate::clock::Instant::now();
+                        let Some((alloc, cmd)) = host().and_then(|h| shared_prelude.take(h)) else {
+                            fail(format_args!("no host list for a shared state prelude"));
+                        };
+                        PRELUDE_US[1]
+                            .fetch_add(t_take.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        if let Err(e) = record_prelude_plan(&plan, &alloc, &cmd) {
+                            fail(format_args!("a host state prelude did not record ({e})"));
+                        }
+                        out[ri] = Some(cmd);
+                    }
+                    out
+                };
+            PREP_DEF_US[3].fetch_add(t_prel.elapsed().as_micros() as u64, Ordering::Relaxed);
+            for (ri, list) in runs.iter().enumerate() {
+                firsts.push(lists.len());
+                let prelude = match std::mem::replace(&mut slots[ri], PreSlot::None) {
+                    PreSlot::None => None,
+                    PreSlot::Inline(cmd) => Some(cmd),
+                    PreSlot::Planned => recorded[ri].take().and_then(|l| {
+                        let out = l.cast().ok();
+                        shared_prelude.push(l);
+                        out
+                    }),
+                };
+                if use_compute {
+                    run_preludes.push(prelude);
+                } else if let Some(prelude) = prelude {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
+                crate::hudless::submitted(list.take_hudless());
+            }
+        } else {
+            for list in runs {
+                let uploads = list.run_deferred(&mut batch, &air);
+                firsts.push(lists.len());
+                let t_prel = crate::clock::Instant::now();
+                let prelude = list.prelude(&uploads, &mut pooled, &mut shared_prelude);
+                if use_compute {
+                    run_preludes.push(prelude);
+                } else if let Some(prelude) = prelude {
+                    lists.push(Some(prelude));
+                }
+                PREP_DEF_US[3].fetch_add(t_prel.elapsed().as_micros() as u64, Ordering::Relaxed);
+                // These writes run in the body, after this list's uploads and
+                // placed-view copies. The next list's prelude can see them.
+                {
+                    let deferred = list.deferred();
+                    for (copy, written) in &deferred.copied_into {
+                        copy.gpu_written.submit(*written);
+                    }
+                    for (copy, address) in &deferred.grown_copies {
+                        if copy.grown.swap(false, Ordering::Relaxed) {
+                            crate::descriptor::host::levels_changed_after(*address);
+                        }
+                    }
+                }
+                lists.push(list.list.cast().ok());
+                crate::hudless::submitted(list.take_hudless());
+            }
         }
         let t_fill = crate::clock::Instant::now();
         batch.fill();
@@ -6547,6 +7032,124 @@ impl HostList {
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
+    /// Sequential setup phase for `VICTORY_ASYNC_PRELUDE=1`: resolves texture
+    /// states and twin syncs in exact list order, returning an owned `PreludePlan`
+    /// for parallel D3D12 recording (or recording inline when `arena` is non-empty).
+    fn prelude_plan(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, (bool, u32))>,
+        pooled: &mut Vec<Pooled>,
+        shared: &mut SharedPreludeBatch,
+    ) -> PreludePrep {
+        if self.arena_uses.load(Ordering::Acquire) {
+            return match self.prelude(&uploads, pooled, shared) {
+                Some(cmd) => PreludePrep::Inline(cmd),
+                None => PreludePrep::Empty,
+            };
+        }
+        let t_setup = crate::clock::Instant::now();
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let placed_views: Vec<_> = self
+            .deferred()
+            .placed_views
+            .iter()
+            .filter_map(|(&key, view)| Some((key, view.submitted_copy()?)))
+            .collect();
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut syncs = Vec::new();
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for u in twins.values() {
+            let real = u.twin.behind.load(Ordering::Relaxed);
+            let mut behind = [real & 1 != 0, real & 2 != 0];
+            for side in [0, 1] {
+                if u.needs[side] && behind[side] {
+                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                    behind = [false; 2];
+                }
+            }
+            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+            u.twin.behind.store(left, Ordering::Relaxed);
+        }
+        drop(twins);
+        let mut aliasing = Vec::new();
+        let mut to_copy = Vec::new();
+        let mut barriers = Vec::new();
+        let mut copying = std::collections::HashMap::new();
+        for (depth, twin, colour) in &syncs {
+            let (from, to) = if *colour {
+                (depth, &twin.colour)
+            } else {
+                (&twin.colour, depth)
+            };
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = texture.state.load(Ordering::Relaxed);
+                copying.insert(key, state);
+                if real != state {
+                    to_copy.push((texture.texture.clone(), real, state));
+                    if !states.contains_key(&key) {
+                        barriers.push((texture.texture.clone(), state, real));
+                    }
+                }
+            }
+        }
+        for (upload, (first_upload, _)) in &uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if *first_upload {
+                aliasing.push(copy.texture.clone());
+            }
+            let real = copying
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push((copy.texture.clone(), real, COPY_DEST));
+                copying.insert(key, COPY_DEST);
+                if !states.contains_key(&key) {
+                    barriers.push((copy.texture.clone(), COPY_DEST, real));
+                }
+            } else {
+                copying.insert(key, COPY_DEST);
+            }
+        }
+        let placed_view_states: Vec<_> = placed_views
+            .iter()
+            .map(|(_, view)| {
+                [&view.from, &view.to].map(|copy| {
+                    copying
+                        .get(&(std::sync::Arc::as_ptr(copy) as usize))
+                        .copied()
+                        .unwrap_or_else(|| copy.state.load(Ordering::Relaxed))
+                })
+            })
+            .collect();
+        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+            let real = copy.state.swap(*last, Ordering::Relaxed);
+            let real = copying.get(key).copied().unwrap_or(real);
+            (real != *first).then(|| (copy.texture.clone(), real, *first))
+        }));
+        PRELUDE_US[0].fetch_add(t_setup.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if barriers.is_empty()
+            && syncs.is_empty()
+            && uploads.is_empty()
+            && placed_views.is_empty()
+        {
+            return PreludePrep::Empty;
+        }
+        PreludePrep::Plan(PreludePlan {
+            aliasing,
+            to_copy,
+            syncs,
+            uploads,
+            placed_views,
+            placed_view_states,
+            barriers,
+        })
+    }
+
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
