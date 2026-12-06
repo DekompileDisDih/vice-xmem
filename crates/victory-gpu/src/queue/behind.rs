@@ -546,7 +546,10 @@ enum Job {
     ),
     /// A signal of the queue's: `(queue, fence, value)`.
     Signal(usize, usize, u64),
-    Map(std::sync::Arc<[(usize, usize)]>, Box<dyn FnOnce() + Send>),
+    Map(u64, std::sync::Arc<[(usize, usize)]>, Box<dyn FnOnce() + Send>),
+    /// Non-blocking completion barrier on the copy queue for an offloaded
+    /// `Job::Map` (`VICTORY_ASYNC_MAP_BIND=1`).
+    MapDone(u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -565,6 +568,79 @@ enum Ask {
     Value(crate::list::ValueWait),
     Lists(Recordings),
     Unmaps(std::sync::Arc<[(usize, usize)]>),
+    MapDone(u64),
+}
+
+/// Whether ready `Job::Map` executions (`um::map` + `title_memory_views`,
+/// ~13-16 ms/frame) are offloaded to a dedicated `victory-map` worker thread
+/// while `victory-submit` continues preparing graphics/compute submissions
+/// (`VICTORY_ASYNC_MAP_BIND=1`; off by default). Exact copy-queue fence
+/// ordering is preserved via `Job::MapDone(ticket)`.
+fn async_map_bind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_ASYNC_MAP_BIND")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("VICTORY_ASYNC_MAP_BIND=1: offloading map_bind_ms to victory-map worker");
+        }
+        on
+    })
+}
+
+static MAP_NEXT_TICKET: AtomicU64 = AtomicU64::new(0);
+static MAP_DONE_TICKET: AtomicU64 = AtomicU64::new(0);
+static MAP_WAIT_LOCK: Mutex<()> = Mutex::new(());
+static MAP_WAIT_CV: Condvar = Condvar::new();
+
+struct MapWorker {
+    queue: Mutex<VecDeque<(u64, Box<dyn FnOnce() + Send>)>>,
+    wake: Condvar,
+}
+
+fn map_worker() -> &'static MapWorker {
+    static WORKER: std::sync::OnceLock<MapWorker> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let worker = MapWorker {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("victory-map".into())
+            .spawn(|| {
+                no_drain_here();
+                let w = map_worker();
+                loop {
+                    let (ticket, apply) = {
+                        let mut q = w.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = w.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    apply();
+                    {
+                        let _g = MAP_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        MAP_DONE_TICKET.store(ticket, std::sync::atomic::Ordering::Release);
+                        MAP_WAIT_CV.notify_all();
+                    }
+                    LANE.wake();
+                }
+            });
+        worker
+    })
+}
+
+fn wait_map_ticket(ticket: u64) {
+    if MAP_DONE_TICKET.load(std::sync::atomic::Ordering::Acquire) >= ticket {
+        return;
+    }
+    let mut g = MAP_WAIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while MAP_DONE_TICKET.load(std::sync::atomic::Ordering::Acquire) < ticket {
+        g = MAP_WAIT_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// Whether `Job::Map` defers non-blockingly in `Lane::step` when its target VA
@@ -595,7 +671,8 @@ impl Work for Job {
             &Job::Wait(_, fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(_, wait) => Some(Ask::Value(*wait)),
             Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
-            Job::Map(ranges, _) if !ranges.is_empty() => Some(Ask::Unmaps(ranges.clone())),
+            Job::Map(_, ranges, _) if !ranges.is_empty() => Some(Ask::Unmaps(ranges.clone())),
+            &Job::MapDone(ticket) => Some(Ask::MapDone(ticket)),
             _ => None,
         }
     }
@@ -638,7 +715,7 @@ impl Work for Job {
         // (Without the switch no mark is taken: the memory is not read.)
         match self {
             Job::Value(_, wait) => wait.met(),
-            Job::Map(..) => false,
+            Job::Map(..) | Job::MapDone(..) => false,
             _ => true,
         }
     }
@@ -679,6 +756,9 @@ impl Work for Job {
                 } else {
                     true
                 }
+            }
+            &Ask::MapDone(ticket) => {
+                MAP_DONE_TICKET.load(std::sync::atomic::Ordering::Acquire) >= ticket
             }
         }
     }
@@ -749,7 +829,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) | Job::MapDone(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -787,7 +867,7 @@ impl Work for Job {
             Job::Map(..) => "the line: page mappings",
             _ => "the line: a wait that is met",
         });
-        if forced && !matches!(self, Job::Map(..)) {
+        if forced && !matches!(self, Job::Map(..) | Job::MapDone(..)) {
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -862,11 +942,26 @@ impl Work for Job {
                 crate::host::SUBMIT_SPLIT_US[11]
                     .fetch_add(t_sig.elapsed().as_micros() as u64, Relaxed);
             }
-            Job::Map(_, apply) => {
-                let t_map = Instant::now();
-                apply();
+            Job::Map(ticket, _, apply) => {
+                if ticket != 0 {
+                    let w = map_worker();
+                    w.queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back((ticket, apply));
+                    w.wake.notify_one();
+                } else {
+                    let t_map = Instant::now();
+                    apply();
+                    crate::host::SUBMIT_SPLIT_US[7]
+                        .fetch_add(t_map.elapsed().as_micros() as u64, Relaxed);
+                }
+            }
+            Job::MapDone(ticket) => {
+                let t_wait = Instant::now();
+                wait_map_ticket(ticket);
                 crate::host::SUBMIT_SPLIT_US[7]
-                    .fetch_add(t_map.elapsed().as_micros() as u64, Relaxed);
+                    .fetch_add(t_wait.elapsed().as_micros() as u64, Relaxed);
             }
             Job::Present(texture, overlay, shown) => {
                 crate::host::note_cross_queue_barrier();
@@ -1077,7 +1172,15 @@ pub(super) fn map(
     if OURS.get() {
         return Err(apply);
     }
-    lane().push(this as usize, [Job::Map(ranges, apply)]);
+    if async_map_bind() {
+        let ticket = MAP_NEXT_TICKET.fetch_add(1, Relaxed) + 1;
+        lane().push(
+            this as usize,
+            [Job::Map(ticket, ranges, apply), Job::MapDone(ticket)],
+        );
+    } else {
+        lane().push(this as usize, [Job::Map(0, ranges, apply)]);
+    }
     Ok(())
 }
 
