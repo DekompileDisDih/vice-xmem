@@ -213,6 +213,21 @@ pub fn fast_math() -> u8 {
     })
 }
 
+/// Whether uniform (not marked non-uniform) bindless `createHandleFromHeap`
+/// indices are scalarized via `WaveReadLaneFirst` ahead of heap bounds clamps
+/// (`VICTORY_HEAP_FIRST_LANE=1`; off by default). Ensures RADV ACO keeps
+/// uniform descriptor indices in SGPRs (avoiding VGPR waterfall loops) and
+/// avoids AMD RDNA 2 divergent-quad page faults. Part of the translation: the
+/// shader cache keys on it.
+pub fn heap_first_lane() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var("VICTORY_HEAP_FIRST_LANE")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
 /// Whether SM 6.2 native 16-bit floating-point (`half`) DXIL codegen is active
 /// (`VICTORY_NATIVE_FP16=1`; off by default). Lowers RDNA `*_f16` and `v_pk_*_f16`
 /// instructions to native DXIL `half` operations instead of widening to `f32` via

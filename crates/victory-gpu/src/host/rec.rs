@@ -1,4 +1,5 @@
-//! A host list's D3D12 list, with barrier calls joined.
+//! A host list's D3D12 list, with barrier calls joined
+//! (`VICTORY_COALESCE_BARRIERS=1`; off by default).
 //!
 //! The state changes the host asks for (`crate::list::ensure_state`, the
 //! aliasing before a texture's first upload) and the title's own barriers
@@ -14,6 +15,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Opt-in barrier coalescing and redundant UAV-barrier deduplication
+/// (`VICTORY_COALESCE_BARRIERS=1`; off by default).
+pub(crate) fn coalesce_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COALESCE_BARRIERS").is_some_and(|v| v == "1"))
+}
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
@@ -71,16 +79,44 @@ impl Rec {
         if barriers.is_empty() {
             return;
         }
-        // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
+        if !coalesce_barriers() {
+            // (What was held while it was on goes first.)
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: the caller's.
+            unsafe { self.list.ResourceBarrier(barriers) };
+            return;
         }
-        // SAFETY: the caller's.
-        unsafe { self.list.ResourceBarrier(barriers) };
-        // A resource whose state changes again: what is held goes first, so
-        // that no call holds two changes of one resource.
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        STATS[0].fetch_add(1, Relaxed);
+        // If every incoming barrier is a UAV barrier already covered by a
+        // held global or same-resource UAV barrier, skip it entirely.
+        if !held.0.is_empty() && barriers.iter().all(|b| uav_covered(&held.0, b)) {
+            return;
+        }
+        // A resource whose state changes again (or aliases/transitions after a
+        // held barrier on the same resource): flush what is held first so no
+        // single ResourceBarrier call holds two conflicting transitions on one
+        // resource.
+        if !held.0.is_empty() && conflicts(&held.0, barriers) {
+            // SAFETY: the barriers were asked for on this open list, in order;
+            // their resources are alive (`Held`).
+            unsafe { self.list.ResourceBarrier(&held.0) };
+            held.0.clear();
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        for b in barriers {
+            if uav_covered(&held.0, b) {
+                continue;
+            }
+            // SAFETY: a plain copy of the description; nothing is released
+            // through it (its resource pointers are borrowed, `ManuallyDrop`).
+            held.0.push(unsafe { std::ptr::read(b) });
+        }
+        if !held.0.is_empty() {
+            self.any.store(true, Relaxed);
+        }
     }
 
     /// What is held goes to the list, in one call.
@@ -96,6 +132,80 @@ impl Rec {
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
+}
+
+/// Resource interface pointers named by a barrier (up to 2 for aliasing).
+fn barrier_resources(b: &D3D12_RESOURCE_BARRIER) -> [Option<usize>; 2] {
+    use windows::core::Interface;
+    // SAFETY: the union's member matches `b.Type`; pointer reads only.
+    unsafe {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => [
+                b.Anonymous
+                    .Transition
+                    .pResource
+                    .as_ref()
+                    .map(|r| r.as_raw() as usize),
+                None,
+            ],
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => [
+                b.Anonymous
+                    .Aliasing
+                    .pResourceBefore
+                    .as_ref()
+                    .map(|r| r.as_raw() as usize),
+                b.Anonymous
+                    .Aliasing
+                    .pResourceAfter
+                    .as_ref()
+                    .map(|r| r.as_raw() as usize),
+            ],
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => [
+                b.Anonymous
+                    .UAV
+                    .pResource
+                    .as_ref()
+                    .map(|r| r.as_raw() as usize),
+                None,
+            ],
+            _ => [None, None],
+        }
+    }
+}
+
+/// True if `b` is a UAV barrier already covered by a held global UAV barrier
+/// (`pResource == None`) or a held UAV barrier on the same resource.
+fn uav_covered(held: &[D3D12_RESOURCE_BARRIER], b: &D3D12_RESOURCE_BARRIER) -> bool {
+    if b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
+        return false;
+    }
+    let target = barrier_resources(b)[0];
+    held.iter().any(|h| {
+        if h.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
+            return false;
+        }
+        let existing = barrier_resources(h)[0];
+        existing.is_none() || existing == target
+    })
+}
+
+/// True if any incoming non-UAV barrier touches a resource already referenced
+/// by a held barrier (so held barriers must flush first).
+fn conflicts(held: &[D3D12_RESOURCE_BARRIER], incoming: &[D3D12_RESOURCE_BARRIER]) -> bool {
+    for b in incoming {
+        if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+            continue;
+        }
+        for r in barrier_resources(b).into_iter().flatten() {
+            if held
+                .iter()
+                .any(|h| barrier_resources(h).into_iter().flatten().any(|hr| hr == r))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 impl std::ops::Deref for Rec {

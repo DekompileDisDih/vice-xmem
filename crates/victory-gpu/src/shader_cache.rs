@@ -150,6 +150,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"fast_math_v1\0");
             bytes.push(fm);
         }
+        if victory_shader::emit::heap_first_lane() {
+            bytes.extend_from_slice(b"heap_first_lane_v1\0");
+        }
         // Textures found at the places their records carry
         // (`VICTORY_RECORD_PLACES`): only when on, so that the translations
         // made without it stay valid.
