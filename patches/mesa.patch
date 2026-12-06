@@ -29,7 +29,7 @@ index 6abb751..1f9b641 100644
 -      if (!image_is_coherent)
 -         flush_bits |= AC_BARRIER_INV_L2;
 +      if (!image_is_coherent) {
-+         if (!image && radv_lazy_l2_writeback() && can_skip_buffer_l2_flushes(device))
++         if (!image && radv_lazy_l2_writeback() && !cmd_buffer->state.rb_noncoherent_dirty)
 +            cmd_buffer->state.l2_wb_pending = true;
 +         else
 +            flush_bits |= AC_BARRIER_INV_L2;

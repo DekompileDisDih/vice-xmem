@@ -498,6 +498,25 @@ def find_game_dirs(roots=None, depth=3, budget_s=3.0):
     return found
 
 
+# Other programs (desktop, browser, Discord, video) may hold this much of the card's memory before the game
+# starts without costing it much; above it the game's texture room shrinks.
+VRAM_OTHERS_OK_GB = 1.6
+
+
+def vram_in_use() -> tuple[float, float] | None:
+    """(in use, all) GB of the card's own memory now, by every program (sysfs, the largest card)."""
+    best = None
+    for dev in Path("/sys/class/drm").glob("card[0-9]*/device"):
+        try:
+            total = int((dev / "mem_info_vram_total").read_text())
+            used = int((dev / "mem_info_vram_used").read_text())
+        except (OSError, ValueError):
+            continue
+        if best is None or total > best[1]:
+            best = (used / 2**30, total / 2**30)
+    return best
+
+
 def system_info(game_dir: Path | None = None, settings: Settings | None = None) -> list[tuple[str, str, bool]]:
     """(what, found, all right) for the system check."""
     rows = []
@@ -523,6 +542,15 @@ def system_info(game_dir: Path | None = None, settings: Settings | None = None) 
         tag.append(f"{vram_gb:.0f} GB VRAM")
     gpu_desc = f"{gpu} ({' · '.join(tag)})" if tag and gpu != "?" else gpu
     rows.append(("Graphics card", gpu_desc, gpu != "?"))
+    vram = vram_in_use()
+    if vram is not None:
+        used, total = vram
+        if game_pids():
+            rows.append(("Video memory", f"{used:.1f} of {total:.1f} GB in use (the game runs)", True))
+        else:
+            many = used > VRAM_OTHERS_OK_GB
+            rows.append(("Video memory", f"{used:.1f} of {total:.1f} GB held by other programs"
+                         + (" - close browsers, Discord and videos for more texture room" if many else ""), not many))
     wine = selected_wine(settings or Settings.load())
     rows.append(("Wine", str(wine[0]) if wine else "missing or invalid Proton/Wine (see System)", wine is not None))
     driver = (RUNTIME / "drivers" / "mesa" / "lib" / "libvulkan_radeon.so").exists()
@@ -1298,9 +1326,13 @@ def run_window() -> int:
             self.wine_indicator.setObjectName("ok" if wine_ok else "bad")
             self.wine_indicator.style().unpolish(self.wine_indicator)
             self.wine_indicator.style().polish(self.wine_indicator)
-            bad = [what for what, _, ok in info if not ok]
-            self.checks_line.setText("Everything Vice xmem needs is in place." if not bad
-                                     else "Missing: " + ", ".join(bad) + "  (see System)")
+            bad = [what for what, _, ok in info if not ok and what != "Video memory"]
+            crowded = [found for what, found, ok in info if not ok and what == "Video memory"]
+            line = ("Everything Vice xmem needs is in place." if not bad
+                    else "Missing: " + ", ".join(bad) + "  (see System)")
+            if crowded:
+                line += "  Video memory: " + crowded[0].split(" - ")[0] + "."
+            self.checks_line.setText(line)
             for w in self.toggles():
                 w.update()
 
