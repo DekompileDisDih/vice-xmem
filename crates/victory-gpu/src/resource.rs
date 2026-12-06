@@ -2470,12 +2470,48 @@ const WORLD_SAMPLE_FRAMES: u64 = 10;
 #[cfg(any(windows, test))]
 struct TargetsRoomTracker {
     last_targets: u64,
+    peak_targets: u64,
     grew_at: u64,
     sample_frames: u64,
     sample_drawn: u64,
     world_since: Option<u64>,
     non_world_since: Option<u64>,
     in_world: bool,
+    ever_settled: bool,
+}
+
+/// The room [`targets_room_kept`] keeps for render targets at most: 3 GiB.
+#[cfg(any(windows, test))]
+const TARGETS_MOST: u64 = 3 << 30;
+
+/// The size the render targets are counted to come to, by the most they
+/// came to so far (`peak`): 3 GiB before the world's are made, then a third
+/// more than `peak` if `scaled`, 3 GiB at most.
+#[cfg(any(windows, test))]
+fn targets_most(peak: u64, scaled: bool) -> u64 {
+    if scaled && peak >= 1 << 30 {
+        TARGETS_MOST.min(peak + peak / 3)
+    } else {
+        TARGETS_MOST
+    }
+}
+
+/// Whether the room kept for render targets, once the world's are made,
+/// follows what they came to ([`targets_room_kept`];
+/// `VICTORY_TARGETS_SCALED=0`: 3 GB whatever the resolution, as before).
+#[cfg(windows)]
+fn scaled_targets_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_SCALED").is_none_or(|v| v != "0"))
+}
+
+/// Whether render targets that grow after they settled keep only 256 MB of
+/// room free, not the whole reserve again ([`targets_room_kept`];
+/// `VICTORY_TARGETS_LATER=0`: the whole reserve, as before).
+#[cfg(windows)]
+fn later_room_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_LATER").is_none_or(|v| v != "0"))
 }
 
 #[cfg(any(windows, test))]
@@ -2483,16 +2519,33 @@ impl TargetsRoomTracker {
     const fn new() -> Self {
         Self {
             last_targets: 0,
+            peak_targets: 0,
             grew_at: 0,
             sample_frames: 0,
             sample_drawn: 0,
             world_since: None,
             non_world_since: None,
             in_world: false,
+            ever_settled: false,
         }
     }
 
     fn kept(&mut self, targets: u64, frames: u64, drawn: u64, now: u64) -> u64 {
+        self.kept_with(targets, frames, drawn, now, true, true)
+    }
+
+    fn kept_with(
+        &mut self,
+        targets: u64,
+        frames: u64,
+        drawn: u64,
+        now: u64,
+        scaled: bool,
+        later_small: bool,
+    ) -> u64 {
+        const LATER_CAP: u64 = 256 << 20;
+        self.peak_targets = self.peak_targets.max(targets);
+        let most = targets_most(self.peak_targets, scaled);
         if targets >= self.last_targets.saturating_add(TARGETS_SETTLE_STEP) {
             self.last_targets = targets;
             self.grew_at = now;
@@ -2521,12 +2574,20 @@ impl TargetsRoomTracker {
         }
 
         let settled = now.saturating_sub(self.grew_at) >= TARGETS_SETTLE_MS;
-        let above_legacy = targets >= TARGETS_ROOM_MOST / 2;
+        let above_legacy = targets >= most / 2;
         let above_world = self.in_world && targets >= TARGETS_WORLD_FLOOR;
-        if settled && (above_legacy || above_world) {
+        let settled_now = settled && (above_legacy || above_world);
+        if settled_now && later_small {
+            self.ever_settled = true;
+        } else if targets < most / 2 && !above_world {
+            self.ever_settled = false;
+        }
+        if settled_now {
             0
+        } else if self.ever_settled && later_small {
+            LATER_CAP.min(most.saturating_sub(targets))
         } else {
-            TARGETS_ROOM_MOST.saturating_sub(targets)
+            most.saturating_sub(targets)
         }
     }
 }
@@ -2543,11 +2604,13 @@ pub(crate) fn targets_room_kept() -> u64 {
     static TRACKER: std::sync::Mutex<TargetsRoomTracker> =
         std::sync::Mutex::new(TargetsRoomTracker::new());
     let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.kept(
+    tracker.kept_with(
         targets,
         crate::frame::current(),
         crate::draw::drawn(),
         crate::host::now_ms(),
+        scaled_targets_room(),
+        later_room_small(),
     )
 }
 

@@ -800,6 +800,7 @@ fn log_memory() {
             small_used_mb = mb(small_used),
             card_buffers_mb = mb(card_buffers),
             bvh_mb = mb(bvh),
+            targets_kept_mb = mb(crate::resource::targets_room_kept()),
             rest_mb = mb(card[1].saturating_sub(title + blocks + host_all.saturating_sub(held.min(host_all)) + small + card_buffers + bvh)),
             "vram"
         );
