@@ -44,10 +44,11 @@
 
 ## 2. Remaining Candidates Queued for Future Rounds
 
-1. **Parallel thin-list splitting (`ReVIctory 0a29302`, `VICTORY_THIN_SPLIT`)** — splits giant direct command lists across up to 4 worker threads (+20% 1% lows, >2.5× fewer >50 ms spikes).
-2. **SM 6.2 Native FP16 codegen + chains (`ReVIctory 985f2af` + `a5645a2`)** — requires base SM 6.2 `native_fp16` (`f16_vals`) lowering first.
-3. **Pillar 4 (`VICTORY_PIPE_SUBMIT=1`)** — 2-stage pipelined submission (`queue/behind.rs`, `host.rs`), deferred per user request until upstream ports finish.
-4. **Experimental `VICTORY_HW_BVH_PAYLOAD=1` visual parity** — see `docs/hw-bvh-payload-notes.md`.
+1. **SM 6.2 Native FP16 codegen + chains (`ReVIctory 985f2af` + `a5645a2`)** — requires base SM 6.2 `native_fp16` (`f16_vals`) lowering first.
+2. **Experimental `VICTORY_HW_BVH_PAYLOAD=1` visual parity** — see `docs/hw-bvh-payload-notes.md` (unlocks remaining 5 GI RT loops on RX 9060 XT hardware RT cores).
+3. **Completed in Round 6 (`3113719` + `8cec51a`) & Pillar 4 (`635b9a2`):**
+   - `VICTORY_PIPE_SUBMIT=1` (non-blocking cross-queue map scheduling: `map_drain_ms` `32–36 ms → 0.0–1.1 ms`, promoted to default).
+   - `VICTORY_THIN_SPLIT=1` (`ReVIctory 0a29302`, parallel thin-list splitting across up to 4 parts: 100% state-check parity, promoted to default).
 
 ---
 
