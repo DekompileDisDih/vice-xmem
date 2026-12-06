@@ -4316,7 +4316,8 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<Placed> 
 }
 
 /// Whether a copy into a title texture also goes into the textures of the
-/// views placed over it before (`VICTORY_PLACED_COPIED=1`; off by default).
+/// views placed over it before (`VICTORY_PLACED_COPIED`; Valhalla-xmem: on
+/// unless `0`, as in Darner, `darner-gpu/src/resource.rs` `placed_copied`).
 ///
 /// The title's decoration bake copies its result (a character's make-up,
 /// stubble, tattoos, the prints on its clothes) into a block-compressed
@@ -4344,7 +4345,7 @@ pub(crate) fn placed_copied() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_COPIED"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_COPIED").is_none_or(|v| v != "0"))
 }
 
 /// A test's choice for [`placed_copied`]: 0 the switch, 1 off, 2 on.
