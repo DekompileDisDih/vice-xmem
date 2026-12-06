@@ -110,6 +110,7 @@ const AHEAD: usize = 2;
 struct Ripe {
     started: u64,
     finished: u64,
+    compute_done: u64,
     ahead: usize,
 }
 
@@ -117,21 +118,25 @@ impl Ripe {
     const ALL: Ripe = Ripe {
         started: 0,
         finished: 0,
+        compute_done: u64::MAX,
         ahead: 0,
     };
 
     fn now() -> Ripe {
         let (started, finished) = crate::host::submissions();
+        let compute_done = crate::host::compute_completed_value();
         // Not more than are kept ([`room`]): they would go and be made again.
         Ripe {
             started,
             finished,
+            compute_done,
             ahead: AHEAD.min(SPARES.load(Ordering::Relaxed)),
         }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
-        self.ahead == 0 || block.made <= self.finished
+        self.ahead == 0
+            || (block.made <= self.finished && block.birth.1 <= self.compute_done)
     }
 }
 
@@ -227,6 +232,9 @@ struct Block<B> {
     used_to: u64,
     /// The newest submission begun when it was made ([`Ripe`]).
     made: u64,
+    /// In-flight `(direct_fence, compute_fence)` snapshot when the backing
+    /// heap was created, for `image_fence` publication of placed textures.
+    birth: (u64, u64),
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
@@ -298,6 +306,7 @@ impl<B: Clone> Pool<B> {
     ) -> Option<(Piece, B, bool)> {
         let mut dropped = Vec::new();
         self.take_piece(len, align, now, ripe, true, &mut dropped, &mut make)
+            .map(|(p, b, a, _)| (p, b, a))
     }
 
     fn take_piece(
@@ -309,7 +318,7 @@ impl<B: Clone> Pool<B> {
         grow: bool,
         dropped: &mut Vec<B>,
         mut make: impl FnMut() -> Option<B>,
-    ) -> Option<(Piece, B, bool)> {
+    ) -> Option<(Piece, B, bool, (u64, u64))> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { self.block_size } else { self.block_size / 2 } {
@@ -394,6 +403,7 @@ impl<B: Clone> Pool<B> {
             },
             block.memory.clone(),
             again,
+            block.birth,
         ))
     }
 
@@ -424,6 +434,7 @@ impl<B: Clone> Pool<B> {
             free: Ranges::new(self.block_size),
             used_to: 0,
             made,
+            birth: crate::host::image_fence::snapshot(),
             since: crate::host::now_ms(),
             out: 0,
             leaving: 0,
@@ -634,7 +645,7 @@ pub(crate) fn staging(
     for old in dropped {
         crate::host::retire(old);
     }
-    let (piece, memory, again) = taken?;
+    let (piece, memory, again, _) = taken?;
     STAGED.fetch_add(piece.len, Ordering::Relaxed);
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
@@ -1075,7 +1086,7 @@ pub(crate) unsafe fn texture_with_growth(
         IN_HOLES[usize::from(taken.is_none())].fetch_add(1, Ordering::Relaxed);
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = taken?;
+    let (piece, heap, again, birth) = taken?;
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.
@@ -1083,6 +1094,9 @@ pub(crate) unsafe fn texture_with_growth(
         unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
+            if birth != (0, 0) {
+                crate::host::image_fence::register(&made, birth.0, birth.1);
+            }
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);

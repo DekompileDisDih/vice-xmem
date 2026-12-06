@@ -5180,7 +5180,7 @@ impl Host {
         for i in 1..lists.len() {
             if let Some(prel) = run_preludes.get_mut(i).and_then(Option::take) {
                 if seg_start < i {
-                    let mid_c = self.compute_submitted.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mid_c = self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1;
                     image_fence::sending_compute(mid_c);
                     // SAFETY: closed compute lists; our queues and compute fence.
                     unsafe {
@@ -5220,7 +5220,7 @@ impl Host {
                 seg_start = i;
             }
         }
-        let compute_fence_val = self.compute_submitted.fetch_add(1, Ordering::Relaxed) + 1;
+        let compute_fence_val = self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1;
         image_fence::sending_compute(compute_fence_val);
         // SAFETY: closed compute lists; our compute queue and fence.
         unsafe {

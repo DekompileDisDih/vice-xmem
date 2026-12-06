@@ -54,16 +54,20 @@ fn shard(raw: usize) -> &'static Mutex<HashMap<usize, (u64, u64)>> {
     &BIRTH[(raw >> 4 ^ raw >> 12) % BIRTH.len()]
 }
 
-pub(super) fn allocated(object: &impl Interface) {
+/// Snapshots the currently in-flight `(direct_fence, compute_fence)` values
+/// (`0` for any queue with no pending work). Used when creating pooled
+/// `ID3D12Heap` texture blocks so placed textures carved from the block
+/// inherit the heap's BO-publication fence before any descriptor is published.
+pub(crate) fn snapshot() -> (u64, u64) {
     let d_cut = SENT.load(Acquire);
     let c_cut = COMPUTE_SENT.load(Acquire);
     let d_pending = d_cut > DONE.load(Acquire);
     let c_pending = c_cut > COMPUTE_DONE.load(Acquire);
     if !d_pending && !c_pending {
-        return;
+        return (0, 0);
     }
     let Some(host) = super::HOST.get().and_then(Option::as_ref) else {
-        return;
+        return (0, 0);
     };
     let d_completed = if d_pending {
         done(host)
@@ -77,6 +81,35 @@ pub(super) fn allocated(object: &impl Interface) {
     };
     let d_need = if d_cut > d_completed { d_cut } else { 0 };
     let c_need = if c_cut > c_completed { c_cut } else { 0 };
+    (d_need, c_need)
+}
+
+/// Registers a newly created texture resource (e.g. a placed texture inside a
+/// pooled `ID3D12Heap`) with the `(d_need, c_need)` fences that were in flight
+/// when its backing allocation was created.
+pub(crate) fn register(texture: &ID3D12Resource, d_need: u64, c_need: u64) {
+    let d_done = DONE.load(Acquire);
+    let c_done = COMPUTE_DONE.load(Acquire);
+    let d_need = if d_need > d_done { d_need } else { 0 };
+    let c_need = if c_need > c_done { c_need } else { 0 };
+    if d_need == 0 && c_need == 0 {
+        return;
+    }
+    let raw = texture.as_raw() as usize;
+    let mut map = shard(raw).lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (dv, cv)| *dv > d_done || *cv > c_done);
+    map.insert(raw, (d_need, c_need));
+    if d_need > 0 {
+        LATEST.fetch_max(d_need, Release);
+    }
+    if c_need > 0 {
+        COMPUTE_LATEST.fetch_max(c_need, Release);
+    }
+    STATS[0].fetch_add(1, Relaxed);
+}
+
+pub(super) fn allocated(object: &impl Interface) {
+    let (d_need, c_need) = snapshot();
     if d_need == 0 && c_need == 0 {
         return;
     }
@@ -87,17 +120,7 @@ pub(super) fn allocated(object: &impl Interface) {
     if unsafe { texture.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return;
     }
-    let raw = texture.as_raw() as usize;
-    let mut map = shard(raw).lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, (dv, cv)| *dv > d_completed || *cv > c_completed);
-    map.insert(raw, (d_need, c_need));
-    if d_need > 0 {
-        LATEST.fetch_max(d_need, Release);
-    }
-    if c_need > 0 {
-        COMPUTE_LATEST.fetch_max(c_need, Release);
-    }
-    STATS[0].fetch_add(1, Relaxed);
+    register(&texture, d_need, c_need);
 }
 
 fn pending(texture: &ID3D12Resource) -> Option<(&'static super::Host, u64, u64)> {
