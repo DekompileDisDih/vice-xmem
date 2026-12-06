@@ -424,7 +424,10 @@ struct Scheduler {
 /// console's: about 10x per level, counted against request sizes.
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
-const STAGING: u64 = 32 << 20;
+/// Staging buffer cap for compressed/buffered requests in flight.
+/// Raised from the console's 32 MiB to 128 MiB so parallel decompression
+/// workers do not stall on staging space.
+const STAGING: u64 = 128 << 20;
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -767,14 +770,30 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let batch_end = lane.statuses.front().map_or(u64::MAX, |s| s.0);
+        let front_staging = staging_bytes(&lane.reads.front()?.1.request);
+        let pick = if self.staged > 0 && self.staged + front_staging > self.staging {
+            // Avoid head-of-line blocking smaller mip/raw reads in the same
+            // batch behind a large compressed read that does not fit right now.
+            match lane
+                .reads
+                .iter()
+                .take(16)
+                .take_while(|(s, _)| *s < batch_end)
+                .position(|(_, r)| self.staged + staging_bytes(&r.request) <= self.staging)
+            {
+                Some(pos) => pos,
+                None => {
+                    self.starved = true;
+                    self.refused += 1;
+                    return None;
+                }
+            }
+        } else {
+            0
+        };
+        let (seq, Read { request, note }) = lane.reads.remove(pick)?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            self.refused += 1;
-            return None;
-        }
-        lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);

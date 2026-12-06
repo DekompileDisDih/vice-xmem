@@ -192,6 +192,27 @@ pub fn kill_continue() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KILL_CONTINUE").is_some_and(|v| v == "1"))
 }
 
+/// Per-instruction LLVM 3.7 fast-math flags for general floating-point ALU
+/// (`VICTORY_FAST_MATH`: `0` / unset = off; `1` or `2` = `nsz | arcp` (`0x18`,
+/// turns `v_rcp_f32`/`v_rcp_f16` into 1-inst hardware reciprocal and enables
+/// RADV ACO fusion while strictly preserving NaN/Inf); `3` / `fast` = full
+/// `fast` (`0x1F`)). Strict ops (`intersect`, `v_div_*`, `f16_nearest`) always
+/// keep `flags = 0`. Part of the translation: the shader cache keys on it.
+pub fn fast_math() -> u8 {
+    static FLAGS: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        match crate::envs::var("VICTORY_FAST_MATH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1") | Some("2") => 0x18,
+            Some("3") | Some("fast") => 0x1F,
+            _ => 0,
+        }
+    })
+}
+
 /// Whether SM 6.2 native 16-bit floating-point (`half`) DXIL codegen is active
 /// (`VICTORY_NATIVE_FP16=1`; off by default). Lowers RDNA `*_f16` and `v_pk_*_f16`
 /// instructions to native DXIL `half` operations instead of widening to `f32` via

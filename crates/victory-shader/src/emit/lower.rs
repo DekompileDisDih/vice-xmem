@@ -14297,11 +14297,12 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let fm = super::fast_math();
                 let r = match name {
-                    "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
-                    "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
-                    "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
-                    "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
+                    "v_add_f32" => self.s.m.bin_flags(c, Bin::Add, a, bb, fm),
+                    "v_sub_f32" => self.s.m.bin_flags(c, Bin::Sub, a, bb, fm),
+                    "v_subrev_f32" => self.s.m.bin_flags(c, Bin::Sub, bb, a, fm),
+                    "v_mul_f32" => self.s.m.bin_flags(c, Bin::Mul, a, bb, fm),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
@@ -14529,7 +14530,7 @@ impl<'a> Lower<'a> {
                 // shortcut: the hardware reciprocal is approximate (1 ULP); this divides.
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
-                let r = self.s.m.bin(c, Bin::SDiv, one, a);
+                let r = self.s.m.bin_flags(c, Bin::SDiv, one, a, super::fast_math());
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -15746,13 +15747,14 @@ impl<'a> Lower<'a> {
             return self.write_f(inst, f, guard);
         }
         if self.native_f16_on() {
+            let fm = super::fast_math();
             let finish_f16 = |l: &mut Self, mut h: V| -> Result<(), Why> {
                 match v.omod {
                     0 => {}
                     k => {
                         let bits: u16 = [0x3C00, 0x4000, 0x4400, 0x3800][usize::from(k)];
                         let kf = l.s.m.f16(bits);
-                        h = l.s.m.bin(l.cur, Bin::Mul, h, kf);
+                        h = l.s.m.bin_flags(l.cur, Bin::Mul, h, kf, fm);
                     }
                 }
                 if v.clamp {
@@ -15766,7 +15768,7 @@ impl<'a> Lower<'a> {
                     0 => {}
                     k => {
                         let kf = self.s.m.f32([1.0f32, 2.0, 4.0, 0.5][usize::from(k)].to_bits());
-                        f = self.s.m.bin(self.cur, Bin::Mul, f, kf);
+                        f = self.s.m.bin_flags(self.cur, Bin::Mul, f, kf, fm);
                     }
                 }
                 if v.clamp {
@@ -15781,10 +15783,10 @@ impl<'a> Lower<'a> {
             if float2.contains(&name) {
                 let (a, b) = (self.half_src_f16(inst, 0)?, self.half_src_f16(inst, 1)?);
                 let r = match name {
-                    "v_add_f16" => self.s.m.bin(self.cur, Bin::Add, a, b),
-                    "v_sub_f16" => self.s.m.bin(self.cur, Bin::Sub, a, b),
-                    "v_subrev_f16" => self.s.m.bin(self.cur, Bin::Sub, b, a),
-                    "v_mul_f16" => self.s.m.bin(self.cur, Bin::Mul, a, b),
+                    "v_add_f16" => self.s.m.bin_flags(self.cur, Bin::Add, a, b, fm),
+                    "v_sub_f16" => self.s.m.bin_flags(self.cur, Bin::Sub, a, b, fm),
+                    "v_subrev_f16" => self.s.m.bin_flags(self.cur, Bin::Sub, b, a, fm),
+                    "v_mul_f16" => self.s.m.bin_flags(self.cur, Bin::Mul, a, b, fm),
                     "v_max_f16" => self.max_min_f16(true, a, b),
                     _ => self.max_min_f16(false, a, b),
                 };
@@ -15832,7 +15834,7 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_rcp_f16" => {
                         let one = self.s.m.f16(0x3C00);
-                        self.s.m.bin(self.cur, Bin::SDiv, one, a)
+                        self.s.m.bin_flags(self.cur, Bin::SDiv, one, a, fm)
                     }
                     "v_sqrt_f16" => self.unary_f16(24, a),
                     "v_rsq_f16" => self.unary_f16(25, a),
@@ -16235,9 +16237,10 @@ impl<'a> Lower<'a> {
                     }
                     xs.push(h);
                 }
+                let fm = super::fast_math();
                 let mut r = match op {
-                    "add_f16" => self.s.m.bin(self.cur, Bin::Add, xs[0], xs[1]),
-                    "mul_f16" => self.s.m.bin(self.cur, Bin::Mul, xs[0], xs[1]),
+                    "add_f16" => self.s.m.bin_flags(self.cur, Bin::Add, xs[0], xs[1], fm),
+                    "mul_f16" => self.s.m.bin_flags(self.cur, Bin::Mul, xs[0], xs[1], fm),
                     "min_f16" => self.max_min_f16(false, xs[0], xs[1]),
                     "max_f16" => self.max_min_f16(true, xs[0], xs[1]),
                     _ => self.fmad_f16(xs[0], xs[1], xs[2]),
