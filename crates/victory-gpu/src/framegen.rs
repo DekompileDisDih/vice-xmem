@@ -937,7 +937,14 @@ impl Presentation {
             return;
         }
         if let Some(g) = &self.generator {
-            let code = g.context.configure(&mut self.config(chain, false, [0; 4]));
+            let empty = Resource {
+                resource: null_mut(),
+                description: [0; 8],
+                state: 0,
+            };
+            let code = g
+                .context
+                .configure(&mut self.config(chain, false, [0; 4], empty));
             if code != OK && self.proxy.is_none() {
                 g.fail(code);
                 direct_failure(code, "configure (off)");
@@ -968,7 +975,13 @@ impl Presentation {
 
     /// `rect`: where the frame is in the back buffer (left, top, width,
     /// height); the rest is black bars, which the generator leaves alone.
-    fn config(&self, chain: &IDXGISwapChain3, armed: bool, rect: [u32; 4]) -> Configure {
+    fn config(
+        &self,
+        chain: &IDXGISwapChain3,
+        armed: bool,
+        rect: [u32; 4],
+        hudless: Resource,
+    ) -> Configure {
         let direct = self.proxy.is_none();
         let generator = self.generator.as_deref().filter(|_| armed && !direct);
         let notify = NO_SWAPCHAIN_CONTEXT_NOTIFY * u32::from(direct);
@@ -982,11 +995,7 @@ impl Presentation {
                 .map_or(null_mut(), |g| std::ptr::from_ref(g).cast_mut().cast()),
             enabled: armed,
             allow_async: false,
-            hudless: Resource {
-                resource: null_mut(),
-                description: [0; 8],
-                state: 0,
-            },
+            hudless,
             flags: debug_flags() | notify,
             only_generated: false,
             rect: rect.map(|v| v as i32),
@@ -1007,6 +1016,7 @@ impl Presentation {
         display: [u32; 2],
         rect: [u32; 4],
         frame: u64,
+        hudless_tex: Option<&ID3D12Resource>,
     ) -> bool {
         if ml_active() {
             camera::clear();
@@ -1101,11 +1111,49 @@ impl Presentation {
         let mut barriers = Vec::new();
         let depth = read(list, &input.depth, input.frame.depth_desc, &mut barriers);
         let motion = read(list, &input.motion, input.frame.motion_desc, &mut barriers);
+        let hudless = match hudless_tex {
+            Some(tex) => {
+                list.keep(tex);
+                // SAFETY: a live D3D12 texture created by `hudless.rs`.
+                let d = unsafe { tex.GetDesc() };
+                let ffx_fmt = match d.Format.0 {
+                    10 => 4,  // R16G16B16A16_FLOAT
+                    28 => 10, // R8G8B8A8_UNORM
+                    87 => 14, // B8G8R8A8_UNORM
+                    24 => 17, // R10G10B10A2_UNORM
+                    _ => RGBA8_UNORM,
+                };
+                barriers.push(crate::host::transition(
+                    tex,
+                    D3D12_RESOURCE_STATES(0),
+                    D3D12_RESOURCE_STATES(HOST_NON_PIXEL_SHADER_RESOURCE as i32),
+                ));
+                Resource {
+                    resource: tex.as_raw(),
+                    description: [
+                        TEXTURE_2D,
+                        ffx_fmt,
+                        d.Width as u32,
+                        d.Height,
+                        1,
+                        1,
+                        0,
+                        0,
+                    ],
+                    state: FFX_COMPUTE_READ,
+                }
+            }
+            None => Resource {
+                resource: null_mut(),
+                description: [0; 8],
+                state: 0,
+            },
+        };
         if !barriers.is_empty() {
             // SAFETY: an open list and textures the inputs hold.
             unsafe { list.list.ResourceBarrier(&barriers) };
         }
-        let code = g.context.configure(&mut self.config(chain, true, rect));
+        let code = g.context.configure(&mut self.config(chain, true, rect, hudless));
         if ml_active() && !self.ml_configured {
             if code != OK {
                 ml_unavailable(&format!(

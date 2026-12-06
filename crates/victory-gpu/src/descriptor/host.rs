@@ -1690,17 +1690,46 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
-/// What else the table of strides says of a typed buffer view of an integer
-/// format (`victory_shader::emit::VIEW_INTEGER`); 0 for any other view.
-fn view_kind(view: &View) -> u32 {
+/// Integer format flags (`VIEW_INTEGER`, `VIEW_SIGNED`) for a PC DXGI format.
+fn format_integer_kind(format: u32) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => {
-            VIEW_INTEGER | VIEW_SIGNED
-        }
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
         _ => 0,
     }
+}
+
+/// What else the table of strides says of a view: whether a typed buffer or
+/// texture view has an integer format (`VIEW_INTEGER`, `VIEW_SIGNED`), and
+/// whether a view is a UAV (`VIEW_UAV`).
+fn view_kind(view: &View) -> u32 {
+    use victory_shader::emit::VIEW_UAV;
+    let uav = match view {
+        View::Unordered(..) | View::Placed(true, ..) => VIEW_UAV,
+        _ => 0,
+    };
+    if let Some((stride, raw, format)) = view_elements(view) {
+        let int = if stride == 0 && !raw {
+            format_integer_kind(format)
+        } else {
+            0
+        };
+        return uav | int;
+    }
+    let format = match view {
+        View::Shader(r, desc) | View::Unordered(r, _, desc) => match desc {
+            Some(d) if d[0] != 0 => crate::resource::pc_format(d[0]),
+            _ => crate::resource::view_format(*r as crate::object::This)
+                .map_or(0, crate::resource::pc_format),
+        },
+        View::Placed(_, resource, desc) if resource[0] != 1 => {
+            let raw = if desc[0] != 0 { desc[0] } else { resource[8] };
+            crate::resource::pc_format(raw)
+        }
+        _ => 0,
+    };
+    uav | format_integer_kind(format)
 }
 
 fn raw_half_word(view: &View) -> u32 {

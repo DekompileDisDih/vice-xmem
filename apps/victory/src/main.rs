@@ -11,6 +11,8 @@ mod run;
 mod shader;
 mod translate;
 #[cfg(windows)]
+mod view_finish_fix;
+#[cfg(windows)]
 mod warm;
 
 use std::path::PathBuf;

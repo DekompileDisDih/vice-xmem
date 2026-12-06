@@ -143,7 +143,7 @@ pub use node_probe::{
 pub use rect::rect_list_gs;
 pub use lower::intersect::{rt_fast_math, rt_wave_uniform};
 pub use lower::rt_lift::{hw_bvh, hw_bvh_alpha};
-pub use lower::{hdr_clamp_on, lds_bounds_on};
+pub use lower::{PixelMask, hdr_clamp_on, lds_bounds_on, with_pixel_mask};
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,
@@ -152,13 +152,24 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_HW_REMAP, SLOT_HW_REMAP_SLOTS,
     SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, SLOT_TLAS,
     SLOT_TLAS_SLOTS, MAX_HW_TLAS_SLOTS, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
-    USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS,
+    USER_MEMORY_BASE, USER_MEMORY_CARD, USER_PIXEL_MASK, USER_RECORDS, USER_ROOT_ADDRESS,
     USER_SAMPLER_HEAP_START, USER_TLAS_SOURCE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, hw_remap_slot_index, hw_tlas_slot_index, raw_views, record_place_offsets, record_places, record_twins, records,
+    VIEW_STRIDE_BITS, VIEW_UAV, hw_remap_slot_index, hw_tlas_slot_index, quad_pixels, quad_place,
+    raw_views, record_place_offsets, record_places, record_twins, records,
     record_range_words, records_carry_places, records_carry_ranges, set_raw_views,
     set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
 };
+
+/// Output row used for `SV_Position` by the stage preceding a masked pixel shader.
+pub fn position_row(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    signature(c.part(FourCC::OSG1)?.data)
+        .ok()?
+        .into_iter()
+        .find(|e| e.kind == 3)?
+        .row
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

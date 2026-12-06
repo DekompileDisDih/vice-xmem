@@ -1422,6 +1422,8 @@ pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
     pub(crate) arena_uses: std::sync::atomic::AtomicBool,
+    /// The hudless copy this list recorded (`crate::hudless`), taken at submission.
+    hudless: std::sync::atomic::AtomicU64,
     /// True if `hw_bvh` recorded BLAS/TLAS builds on this list (forces cross-queue
     /// sync under `VICTORY_ASYNC_COMPUTE=1` so shared scratch buffers never race).
     pub(crate) uses_hw_bvh: std::sync::atomic::AtomicBool,
@@ -4504,6 +4506,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
+                hudless: std::sync::atomic::AtomicU64::new(0),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 _alive: Counted::new(),
                 rank: crate::cardrank::ListRank::default(),
@@ -5383,6 +5386,7 @@ impl Host {
                 }
             }
             lists.push(list.list.cast().ok());
+            crate::hudless::submitted(list.take_hudless());
         }
         let t_fill = crate::clock::Instant::now();
         batch.fill();
@@ -6054,10 +6058,23 @@ impl HostList {
         );
     }
 
+    pub(crate) fn mark_hudless(&self, id: u64) {
+        self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    pub(crate) fn hudless(&self) -> u64 {
+        self.hudless.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn take_hudless(&self) -> u64 {
+        self.hudless.swap(0, Ordering::Relaxed)
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false, Ordering::Release);
+        self.hudless.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8650,7 +8667,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -9521,6 +9538,7 @@ impl Host {
             };
             copy.reset();
             copy.keep(texture);
+            let hudless = crate::hudless::presented(texture).filter(|_| planes.is_none());
             if p.direct.is_some() {
                 if let Some(i) = slot
                     && blur.is_none()
@@ -9536,6 +9554,7 @@ impl Host {
                         frame_rect_arr,
                         (width, height),
                         frame,
+                        hudless.as_ref(),
                     )
                 {
                     return shown;
@@ -9555,6 +9574,7 @@ impl Host {
                     [back_width, back_height],
                     frame_rect_arr,
                     frame,
+                    hudless.as_ref(),
                 )
             });
             // The proxy composes the interface over real and generated frames
@@ -9829,7 +9849,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let generated = match &mut p.framegen {
                 Some(fg) if blur.is_none() => fg.prepare(
-                    &p.swap_chain, &self.device, copy, [width, height], frame_rect_arr, frame,
+                    &p.swap_chain,
+                    &self.device,
+                    copy,
+                    [width, height],
+                    frame_rect_arr,
+                    frame,
+                    hudless.as_ref(),
                 ),
                 _ => false,
             };
@@ -9912,6 +9938,7 @@ impl Host {
         rect: [u32; 4],
         frame_size: (u32, u32),
         frame: u64,
+        hudless: Option<&ID3D12Resource>,
     ) -> Option<Option<bool>> {
         let Presenter {
             swap_chain,
@@ -9959,7 +9986,7 @@ impl Host {
         let list = &copy.list;
         fg.marks_landed(i);
         fg.mark(self, copy, i, 0);
-        if !fg.prepare(swap_chain, &self.device, copy, display, rect, frame) {
+        if !fg.prepare(swap_chain, &self.device, copy, display, rect, frame, hudless) {
             return None;
         }
         // An early None from here leaves the prepare undispatched: the next prepare resets, and the plain path runs this list.

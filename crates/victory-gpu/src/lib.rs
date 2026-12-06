@@ -50,6 +50,8 @@ mod gpuvm;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod hudless;
+#[cfg(windows)]
 pub(crate) mod hw_bvh;
 #[cfg(windows)]
 mod indirect;

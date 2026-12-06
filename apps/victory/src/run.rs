@@ -481,6 +481,9 @@ pub fn run(
         // Opt-in hang watchdog disarm (`VICTORY_NO_WATCHDOG=1`).
         // SAFETY: as above.
         unsafe { victory_loader::watchdog::apply_asked(image.base(), size, &hash) };
+        // Boat-mission view-finish infinite-spin guard (`VICTORY_VIEW_FINISH_FIX=0` to disable).
+        // SAFETY: as above.
+        unsafe { crate::view_finish_fix::apply_asked(image.base(), size) };
         // Opt-in surgical native recompilation (`VICTORY_RECOMP=1` or per-subsystem
         // `VICTORY_RECOMP_*` toggles, off by default).
         let mem_cbs = victory_recomp::mem::Callbacks {

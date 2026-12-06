@@ -495,6 +495,10 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
+    /// The pixels of each 2x2 quad the title's sample mask keeps (`OMSetSampleMaskX`,
+    /// [`State::set_sample_mask`]), when it leaves some out: draws then take their
+    /// pipeline's masked twin (`crate::pipeline::host_pipeline_masked`). `None`: every pixel.
+    pixel_mask: Option<u32>,
     /// View heap, sampler heap.
     heaps: [usize; 2],
     graphics: Vec<Root>,
@@ -1331,6 +1335,10 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.pixel_mask = victory_shader::emit::quad_pixels(mask);
+    }
+
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
@@ -1655,6 +1663,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask.unwrap_or(0xf);
+        }
         if kind == victory_shader::emit::USER_MEMORY_CARD {
             return crate::um::card_words()[dword as usize & 3];
         }
@@ -1883,7 +1894,31 @@ impl State {
     }
 
     fn draw_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
-        crate::pipeline::host_pipeline_for_draw(self.pipeline as This, &self.native_targets)
+        let plain =
+            crate::pipeline::host_pipeline_for_draw(self.pipeline as This, &self.native_targets)?;
+        if self.pixel_mask.is_none() || plain.compute {
+            return Some(plain);
+        }
+        let masked = crate::pipeline::host_pipeline_masked(self.pipeline as This);
+        if masked.is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "console sample mask active (VICTORY_SAMPLE_MASK=0: baseline)"
+                )
+            });
+        }
+        masked.or(Some(plain))
+    }
+
+    /// Allocates `count` dynamic descriptor slots from `host`, settling
+    /// completed GPU fences on exhaustion so retired submissions return their
+    /// slots instead of dropping draws.
+    fn take_dynamic(host: &crate::descriptor::host::HostHeap, count: u32) -> Option<u32> {
+        host.dynamic(count).or_else(|| {
+            crate::host::settle_for_fence();
+            host.dynamic(count)
+        })
     }
 
     fn probe(&self, how: &str) {
@@ -3159,7 +3194,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -3229,7 +3264,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = Self::take_dynamic(host, 1) else {
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -5622,6 +5657,25 @@ impl State {
         crate::framegen::camera::record(list, address, size, [viewport.Width, viewport.Height]);
     }
 
+    /// With frame generation (`crate::hudless`), before a draw into one colour
+    /// target without depth: copies the presented target before the interface
+    /// composite draw so frame generation excludes the HUD.
+    fn before_shown_target(&self, list: &HostList, triangle: bool) {
+        if self.depth != 0 {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        let Some(p) = self.draw_pipeline() else {
+            return;
+        };
+        if p.compute || p.mesh {
+            return;
+        }
+        crate::hudless::before_target_draw(list, target as This, p, triangle);
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -5633,6 +5687,9 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, vertices == 3 && instances == 1);
+        }
         let supported = !crate::pipeline::fixed_triangle(self.pipeline as This)
             || (self.topology, vertices, instances, first, first_instance) == (4, 3, 1, 0, 0);
         let ready = supported && self.prepare(list, false);
@@ -5757,6 +5814,9 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("indexed rectangles not drawn");
+        }
+        if crate::hudless::wanted() {
+            self.before_shown_target(list, false);
         }
         let ran = !lost
             && !crate::pipeline::fixed_triangle(self.pipeline as This)

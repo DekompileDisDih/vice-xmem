@@ -27,14 +27,19 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 28) - 1;
 pub const VIEW_RAW_HALF: u32 = 1 << 29;
-/// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
-/// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
-/// (After VIctory 4243a96a.)
+/// In a [`SLOT_STRIDES`] dword: a view of an integer format (`UINT` or
+/// `SINT`) — typed buffer or texture — whose loads and stores must use
+/// integer DXIL ops (`0x405`/`0x404`) rather than float (`0x409`), and
+/// whose 16-bit accesses (`_d16`) pass integer bits. (After VIctory 4243a96a.)
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
+/// In a [`SLOT_STRIDES`] dword: an unordered access view (`UAV`), so
+/// heap-indexed `image_load` / `image_get_resinfo` annotate it as
+/// `RWTexture*` (`kind | 0x1000`, `mip = undef`) rather than `Texture*`.
+pub const VIEW_UAV: u32 = 1 << 28;
 /// Dwords of the [`SLOT_STRIDES`] buffer's strides: heap indices are
 /// clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
@@ -153,6 +158,27 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// (32 bits, then 8). Dword 2: that byte's title address in 64-byte nodes.
 /// Dword 3: how many nodes the card holds from that one on (0: none yet).
 pub const USER_MEMORY_CARD: u32 = 0x10A;
+/// `RootType::Other` code of a user-data dword the host sets at a draw with a
+/// pixel program translated for the console's sample mask
+/// ([`super::with_pixel_mask`]): bit `i` is set when pixel `i` of each 2x2
+/// quad is drawn, `i = x & 1 | (y & 1) << 1` in render-target pixels
+/// ([`quad_place`]).
+pub const USER_PIXEL_MASK: u32 = 0x10B;
+
+/// The pixels of a 2x2 quad that the console's 64-bit sample mask
+/// (`OMSetSampleMaskX`) keeps, as [`USER_PIXEL_MASK`] holds them: bit `i` is
+/// sample 0 of pixel `i`, whose 16 samples are bits `16 * i` to `16 * i + 15`.
+/// `None` when it keeps all four pixels: a draw without a mask, for the host.
+pub fn quad_pixels(mask: u64) -> Option<u32> {
+    let pixels = (0..4).fold(0u32, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+    (pixels != 0xf).then_some(pixels)
+}
+
+/// The place in its 2x2 quad of the pixel at render-target pixel `(x, y)`, as
+/// the masked pixel program finds it from `SV_Position`.
+pub fn quad_place(x: f32, y: f32) -> u32 {
+    (x as u32 & 1) | (y as u32 & 1) << 1
+}
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four

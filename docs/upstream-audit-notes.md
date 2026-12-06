@@ -26,24 +26,28 @@
 - **Title Hang Watchdog Disarm (`ReVIctory e5653a4`)** — `crates/victory-loader/src/watchdog.rs`, `lib.rs`, `apps/victory/src/run.rs`: opt-in `VICTORY_NO_WATCHDOG=1` (byte-checked sites for build `b99f876b74d4a77f`).
 - **Eager Buffer-View Table Writes (`ReVIctory d772bee`, UM-native)** — `crates/victory-gpu/src/descriptor/host.rs`, `draw.rs`: opt-in `VICTORY_TABLE_WRITES=1` mirrors buffer views immediately when written into a descriptor-table slot already read by a draw of the current frame (eliminates whole-frame blinking props/foliage under `VICTORY_THIN`).
 
+### Round 4 — Ported & Verified (`684c753`)
+- **Promoted Round 3 switches to default** in `vice-xmem/play.sh`: `VICTORY_TABLE_WRITES=1`, `VICTORY_NO_WATCHDOG=1`.
+- **Surgical Native Recompilation (`ReVIctory victory-recomp`)** — `crates/victory-recomp` (78 clean-room native x86-64 / AVX2 / AVX-512 replacements for hot title CPU functions across `alloc`, `core_rt`, `jobs`, `lod`, `lookup`, `mem`, `render`, `ring`, `spatial`, `stream_gc`, `sync`, `tables`), prologue-verified and gated behind `VICTORY_RECOMP=1` (promoted to default in Round 5 after user verification).
+
+### Round 5 — Ported & Verified
+- **Promoted `VICTORY_RECOMP=1` to default** in `vice-xmem/play.sh`.
+- **Terrain VT Integer/UAV Image Ops (`ReVIctory 0b64e1e`)** — `crates/victory-shader/src/emit/{shader.rs,mod.rs,lower.rs}`, `crates/victory-gpu/src/descriptor/host.rs`: adds `VIEW_UAV` (`1 << 28`, avoiding `VIEW_RAW_HALF` at bit 29) and texture `format_integer_kind` so heap-indexed integer textures (`R16_UINT`/`R32_UINT` terrain VT page tables) use integer `textureLoad.i32`/`textureStore.i32` ops and heap-indexed UAV textures annotate as `RWTexture*` (`TRANSLATOR_VERSION = 32`).
+- **DPP/SDWA Float Cache Corruption Guard (`ReVIctory a5645a2`)** — `crates/victory-shader/src/emit/lower.rs`: guards `self.floats.insert` on `v.sdwa.is_none() && v.dpp.is_none()`.
+- **Console Sample Masks (`ReVIctory 2239170`, `OMSetSampleMaskX`)** — `crates/victory-shader/src/emit/{shader.rs,mod.rs,lower.rs}`, `crates/victory-gpu/src/{shader_cache.rs,pipeline.rs,pipeline/host.rs,pipeline/make.rs,list.rs,list/thin.rs,draw.rs}`: honors 2x2 quad coverage masks (`USER_PIXEL_MASK = 0x10B`) with guarded masked pipeline twins (`VICTORY_SAMPLE_MASK=0` kill switch).
+- **Dynamic Descriptor Exhaustion Retry (`ReVIctory 6e4a980`, `take_dynamic`)** — `crates/victory-gpu/src/draw.rs`: retries dynamic descriptor slot allocation after `host::settle_for_fence()` on exhaustion.
+- **Boat Mission Infinite-Spin Crash Fix (`larp-amd cf2ef8f`)** — `apps/victory/src/view_finish_fix.rs`, `main.rs`, `run.rs`: prologue-verified detour on `frameheap_view_finish_fill_items` (`0x3_1890`) filters entries absent from the frame's instance map after Chapter 1 binoculars (`VICTORY_VIEW_FINISH_FIX=0` kill switch).
+- **Frame Generation HUDLess Capture (`larp-amd 0739949`, `334be94`)** — `crates/victory-gpu/src/hudless.rs`, `host.rs`, `framegen.rs`, `draw.rs`, `lib.rs`: copies presented frame before interface composite draw and feeds `Configure.hudless` for ghost-free HUD under FSR FG / MLFG (`VICTORY_FG_HUDLESS=0` kill switch).
+- **Phone Call Audio Fix (`larp-amd 1250552`)** — `crates/victory-hle/src/modules/apu.rs`: adds `DECODE_CONVERT_OPUS` (2), `CONVERT_PCM` (3), and pitch-ramping `Converter` while preserving async APU workers and upstream `#362` XMA VLC speedup.
+
 ---
 
 ## 2. Remaining Candidates Queued for Future Rounds
 
-### Performance (Next Priority)
-1. **Zero-copy `R32_UINT ↔ R9G9B9E5` relaxed format casting (`ReVIctory be69a40`)** — `resource.rs`, `descriptor/host.rs`, `draw.rs`, `list.rs`. Eliminates per-frame GPU copies on lighting/probe/sky-cache textures when `RelaxedFormatCastingSupported` is true (gate behind `VICTORY_DIRECT_ALIAS=1` until verified on vkd3d-proton).
-2. **Parallel thin-list splitting (`ReVIctory 0a29302`, `VICTORY_THIN_SPLIT`)** — splits giant direct command lists across up to 4 worker threads (+20% 1% lows, >2.5× fewer >50 ms spikes).
-3. **Surgical native recompilation (`ReVIctory victory-recomp`)** — clean-room Rust/AVX2/AVX-512 replacements for hot title CPU functions (`render`, `tables`, `ring`, `sync`, `lookup`, `spatial`), each prologue-verified and gated behind `VICTORY_RECOMP*`.
-4. **Dedicated dynamic descriptor release worker (`ReVIctory 6e4a980`, `victory-dyn-release`)** — prevents VRAM sweeps on `victory-later` from starving dynamic descriptor slots.
-5. **DXIL `opt.rs` + native FP16 chains (`ReVIctory 985f2af` + `a5645a2` + `40b5f9c`)** — keep native FP16 chains across `v_cmp_f16`/`v_fma_mix`/`v_mov_b32`/`v_cndmask_b32` (must include `a5645a2` DPP/SDWA guard).
-
-### Visual / Audio / Gameplay Correctness
-1. **`VICTORY_TABLE_WRITES` (`ReVIctory d772bee`)** — eager buffer-view creation on write, eliminating whole-frame blinking props/foliage/buildings under `VICTORY_THIN`.
-2. **Boat mission infinite-spin / watchdog crash fix (`larp-amd cf2ef8f`)** — hooks view finish job to skip unmapped instance-map entries after Chapter 1 binoculars scene (build `1.0.2.1`).
-3. **Frame Generation HUDLess capture (`larp-amd 0739949`, `334be94`)** — `hudless.rs` for clean HUD under FSR FG / MLFG (`FG=ml`).
-4. **Phone call audio fix (`larp-amd 1250552`)** — `DECODE_CONVERT_OPUS`, `CONVERT_PCM`, and XMA2 overlap carry in `apu.rs`/`audio.rs`/`xma.rs`.
-5. **Console sample masks (`ReVIctory 2239170`, `OMSetSampleMaskX`)** and **NaN scrubbing (`ReVIctory 42a334d`, `VICTORY_NAN_SCRUB`)**.
-6. **Real vectorized audio DSP convolution (`ReVIctory 3e5cb1d`)**.
+1. **Parallel thin-list splitting (`ReVIctory 0a29302`, `VICTORY_THIN_SPLIT`)** — splits giant direct command lists across up to 4 worker threads (+20% 1% lows, >2.5× fewer >50 ms spikes).
+2. **SM 6.2 Native FP16 codegen + chains (`ReVIctory 985f2af` + `a5645a2`)** — requires base SM 6.2 `native_fp16` (`f16_vals`) lowering first.
+3. **Pillar 4 (`VICTORY_PIPE_SUBMIT=1`)** — 2-stage pipelined submission (`queue/behind.rs`, `host.rs`), deferred per user request until upstream ports finish.
+4. **Experimental `VICTORY_HW_BVH_PAYLOAD=1` visual parity** — see `docs/hw-bvh-payload-notes.md`.
 
 ---
 
