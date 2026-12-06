@@ -134,7 +134,7 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"rt_wave_uniform_v1\0");
         }
         if std::env::var_os("VICTORY_HW_BVH_PAYLOAD").is_some_and(|v| v == "1") {
-            bytes.extend_from_slice(b"hw_bvh_payload_timeout_v2\0");
+            bytes.extend_from_slice(b"hw_bvh_payload_timeout_v3\0");
         }
         if victory_shader::emit::hw_bvh() {
             bytes.extend_from_slice(b"hw_bvh_lift_v18\0");

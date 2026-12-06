@@ -669,12 +669,12 @@ fn is_step_timeout_mask(
         .iter()
         .flat_map(|(_, res)| res.iter().copied())
         .collect();
-    let mut saw_scalar_cmp = false;
+    let mut saw_cmp = false;
     let mut saw_step_add = false;
     let mut work = vec![v];
     let mut vis = HashSet::new();
     while let Some(c) = work.pop() {
-        if !vis.insert(c) || vis.len() > 64 {
+        if !vis.insert(c) || vis.len() > 256 {
             continue;
         }
         if bvh_res.contains(&c) {
@@ -697,15 +697,22 @@ fn is_step_timeout_mask(
             Some(ix) => {
                 let inst = &p.blocks[db].insts[ix];
                 let nm = inst.name();
-                if nm.starts_with("s_cmp_") {
-                    saw_scalar_cmp = true;
+                if nm.starts_with("s_cmp_") || nm.starts_with("s_cmpk_") {
+                    saw_cmp = true;
                 }
-                if (nm == "s_add_i32" || nm == "s_add_u32")
-                    && let Fields::Sop { src, .. } = &inst.fields
-                    && src.iter().any(|&op| {
-                        matches!(op, Operand::Literal(1))
-                            || matches!(op, Operand::Const(k) if crate::resource::inline(k) == Some(1))
-                    })
+                let is_one = |op: Operand| {
+                    matches!(op, Operand::Literal(1))
+                        || matches!(op, Operand::Const(k) if crate::resource::inline(k) == Some(1))
+                };
+                if (nm == "s_add_i32" || nm == "s_add_u32" || nm == "s_addk_i32")
+                    && let Fields::Sop { src, imm, .. } = &inst.fields
+                    && (*imm == Some(1) || src.iter().copied().any(is_one))
+                {
+                    saw_step_add = true;
+                }
+                if (nm == "v_add_nc_u32" || nm == "v_add_co_u32")
+                    && let Fields::Valu(val) = &inst.fields
+                    && val.src.iter().copied().any(is_one)
                 {
                     saw_step_add = true;
                 }
@@ -731,7 +738,7 @@ fn is_step_timeout_mask(
             }
         }
     }
-    saw_scalar_cmp && saw_step_add
+    saw_cmp && saw_step_add
 }
 
 fn is_step_counter(
