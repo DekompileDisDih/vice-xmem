@@ -2997,7 +2997,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => kin.kept(keep_shown()),
+                kin => crate::resource::room_lately() && kin_kept(kin, &old, &view),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -3614,7 +3614,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || kin.kept(keep_shown()))
+            || !(kin == Kin::Same || (crate::resource::room_lately() && kin_kept(kin, &old, &new)))
         {
             return false;
         }
@@ -3971,7 +3971,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = kin.kept(keep_shown());
+                    let kept = crate::resource::room_lately() && kin_kept(kin, &old, &view);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -4004,7 +4004,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => kin.kept(keep_shown()),
+                    kin => crate::resource::room_lately() && kin_kept(kin, &old, &view),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -5741,29 +5741,92 @@ fn kin(old: &View, new: &View) -> Kin {
 }
 
 /// Which texture a slot that is written with a view of another goes on
-/// showing until the new one is made and its upload has run
-/// (`VICTORY_KEEP_SHOWN`): unset or 1: one of the same kind in another place
-/// or size, while the card has room; 2: any of the same dimension, and one
-/// of the same kind even while the card is short of room (keeping a texture
-/// that is already there costs nothing; dropping it made it black for a
-/// moment); 0: none, it reads as zeros, then as the neutral texture. 2 is
-/// jaxe's (eikkapine/jaxe, `JAXE_KEEP_SHOWN=2` and its `room_ok`,
-/// GPL-3.0-or-later).
+/// showing until the new one is made and its upload has run: 2 (the
+/// default): any of the same dimension; 1: one of the same kind in another
+/// place or size; 0: none, it reads as zeros, then as the neutral texture.
+/// `VICTORY_KEEP_SHOWN=<0|1|2|checked>` sets it; `checked` is 1 with
+/// [`keep_checked`].
+///
+/// Valhalla-xmem: 2 by default, as Darner's starter sets it (Darner 150de10,
+/// `apps/darner/src/play.rs` `DARNER_KEEP_SHOWN=2`: the gray stand-in shown
+/// 77,554 times a minute at 1, none at 2, same fps). At 1 a slot rewritten
+/// with a texture of another format or size showed the gray stand-in.
 fn keep_shown() -> u8 {
     static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *KEEP.get_or_init(|| {
-        let keep = std::env::var("VICTORY_KEEP_SHOWN")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|v| *v <= 2)
-            .unwrap_or(1);
-        if keep != 1 {
-            tracing::info!(
-                keep,
-                "slots written with another texture keep what they show (VICTORY_KEEP_SHOWN)"
-            );
+    *KEEP.get_or_init(|| match std::env::var("VICTORY_KEEP_SHOWN") {
+        Ok(v) if v.trim() == "checked" => 1,
+        Ok(v) => v.trim().parse().ok().filter(|k| *k <= 2).unwrap_or(2),
+        Err(_) => 2,
+    })
+}
+
+/// `VICTORY_KEEP_SHOWN=checked` (for comparisons; off by default): as 1,
+/// except that a slot written with a texture of the same description placed
+/// elsewhere ([`Kin::Moved`]) goes on showing the old one only where both
+/// memories begin and end with the same 4 KiB, i.e. the title moved the
+/// texture. Otherwise it shows the neutral texture until the new one's upload
+/// has run: "the same kind elsewhere" also matches a streamer reusing a slot
+/// for a different texture of the same size and format, which showed
+/// rainbow noise or another character's texture for a moment.
+/// Port from Darner 150de10, `darner-gpu/src/descriptor/host.rs`
+/// `keep_checked`, `kept_meanwhile`, `moved_whole`, `same_ends`.
+fn keep_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_KEEP_SHOWN").is_ok_and(|v| v.trim() == "checked"))
+}
+
+/// Since the start, under `VICTORY_KEEP_SHOWN=checked`: `[0]` moved slots
+/// whose memories began and ended alike (kept), `[1]` moved slots whose
+/// memories differed or were unreadable (shown neutral).
+static CHECKED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a slot that shows `old` and is written with `new` (of [`Kin`]
+/// `kin`) goes on showing `old` meanwhile ([`keep_shown`], [`keep_checked`]).
+fn kin_kept(kin: Kin, old: &View, new: &View) -> bool {
+    match kin {
+        Kin::Same => true,
+        Kin::Moved if keep_checked() => {
+            let same = moved_whole(old, new);
+            CHECKED[usize::from(!same)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            same
         }
-        keep
+        kin => kin.kept(keep_shown()),
+    }
+}
+
+/// Whether the memories of two placed texture views of one description begin
+/// and end with the same bytes (4 KiB each end; title memory read as the
+/// texture pass reads it). False where either cannot be read.
+fn moved_whole(old: &View, new: &View) -> bool {
+    let (View::Placed(false, resource, from), View::Placed(false, _, to)) = (old, new) else {
+        return false;
+    };
+    let at = |d: &[u32]| u64::from(d[10]) | u64::from(d[11]) << 32;
+    let Some(bytes) = crate::resource::placed_bytes(resource) else {
+        return false;
+    };
+    same_ends(at(from), at(to), bytes, |at, out| {
+        crate::host::read_into(at as *const u8, out)
+    })
+}
+
+/// Whether `[a, a + bytes)` and `[b, b + bytes)` hold the same first and last
+/// 4 KiB (all of them under 8 KiB), read by `read` (false: unreadable).
+fn same_ends(a: u64, b: u64, bytes: u64, read: impl Fn(u64, &mut [u8]) -> bool) -> bool {
+    const END: u64 = 4096;
+    if a == 0 || b == 0 || bytes == 0 {
+        return false;
+    }
+    let ends = if bytes <= 2 * END {
+        vec![(0, bytes)]
+    } else {
+        vec![(0, END), (bytes - END, END)]
+    };
+    let (mut x, mut y) = (vec![0u8; END as usize * 2], vec![0u8; END as usize * 2]);
+    ends.into_iter().all(|(offset, len)| {
+        let len = len as usize;
+        read(a + offset, &mut x[..len]) && read(b + offset, &mut y[..len]) && x[..len] == y[..len]
     })
 }
 
@@ -5797,12 +5860,15 @@ fn rewritten(kin: Kin, kept: bool) {
     let n: u64 = REWRITTEN[..4].iter().map(|n| n.load(Relaxed)).sum();
     if n.is_multiple_of(5000) {
         tracing::info!(
-            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile",
+            "slots that showed a texture and were written with another, since the start: {} of the same kind elsewhere, {} of another size, {} others, {} of another dimension; {} of them kept what they showed meanwhile (VICTORY_KEEP_SHOWN={}); moved ones checked: {} with the same bytes kept, {} with other bytes shown neutral (VICTORY_KEEP_SHOWN=checked)",
             REWRITTEN[0].load(Relaxed),
             REWRITTEN[1].load(Relaxed),
             REWRITTEN[2].load(Relaxed),
             REWRITTEN[3].load(Relaxed),
-            REWRITTEN[4].load(Relaxed)
+            REWRITTEN[4].load(Relaxed),
+            keep_shown(),
+            CHECKED[0].load(Relaxed),
+            CHECKED[1].load(Relaxed)
         );
     }
 }
