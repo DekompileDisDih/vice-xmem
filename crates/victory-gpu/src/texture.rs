@@ -161,9 +161,22 @@ static VERSION_COUNTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Frames between two hashes of a guarded texture nothing told a write of:
-/// the audit of the guards. No run has found a change by it (the play logs
-/// and the bench count them: `texture_unguarded_changes`, "audit misses").
-const AUDIT_FRAMES: u64 = 120;
+/// the audit of the guards (the play logs and the bench count what it finds:
+/// `texture_unguarded_changes`, "audit misses"). 64 by default, as Darner's
+/// `HASH_EVERY` (150de10, `darner-gpu/src/texture.rs`); 120 before.
+/// `VICTORY_TEXTURE_AUDIT_FRAMES=<n>` sets it (2 to 1024). The textures take
+/// turns by their 64 KiB block (`start >> 16`), as in Darner, so not all of
+/// them are due in the same frame.
+fn audit_frames() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_AUDIT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| (2..=1024).contains(n))
+            .unwrap_or(64)
+    })
+}
 
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
@@ -1986,7 +1999,7 @@ impl Staging {
                     && !level.blind
                     && level.version == version
                     && level.hash.is_some();
-                if same && frame.saturating_sub(level.checked) < AUDIT_FRAMES {
+                if same && frame.saturating_sub(level.checked) < audit_frames() {
                     VERSION_COUNTS[0].fetch_add((hi - lo) as u64, Relaxed);
                     continue;
                 }
@@ -2140,7 +2153,7 @@ impl Staging {
         // mapping is announced by the runtime. While neither happened the
         // texture is as it was. The guards cover every view of its pages; as
         // an audit of them the hash is still taken now and then
-        // (`AUDIT_FRAMES`), by the texture's address, so the textures take
+        // ([`audit_frames`]), by the texture's address, so the textures take
         // turns. The guard saw no write: a change the hash finds came another
         // way.
         let mut blind = false;
@@ -2163,7 +2176,7 @@ impl Staging {
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(AUDIT_FRAMES);
+                .is_multiple_of(audit_frames());
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
                 return 0;
