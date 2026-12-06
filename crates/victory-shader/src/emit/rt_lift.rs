@@ -652,6 +652,88 @@ fn resolve_unique_exit(p: &Program, body: &HashSet<usize>, exits: &HashSet<usize
 /// `s_add_u32`, `s_addk_i32`) with at least one `+1` increment and at most one
 /// outside-body initial value. Any non-`+1` add (e.g. a real accumulator or
 /// stack pointer) returns `false`.
+/// True if `v` (whose constant leaves are `{0, 0xFFFF_FFFF}`) is a software-BVH
+/// traversal step-limit timeout mask (`s_add_i32/u32 step, 1` -> `s_cmp_*` ->
+/// `s_cselect_b32` -> `v_cndmask_b32(0, -1, ...)`), with no dependency on any
+/// `bvh_sites` hit result. Hardware `RayQuery` completes without hitting the
+/// software step limit, so its exact value is `0` (`OutputKind::Const(0)`),
+/// NOT `OutputKind::StatusMask` (`-1` on hit).
+fn is_step_timeout_mask(
+    p: &Program,
+    body: &HashSet<usize>,
+    def_inst: &HashMap<Value, (usize, Option<usize>)>,
+    bvh_sites: &[([Value; 10], [Value; 4])],
+    v: Value,
+) -> bool {
+    let bvh_res: HashSet<Value> = bvh_sites
+        .iter()
+        .flat_map(|(_, res)| res.iter().copied())
+        .collect();
+    let mut saw_scalar_cmp = false;
+    let mut saw_step_add = false;
+    let mut work = vec![v];
+    let mut vis = HashSet::new();
+    while let Some(c) = work.pop() {
+        if !vis.insert(c) || vis.len() > 64 {
+            continue;
+        }
+        if bvh_res.contains(&c) {
+            return false;
+        }
+        let Some(&(db, di)) = def_inst.get(&c) else {
+            continue;
+        };
+        if !body.contains(&db) {
+            continue;
+        }
+        match di {
+            None => {
+                if let Some(ph) = p.blocks[db].phis.iter().find(|ph| ph.value == c) {
+                    for &a in &ph.args {
+                        work.push(a);
+                    }
+                }
+            }
+            Some(ix) => {
+                let inst = &p.blocks[db].insts[ix];
+                let nm = inst.name();
+                if nm.starts_with("s_cmp_") {
+                    saw_scalar_cmp = true;
+                }
+                if (nm == "s_add_i32" || nm == "s_add_u32")
+                    && let Fields::Sop { src, .. } = &inst.fields
+                    && src.iter().any(|&op| {
+                        matches!(op, Operand::Literal(1))
+                            || matches!(op, Operand::Const(k) if crate::resource::inline(k) == Some(1))
+                    })
+                {
+                    saw_step_add = true;
+                }
+                // Follow actual source reads inside `body` (skipping EXEC `S(126|127)`
+                // and tied-dst inactive-lane preservation reads on `v_*` ops).
+                let dst_reg = inst.writes.first().map(|&(r, _)| r);
+                for &(reg, r) in &inst.reads {
+                    if matches!(reg, Reg::S(126 | 127)) {
+                        continue;
+                    }
+                    if Some(reg) == dst_reg
+                        && let Fields::Valu(val) = &inst.fields
+                        && let Reg::V(vr) = reg
+                        && !val
+                            .src
+                            .iter()
+                            .any(|op| matches!(op, Operand::Vector { reg: sr, .. } if *sr == vr))
+                    {
+                        continue;
+                    }
+                    work.push(r);
+                }
+            }
+        }
+    }
+    saw_scalar_cmp && saw_step_add
+}
+
 fn is_step_counter(
     p: &Program,
     _header: usize,
@@ -4268,6 +4350,8 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
             let is_const_status_mask = const_leaves.as_ref().is_some_and(|cs| {
                 cs.contains(&0xFFFF_FFFF) && cs.iter().all(|&c| c == 0 || c == 0xFFFF_FFFF)
             });
+            let is_timeout_mask =
+                is_const_status_mask && is_step_timeout_mask(p, &body, &def_inst, &bvh_sites, v);
             let is_const_hit_kind = const_leaves
                 .as_ref()
                 .is_some_and(|cs| (cs.contains(&254) || cs.contains(&255)) && cs.iter().all(|&c| c == 0 || c == 254 || c == 255));
@@ -4306,6 +4390,11 @@ pub(crate) fn detect(p: &Program) -> LiftedLoops {
                 OutputKind::PassThrough(pre)
             } else if is_const_status || is_min3_status_cndmask(p, &body, &def_inst, v) {
                 OutputKind::Status
+            } else if is_timeout_mask {
+                // Software BVH traversal step-limit timeout mask (`step_count >= max_steps`
+                // -> `-1`, otherwise `0`): hardware `RayQuery` never hits the software
+                // step budget, so this is always `0`.
+                OutputKind::Const(0)
             } else if is_const_status_mask {
                 OutputKind::StatusMask
             } else if is_const_hit_kind || is_hit_kind_in_body(p, &body, &def_inst, v) {
