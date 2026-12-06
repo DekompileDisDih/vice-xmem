@@ -790,6 +790,12 @@ fn log_memory() {
         first_uploads = crate::resource::FIRST_UPLOADS[0].load(Relaxed),
         first_upload_mb = crate::resource::FIRST_UPLOADS[1].load(Relaxed) >> 20,
         first_refused = crate::resource::FIRST_UPLOADS[2].load(Relaxed),
+        small_made = crate::resource::SMALL_COUNTS[0].load(Relaxed),
+        small_grown = crate::resource::SMALL_COUNTS[1].load(Relaxed),
+        small_gone = crate::resource::SMALL_COUNTS[2].load(Relaxed),
+        small_whole = crate::resource::SMALL_COUNTS[3].load(Relaxed),
+        small_waiting = crate::resource::small_waiting(),
+        small_why = ?crate::resource::SMALL_WHY.each_ref().map(|n| n.load(Relaxed)),
         bake_settles = crate::draw::BAKE_SETTLES[0].load(Relaxed),
         bake_settle_ms = crate::two(crate::draw::BAKE_SETTLES[1].load(Relaxed) as f64 / 1000.0),
         "texture_fixes"

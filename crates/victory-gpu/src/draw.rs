@@ -970,6 +970,18 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 
+/// The most textures one heap pass makes small for want of room (B1,
+/// `crate::resource::make_small`; Darner 150de10 `SMALL_PER_PASS`).
+const SMALL_PER_PASS: u32 = 512;
+
+/// The most bytes (whole console layouts) of textures made small that one
+/// pass lets grow (`crate::resource::grow_small`; Darner `GROW_PER_PASS`).
+const GROW_PER_PASS: u64 = 64 << 20;
+
+/// Of the free part of the texture blocks, what growing on a full card
+/// leaves free (Darner `GROW_KEEP_FREE`).
+const GROW_KEEP_FREE: u64 = 512 << 20;
+
 /// How often a texture uploaded from memory that read all zeros is looked
 /// at again: after this many frames, then twice, four and eight times that,
 /// for as long as its view stays and it reads so. The title commits a
@@ -3883,6 +3895,22 @@ impl State {
         let mut refused = 0;
         // Bytes of first uploads let past a full card in this pass (D3).
         let mut first_bytes = 0u64;
+        // Textures made small for want of room in this pass (B1).
+        let mut small_made = 0u32;
+        // The textures made small for want of room get their levels, a part
+        // each pass: with room up to `GROW_PER_PASS` of them, without it as
+        // much as the texture blocks already the card's stand free (B1,
+        // Darner 150de10 draw.rs 4482-4495).
+        if crate::resource::small_when_full() {
+            if room {
+                crate::resource::grow_small(GROW_PER_PASS);
+            } else if let Some(free) = crate::pool::texture_room()
+                .checked_sub(GROW_KEEP_FREE)
+                .filter(|&f| f > 0)
+            {
+                crate::resource::grow_small(free.min(GROW_PER_PASS));
+            }
+        }
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         let baking = crate::texture::BAKING.get();
@@ -4295,6 +4323,37 @@ impl State {
                     ) {
                         first_bytes += len;
                         has_its_texture = true;
+                    }
+                }
+                // Not let past whole: the texture is made from its small
+                // levels instead of waiting (`resource::make_small`, B1, from
+                // Darner 150de10 draw.rs 5004-5035), so its slot shows it,
+                // blurred, not the neutral texture or what it showed before;
+                // it grows when there is room (`resource::grow_small`).
+                if !has_its_texture && crate::resource::small_when_full() {
+                    if small_made >= SMALL_PER_PASS {
+                        crate::resource::SMALL_WHY[7].fetch_add(1, Ordering::Relaxed);
+                    } else if !crate::resource::small_room(memory) {
+                        crate::resource::SMALL_WHY[8].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let small = match heap.handle(index).and_then(crate::descriptor::view) {
+                            Some(View::Shader(object, _)) if object != 0 => {
+                                crate::resource::make_small(object as This)
+                            }
+                            Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
+                                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                                crate::resource::texture_at(address, &resource)
+                                    .is_some_and(|placed| crate::resource::make_small(placed.this()))
+                            }
+                            _ => {
+                                crate::resource::SMALL_WHY[9].fetch_add(1, Ordering::Relaxed);
+                                false
+                            }
+                        };
+                        if small {
+                            small_made += 1;
+                            has_its_texture = true;
+                        }
                     }
                 }
                 if !has_its_texture {
