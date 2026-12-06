@@ -1408,6 +1408,7 @@ mod partly_levels {
         assert_eq!(first_whole_of(0, 1, 10 << 10, bytes), 0);
         assert_eq!(first_whole_of(0, 5, 10 << 10, |_| None), 0);
     }
+}
 
 /// The first level a placed texture's view shows: of views of one 2D
 /// texture (the others show whole textures). After victory-amd 4436f8f1.

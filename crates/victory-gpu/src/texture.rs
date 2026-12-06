@@ -2163,10 +2163,10 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
+            let (hash, blank) = digest_and_zero(read);
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
-                last.print = print_of(read, Some(hash)).0;
+                last.print = print_of(read, Some((hash, blank))).0;
                 self.detile(read);
                 changed = true;
             }
