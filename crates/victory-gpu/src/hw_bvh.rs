@@ -1010,6 +1010,7 @@ struct BlasSlab {
 struct PendingBlasFree {
     ready_frame: u64,
     freed_frame: u64,
+    compute_fence: u64,
     is_temp: bool,
     slab_idx: usize,
     offset: u64,
@@ -1330,6 +1331,7 @@ impl HwBvhManager {
         self.pending_frees.push_back(PendingBlasFree {
             ready_frame: frame.saturating_add(16),
             freed_frame: frame,
+            compute_fence: crate::host::compute_submitted_value(),
             is_temp,
             slab_idx,
             offset,
@@ -1365,8 +1367,12 @@ impl HwBvhManager {
             .map(|t| t.last_built_frame)
             .min()
             .unwrap_or(frame);
+        let c_completed = crate::host::compute_completed_value();
         while let Some(front) = self.pending_frees.front() {
-            if frame < front.ready_frame || oldest_live_tlas <= front.freed_frame {
+            if frame < front.ready_frame
+                || oldest_live_tlas <= front.freed_frame
+                || c_completed < front.compute_fence
+            {
                 break;
             }
             let pf = self.pending_frees.pop_front().unwrap();

@@ -103,11 +103,11 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, u64, Retired)>>; 16] =
     [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
 
 /// The calling thread's part of [`RETIRED`].
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
+fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, u64, Retired)>> {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
@@ -486,17 +486,43 @@ pub(crate) fn submissions() -> (u64, u64) {
     )
 }
 
+/// Highest `compute_fence` value submitted so far (`0` if async compute is off).
+pub(crate) fn compute_submitted_value() -> u64 {
+    host().map_or(0, |h| h.compute_submitted.load(Ordering::Acquire))
+}
+
+/// Non-blocking query of `compute_fence.GetCompletedValue()` (`u64::MAX` if async compute is off).
+pub(crate) fn compute_completed_value() -> u64 {
+    let Some(h) = host() else {
+        return u64::MAX;
+    };
+    let Some(cf) = &h.compute_fence else {
+        return u64::MAX;
+    };
+    // SAFETY: plain non-blocking fence query on our async compute fence.
+    let v = unsafe { cf.GetCompletedValue() };
+    if v == u64::MAX { 0 } else { v }
+}
+
 /// Drops `object` once every submission begun by now, or in the line, has
 /// finished, and [`BURY_LAG`] more.
 pub(crate) fn retire<T: 'static>(object: T) {
     RETIREMENTS.fetch_add(1, Ordering::Relaxed);
-    retired().push_back((newest_submission(), Retired::Any(Box::new(object))));
+    retired().push_back((
+        newest_submission(),
+        compute_submitted_value(),
+        Retired::Any(Box::new(object)),
+    ));
 }
 
 /// [`retire`] for a resource.
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIREMENTS.fetch_add(1, Ordering::Relaxed);
-    retired().push_back((newest_submission(), Retired::Resource(object)));
+    retired().push_back((
+        newest_submission(),
+        compute_submitted_value(),
+        Retired::Resource(object),
+    ));
 }
 
 /// The number of the newest submission that may name what is alive now:
@@ -518,10 +544,14 @@ const BURY_LAG: u64 = 128;
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(BURY_LAG);
+    let c_completed = compute_completed_value();
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
+        let done: Vec<(u64, u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+            let n = retired
+                .iter()
+                .take_while(|(at, c_at, _)| *at <= finished && *c_at <= c_completed)
+                .count();
             if n == 0 {
                 continue;
             }
@@ -3533,8 +3563,9 @@ enum Late {
     Signal(usize, u64, (bool, u64)),
     /// A fence-deferred `CopyPageMappingsBatchX` unmap (`Mode::Close`) behind
     /// the flights before it (`VICTORY_ASYNC_MAP=1`): coalesced `(base, end)`
-    /// VA ranges and the closure that applies the unmap on `victory-relay`.
-    Unmap(Vec<(usize, usize)>, Box<dyn FnOnce() -> bool + Send>),
+    /// VA ranges, the closure that applies the unmap on `victory-relay`, and
+    /// the `(direct_fence, compute_fence)` snapshot that must both land first.
+    Unmap(Vec<(usize, usize)>, Box<dyn FnOnce() -> bool + Send>, (u64, u64)),
 }
 
 struct Line {
@@ -4410,6 +4441,7 @@ fn relay_worker() {
                     .iter()
                     .map(|l| match l {
                         Late::Run(flight) => Some((flight.fence, flight.compute_fence)),
+                        Late::Unmap(_, _, fences) => Some(*fences),
                         _ => None,
                     })
                     .collect();
@@ -5265,7 +5297,7 @@ impl Host {
                     crate::fence::set(fence as crate::object::This, value);
                     relay_spent(5, telling)
                 }
-                Late::Unmap(_ranges, apply) => {
+                Late::Unmap(_ranges, apply, _) => {
                     if !apply() {
                         static ONCE: std::sync::Once = std::sync::Once::new();
                         ONCE.call_once(|| {
@@ -5315,7 +5347,7 @@ impl Host {
                         *lists += flight.order.len().max(1);
                         ranges.extend(flight.texture_back_ranges.iter().copied());
                     }
-                    Late::Unmap(u, _) => {
+                    Late::Unmap(u, _, _) => {
                         unmap_ranges.extend(u.iter().copied());
                     }
                     _ => {}
@@ -5486,13 +5518,24 @@ impl Host {
         apply: Box<dyn FnOnce() -> bool + Send>,
     ) {
         late_threads();
+        let fences = (
+            DIRECT_SUBMITTED.load(Ordering::Acquire),
+            self.compute_submitted.load(Ordering::Acquire),
+        );
+        // SAFETY: plain non-blocking fence queries on our direct/compute fences.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let c_completed = self
+            .compute_fence
+            .as_ref()
+            .map_or(u64::MAX, |f| unsafe { f.GetCompletedValue() });
+        let gpu_idle = fences.0 <= completed && fences.1 <= c_completed;
         let immediate = {
             let mut line = line();
-            if line.line.is_empty() && !line.settling {
+            if line.line.is_empty() && !line.settling && gpu_idle {
                 Some(apply)
             } else {
                 join_ranges(&mut line.pending_unmaps, ranges.iter().copied());
-                line.line.push(Late::Unmap(ranges, apply));
+                line.line.push(Late::Unmap(ranges, apply, fences));
                 None
             }
         };
