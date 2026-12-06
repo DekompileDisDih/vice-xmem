@@ -2186,6 +2186,11 @@ impl Staging {
         if !last.levels.is_empty() {
             *last = Last::default();
         }
+        // From here on the texture's memory may be read in place: held until
+        // that read and the detile are done, the runtime changes no mapping
+        // meanwhile, so what `committed` finds mapped stays mapped
+        // (`VICTORY_READ_LOCK`, `crate::watch::title_memory_reading`).
+        let _reading = crate::watch::title_memory_reading();
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the

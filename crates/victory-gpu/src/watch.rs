@@ -2760,12 +2760,56 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 }
 
 /// Held by the runtime while it changes what title memory shows: one
-/// change at a time.
-static MAPPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// change at a time, written ([`title_memory_remapping`]). A texture
+/// refresh holds it read from finding its memory mapped to the end of its
+/// detile ([`title_memory_reading`], `VICTORY_READ_LOCK`), so what it found
+/// mapped stays mapped. (A Mutex taken by the remapping alone until the port
+/// from Darner 150de10, `darner-gpu/src/watch.rs` `MAPPING`, `Reading`,
+/// `title_memory_reading`.)
+static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+
+/// Whether a texture refresh reads title memory under [`MAPPING`]
+/// (`VICTORY_READ_LOCK`, on unless `0`). Without it a refresh could read in
+/// the middle of the title moving pages: a torn texture, or an access fault.
+fn read_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_LOCK").is_none_or(|v| v != "0"))
+}
+
+/// What a read of title memory in place holds ([`title_memory_reading`]).
+pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+
+/// Since the start: reads taken under [`MAPPING`], those that had to wait
+/// for a change of mapping, and the microseconds they waited.
+pub static READS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// For reading title memory in place: until what it returns is dropped,
+/// the runtime changes no mapping, so memory found mapped stays mapped.
+/// `None` with `VICTORY_READ_LOCK=0`, and on a thread that changes a
+/// mapping itself (it holds [`MAPPING`] already). Not to be held across
+/// anything that maps title memory.
+pub fn title_memory_reading() -> Option<Reading> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !read_lock() || CHANGING.get().0 {
+        return None;
+    }
+    READS[0].fetch_add(1, Relaxed);
+    match MAPPING.try_read() {
+        Ok(guard) => return Some(Reading(guard)),
+        Err(std::sync::TryLockError::Poisoned(e)) => return Some(Reading(e.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    let began = std::time::Instant::now();
+    let guard = MAPPING.read().unwrap_or_else(|e| e.into_inner());
+    READS[1].fetch_add(1, Relaxed);
+    READS[2].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+    Some(Reading(guard))
+}
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -2842,7 +2886,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 pub fn title_memory_remapping() -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
-    let changing = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
     CHANGING.set((true, false));
     Remapping(changing)
 }
